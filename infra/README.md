@@ -4,7 +4,7 @@ Use one deployment per trusted team. Terraform owns the launch template. The con
 
 ## Prerequisites
 
-- Use Terraform 1.7 or later and AWS CLI v2. Authenticate to the intended commercial AWS account, then check `aws sts get-caller-identity`. The operator needs deployment permissions for the resources in this directory, including ECR image push, Lambda image repository policy management and IAM role passing. Keep Terraform state private and use a locking backend for shared deployments.
+- Use Terraform 1.10 or later, AWS CLI v2 and jq. Authenticate to the intended commercial AWS account, then check `aws sts get-caller-identity`. The operator needs deployment permissions for the resources in this directory, including ECR image push, Lambda image repository policy management and IAM role passing.
 - The default region is `us-east-1`. Check the regional EC2 Standard On-Demand vCPU quota for 32 vCPUs on `c8id.8xlarge` or 64 on `c8id.16xlarge`. Lambda needs quota to reserve one execution while leaving 100 unreserved. Terraform provisions a subnet per eligible standard availability zone. Set `availability_zone` to restrict launches to one zone and disable capacity fallback.
 - An account administrator must enable [AWS outbound identity federation](https://tailscale.com/docs/features/workload-identity-federation) once under IAM account settings. Verify with `aws iam get-outbound-web-identity-federation-info`. Terraform reads this account-wide setting so destroying one stack leaves other workloads alone.
 - Configure the [Tailscale Terraform provider](https://registry.terraform.io/providers/tailscale/tailscale/latest/docs) via its environment variables, for example `TAILSCALE_TAILNET` and `TAILSCALE_API_KEY`, using credentials that can manage federated identities for `tag:blood-boiler`. These credentials stay on the deploying machine. The launch template only holds the public federation client ID and audience.
@@ -31,14 +31,91 @@ For clients with device tags, explicitly allow the corresponding tags in both so
 
 Builds and Tailscale SSH users share a Unix account, caches, and access to the instance profile via IMDSv2. Treat everyone with access as a trusted operator. The profile can write and delete cache objects, read the bootstrap artifacts, invoke the controller and request tokens for the scoped federation audience. The client policy grants invocation of the entire Lambda function, including its lifecycle actions. Only grant it to trusted principals. Do not run untrusted pull requests on this worker.
 
-## Provision
+## Terraform state
 
-From this directory, use a shell with Docker, a working buildx installation and the prebuilt Linux x86-64 `../controller/bootstrap`. Set the same region for Terraform and the CLI.
+From `infra/`, select the deployment region on each machine. These examples use `us-west-2`. Keep the same account, region, bucket and key for the lifetime of the deployment. Use a different key or bucket for each additional stack.
 
 ```sh
-export AWS_REGION=us-east-1
+export AWS_REGION=us-west-2
 export TF_VAR_region="$AWS_REGION"
-terraform init
+account=$(aws sts get-caller-identity --query Account --output text)
+statebucket="blood-boiler-tfstate-$account-$AWS_REGION"
+```
+
+### Create the bucket once
+
+Skip this step when connecting to an existing deployment. Confirm the name is unused before creating the bucket and setting its policy. Use a dedicated bucket outside the stack so `terraform destroy` leaves the state history intact. The worker and build clients do not need access. Treat all versions of state as sensitive. Keep the bucket separate from the cache lifecycle rules.
+
+```sh
+(
+  set -eu
+  set -- --bucket "$statebucket" --object-ownership BucketOwnerEnforced
+  if [ "$AWS_REGION" != us-east-1 ]; then
+    set -- "$@" --create-bucket-configuration "LocationConstraint=$AWS_REGION"
+  fi
+  aws s3api create-bucket "$@"
+  set -- --bucket "$statebucket" --expected-bucket-owner "$account"
+  aws s3api put-public-access-block "$@" --public-access-block-configuration \
+    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+  aws s3api put-bucket-versioning "$@" --versioning-configuration Status=Enabled
+  aws s3api put-bucket-encryption "$@" --server-side-encryption-configuration \
+    '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+  aws s3api put-bucket-policy "$@" --policy "$(jq -n --arg arn "arn:aws:s3:::$statebucket" '
+    {Version:"2012-10-17",Statement:[{Sid:"RequireTLS",Effect:"Deny",Principal:"*",
+     Action:"s3:*",Resource:[$arn,($arn+"/*")],Condition:{Bool:{"aws:SecureTransport":"false"}}}]}')"
+)
+```
+
+### Connect from any checkout
+
+The [S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3) uses native locking. Grant operators `s3:ListBucket` on the bucket, `s3:GetObject` and `s3:PutObject` on `blood-boiler/terraform.tfstate` and its `.tflock` sibling, plus `s3:DeleteObject` on the lock only. Supply AWS credentials through your usual profile or role.
+
+**Migrating local state once** requires a private backup of the current state and an unused destination key. Pause other Terraform runs, add [`-migrate-state`](https://developer.hashicorp.com/terraform/cli/commands/init#backend-initialization) to the init command below in the checkout holding the local state, and confirm the copy. Compare the resources and outputs before retiring the local copy.
+
+```sh
+aws s3api head-bucket --bucket "$statebucket" --expected-bucket-owner "$account" &&
+  terraform init -backend-config="bucket=$statebucket" -backend-config="region=$AWS_REGION"
+```
+
+On a new machine use the plain command above. Check `terraform state list` and `terraform output` before making changes. If an existing deployment appears empty, stop and verify the account, bucket, key and workspace. Leave local state files and `.terraform/` on the original machine.
+
+### Recover deployment inputs on a new machine
+
+Reading state needs only backend access. For a plan or apply, also set up provider credentials, restore your custom variables and supply the deployment artifacts. To reuse the deployed versions in a fresh checkout, run this from `infra/` with read access to the artifact bucket. It reconstructs the region, image digest and idle interval. Supply any other overrides separately.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  test ! -e deployment.auto.tfvars && test ! -e deployment.auto.tfvars.json || exit 1
+  mkdir ../dist
+  state=$(mktemp)
+  trap 'rm -f "$state"' EXIT
+  terraform state pull > "$state"
+  jq -e '.resources[] | select(.type=="aws_lambda_function" and .name=="controller")
+    | .instances[0].attributes
+    | {region, controller_image_digest: (.image_uri | split("@")[1]),
+       idle_seconds: (.environment[0].variables.BLOOD_IDLE_SECONDS | tonumber)}' \
+    "$state" > deployment.auto.tfvars.json
+  jq -er '.resources[] | select(.type=="aws_s3_object" and .name=="artifact")
+    | .instances[].attributes | [.bucket, .key, .source_hash] | @tsv' "$state" |
+  while IFS=$'\t' read -r bucket key sum; do
+    file=${key##*/}
+    case "$file" in worker|cache|toolchain.tar.zst) ;; *) exit 1 ;; esac
+    aws s3 cp "s3://$bucket/$key" "../dist/$file"
+    echo "$sum  ../dist/$file" | sha256sum -c -
+  done
+  terraform validate
+)
+```
+
+Review `terraform plan` before applying. Update the ignored variables file when deploying a new image, since it takes precedence over `TF_VAR_*` environment variables.
+
+## Provision
+
+After initializing the backend, use a shell with Docker, a working buildx installation and the prebuilt Linux x86-64 `../controller/bootstrap`. Keep the region exports from above.
+
+```sh
 terraform fmt -check -recursive
 terraform validate
 terraform test
@@ -66,7 +143,11 @@ The controller starts in the first eligible zone. A definitive `InsufficientInst
 
 On a quick restart, EC2 can still count the previous instance against the regional vCPU quota. For the first 90 seconds after a launch request, the controller treats `VcpuLimitExceeded` as pending. Each client poll retries with the original EC2 client token. Persistent quota errors appear in the Lambda logs and fail the acquisition.
 
-The default idle interval is 600 seconds. The hard lifetime limit defaults to 21,600 seconds, including active jobs. Configure `idle_seconds` and `max_seconds` before deployment. If startup fails, inspect the Lambda log group and the EC2 console output. For a running instance an administrator can inspect the cloud-init output and the `blood-tailnet` and `blood-worker` systemd journals. Check that `/srv/blood` is a mount and that the worker's user manager exposes CPU and memory controllers.
+The default idle interval is 600 seconds from the last acquisition or busy heartbeat. Draining starts on the first idle heartbeat after that threshold. Allow additional time for the final cache upload and EC2 termination. The hard lifetime limit defaults to 21,600 seconds, including active jobs. Configure `idle_seconds` and `max_seconds` before deployment.
+
+To verify a restart, record the worker instance ID and wait for EC2 to report `terminated`. Read `current` from the matching cache prefix's `latest.json` in S3. Start another build and check the new instance ID. Before its first checkpoint, `/srv/blood/restored` on the new worker should contain that digest. A successful checkpoint also updates this file.
+
+If startup fails, inspect the Lambda log group and the EC2 console output. For a running instance an administrator can inspect the cloud-init output and the `blood-tailnet` and `blood-worker` systemd journals. Check that `/srv/blood` is a mount and that the worker's user manager exposes CPU and memory controllers.
 
 As an independent backstop, cloud-init arms `blood-lifetime.timer` before formatting disks or installing packages. At `max_seconds + 120` seconds after boot it powers off the instance. The launch template makes guest shutdown terminate the instance. Verify with `systemctl list-timers blood-lifetime.timer`. This requires the guest to reach cloud-init and systemd to remain functional. An instance reboot starts a new guest timer. The scheduled controller separately checks for orphaned instances. Check the `<name>-controller-errors` CloudWatch alarm for Lambda errors including failed watchdog invocations. The alarm has no outbound notification action by default.
 

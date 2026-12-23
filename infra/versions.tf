@@ -1,5 +1,14 @@
 terraform {
-  required_version = ">= 1.7"
+  required_version = ">= 1.10"
+
+  # Supply the dedicated state bucket and region at init. The worker's
+  # cache bucket belongs to this stack and is removed on destroy.
+  backend "s3" {
+    key          = "blood-boiler/terraform.tfstate"
+    encrypt      = true
+    use_lockfile = true
+  }
+
   required_providers {
     aws = {
       source  = "hashicorp/aws"

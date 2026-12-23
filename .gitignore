@@ -4,6 +4,7 @@ controller/bootstrap
 .terraform/
 *.tfstate*
 *.tfvars
+*.tfvars.json
 *.tfplan
 .env
 crash.log
