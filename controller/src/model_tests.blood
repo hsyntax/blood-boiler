@@ -34,7 +34,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
     fn step(m: Self, s: Snapshot, action: str) -> Option<Snapshot> {
         if action == "time" {
             // Finite clock spanning stale, missing, idle, drain and lifetime deadlines.
-            for next: u64 in [91u64, 121, 301, 901, 1501, 7201, 7801, 21601] {
+            for next: u64 in [91u64, 121, 301, 601, 901, 1501, 7201, 7801, 21601] {
                 if next > s.now { return .Some(Snapshot { saved: s.saved.clone(), now: next }) }
             }
             return .None
@@ -92,7 +92,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
 }
 
 test "lease safety across worker failures and delayed events" {
-    for idle in [120u64, 900, 7200] {
+    for idle in [120u64, 600, 900, 7200] {
         let graph = verify.spec<LeaseModel, Snapshot, str>(LeaseModel { idle }).explore(.{ name: "lease-$idle" })
         let reached_drain = false
         for i: u64 in 0..graph.states_len() {

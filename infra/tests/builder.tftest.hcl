@@ -40,6 +40,7 @@ run "single_builder" {
     condition = (
       aws_subnet.builder.availability_zone == "us-east-1b" &&
       aws_lambda_function.controller.reserved_concurrent_executions == 1 &&
+      aws_lambda_function.controller.environment[0].variables["BLOOD_IDLE_SECONDS"] == "600" &&
       aws_launch_template.worker.metadata_options[0].http_tokens == "required" &&
       aws_launch_template.worker.update_default_version
     )

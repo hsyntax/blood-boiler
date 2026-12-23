@@ -21,7 +21,7 @@ priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Std
     let cfg = Config {
         table: setting("BLOOD_TABLE")?,
         template: setting("BLOOD_TEMPLATE")?,
-        idle: seconds("BLOOD_IDLE_SECONDS", 900)?,
+        idle: seconds("BLOOD_IDLE_SECONDS", 600)?,
         maximum: seconds("BLOOD_MAX_SECONDS", 21600)?,
     }
     while true {
