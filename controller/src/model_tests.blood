@@ -1,0 +1,106 @@
+namespace controller;
+
+// Explore the real lease transition function, including retries on either side
+// of the external EC2 operation. The saved JSON is the DynamoDB payload.
+@derive(Eq, Hash)
+priv struct Snapshot {
+    priv saved: str,
+    priv now: u64,
+    priv fault: str = "",
+}
+
+@derive(Copy)
+priv struct LeaseModel { priv idle: u64 }
+
+priv fn violation(s: Snapshot, fault: str) -> Option<Snapshot> {
+    .Some(Snapshot { saved: s.saved.clone(), now: s.now, fault: fault.clone() })
+}
+
+impl verify.Named<str> for LeaseModel {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<Snapshot, str> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<Snapshot>) {
+        out.push(Snapshot { saved: std.json.encode(Lease {}), now: 1 })
+    }
+
+    fn actions(_m: Self, _s: Snapshot, mut out: Vec<str>) {
+        for action in ["time", "acquire", "lost launch", "tick", "busy", "idle", "drained", "stale heartbeat", "stale drain"] {
+            out.push(action.clone())
+        }
+    }
+
+    fn step(m: Self, s: Snapshot, action: str) -> Option<Snapshot> {
+        if action == "time" {
+            // Finite clock spanning stale, missing, idle, drain and lifetime deadlines.
+            for next: u64 in [91u64, 121, 301, 901, 1501, 7201, 7801, 21601] {
+                if next > s.now { return .Some(Snapshot { saved: s.saved.clone(), now: next }) }
+            }
+            return .None
+        }
+        let lease = std.json.decode<Lease>(s.saved) ?? return violation(s, "unreadable saved lease")
+        let stale = action.starts_with("stale")
+        let event = match action {
+            "busy" => pulse(true),
+            "idle" => pulse(false),
+            "stale heartbeat" => Event { action: "heartbeat", instance: "i-old", host: "100.64.1.2", busy: true },
+            "stale drain" => Event { action: "drained", instance: "i-old" },
+            "drained" => Event { action: "drained", instance: "i-123" },
+            "tick" => Event { action: "tick" },
+            _ => Event { action: "acquire" },
+        }
+        let token = lease.token.clone()
+        let assigned = !lease.instance.is_empty()
+        let fenced = lease.terminating || lease.draining != 0
+        let request = if token.is_empty() { "first" } else { "retry" }
+        let cfg = config()
+        cfg.idle = m.idle
+        let decision = advance(mut lease, event, s.now, request, cfg)
+        if stale && (!(decision is .Reject) || std.json.encode(lease) != s.saved) {
+            return violation(s, "old worker changed the lease")
+        }
+        if !token.is_empty() && token != lease.token {
+            return violation(s, "changed EC2 token during retry")
+        }
+        if decision is .Launch {
+            if assigned || fenced || event.action != "acquire" || lease.token.is_empty() {
+                return violation(s, "unexpected launch")
+            }
+            if action != "lost launch" { lease.instance = "i-123" }
+        }
+        if decision is .Serve {
+            if fenced || !assigned || !valid_host(lease.host) || elapsed(s.now, lease.heartbeat) >= 90 {
+                return violation(s, "served an unavailable worker")
+            }
+        }
+        if !fenced && lease.draining != 0 && (action != "idle" || elapsed(s.now, lease.activity) < cfg.idle) {
+            return violation(s, "premature idle drain")
+        }
+        if decision is .Terminate {
+            // Leave the fence persisted for one step, as after a lost EC2 reply.
+            if lease.terminating { lease = Lease {} } else { lease.terminating = true }
+        }
+        .Some(Snapshot { saved: std.json.encode(lease), now: s.now })
+    }
+
+    fn check(_m: Self, s: Snapshot, mut broken: Vec<verify.FailureId>) {
+        if !s.fault.is_empty() {
+            broken.push(verify.FailureId.invariant("lease", verify.FailureKind.Custom(s.fault.clone())))
+        }
+    }
+}
+
+test "lease safety across worker failures and delayed events" {
+    for idle in [120u64, 900, 7200] {
+        let graph = verify.spec<LeaseModel, Snapshot, str>(LeaseModel { idle }).explore(.{ name: "lease-$idle" })
+        let reached_drain = false
+        for i: u64 in 0..graph.states_len() {
+            if graph.get_cloned(i) is .Some(s) {
+                let lease = std.json.decode<Lease>(s.saved) ?? continue
+                if lease.draining != 0 && !lease.terminating { reached_drain = true }
+            }
+        }
+        assert reached_drain
+    }
+}

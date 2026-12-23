@@ -2,4 +2,5 @@ Package {
     name: "controller"
     src: "src"
     entry: "controller.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

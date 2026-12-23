@@ -8,7 +8,7 @@ Use the normal `blood` command from a trusted development machine to build on a 
 
 Use Linux x86-64, Blood 0.0.19 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git, and rsync 3.1+. Keep the original Blood compiler installed. The [offline integration test](wrapper/README.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
 
-Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler.
+Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler. The controller uses Blood's `verify` package as a test-only dependency. Its [lease model](controller/src/model_tests.blood) explores the production transition function across a finite set of clock values, delayed events, failed launches and interrupted termination. The model assumes serialized decisions. Real AWS and Tailscale calls still need a deployment test.
 
 ```sh
 export BLOOD_REMOTE=never
@@ -27,6 +27,8 @@ export BLOOD_REAL="$(command -v blood)"
 ```
 
 This produces `dist/blood` (the client), `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and `controller/bootstrap`. Build the client separately on other supported client platforms as described in the [wrapper guide](wrapper/README.md).
+
+The worker compiler is pinned at deployment. Terraform uploads the compiler and sealed store bundle under its SHA-256 key. Each worker checks the archive digest before extracting it under `/opt/blood`. Changing `BLOOD_REAL` on a client only changes local execution. To update the remote compiler, rerun packaging and apply Terraform between worker generations. A different toolchain digest selects a separate S3 cache.
 
 Follow the [Terraform deployment instructions](infra/README.md) to configure IAM outbound federation and the tailnet, push the controller image and deploy the stack. Terraform creates the launch template. The controller launches the EC2 worker only on demand. Keep the Terraform state and controller image digest for updates.
 
