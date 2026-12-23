@@ -28,19 +28,32 @@ priv fn invoke(root: str, report: Report) -> str
     reply.state
 }
 
+@derive(Copy)
+priv enum Beat { Continue, Retry, Drain }
+
 /// Serialize the idle report with admission. Once a drain is acknowledged no new
 /// upload may change the snapshot while the cache process is publishing it.
-priv fn heartbeat(root: str, instance: str, host: str) -> bool
+priv fn heartbeat(root: str, instance: str, host: str) -> Beat
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move gate)
     std.sys.Fs.lock(gate, .Exclusive)?
     let active = busy(root)?
     let state = invoke(root, Report { action: "heartbeat", instance: instance.clone(), host: host.clone(), busy: active })?
-    if state == "retiring" { std.sys.write_text("$root/retiring", "1")?; return false }
-    if state != "draining" { return false }
+    if state == "retry" { return .Retry }
+    if state == "retiring" { std.sys.write_text("$root/retiring", "1")?; return .Continue }
+    if state != "draining" { return .Continue }
     std.sys.write_text("$root/draining", "1")?
-    !active
+    if active { .Continue } else { .Drain }
+}
+
+/// Equal jitter, 500–999 ms on the first failure, capped at 30 seconds.
+/// A successful heartbeat resets the next delay to the normal cadence.
+priv fn heartbeat_delay(mut failures: u64, retry: bool, jitter: u64) -> i64 {
+    if !retry { failures = 0; return 30000 }
+    let base = std.num.min(15000u64, 500u64 << failures)
+    failures = std.num.min(failures + 1, 5u64)
+    (base + jitter % base).to_i64()
 }
 
 priv fn snapshot(root: str, action: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
@@ -80,12 +93,16 @@ priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     if !std.sys.Fs.exists("$root/cache")? { let _ = snapshot(root, "restore") }
     std.sys.Fs.make_dir_all("$root/cache/objects")?
     std.sys.Fs.make_dir_all("$root/cache/packages")?
+    let failures = 0u64
+    let jitter = std.rand.seeded(std.sys.Clock.now())
     loop {
-        let ready = heartbeat(root, instance, host) catch {
-            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("heartbeat: $path: ${kind.message()}"); false },
+        let beat = heartbeat(root, instance, host) catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("heartbeat: $path: ${kind.message()}"); Beat.Retry },
         }
-        if ready { break }
-        std.sys.Clock.sleep(std.time.seconds(30))
+        if beat is .Drain { break }
+        // Sleep outside the admission lock and recheck active jobs on every retry.
+        let delay = heartbeat_delay(mut failures, beat is .Retry, jitter.next())
+        std.sys.Clock.sleep(std.time.millis(delay))
     }
     checkpoint(root, true)?
     let report = Report { action: "drained", instance: instance.clone(), host: host.clone(), busy: false }

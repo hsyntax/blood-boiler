@@ -42,7 +42,6 @@ run "single_builder" {
       aws_lambda_function.controller.reserved_concurrent_executions == 1 &&
       aws_lambda_function.controller.environment[0].variables["BLOOD_IDLE_SECONDS"] == "600" &&
       aws_lambda_function.controller.environment[0].variables["BLOOD_MAX_SECONDS"] == "21600" &&
-      aws_lambda_function.controller.environment[0].variables["AWS_MAX_ATTEMPTS"] == "1" &&
       aws_launch_template.worker.metadata_options[0].http_tokens == "required" &&
       aws_launch_template.worker.update_default_version
     )
@@ -70,6 +69,7 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "systemctl --no-block poweroff") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "is-active --quiet blood-lifetime.timer") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "loginctl enable-linger builder") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "libcurl4-openssl-dev") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sha256sum /usr/bin/clang /usr/bin/ld.lld") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "BLOOD_CACHE_SCOPE=")
     )

@@ -68,7 +68,7 @@ priv fn select_files(base: str, scratch: str, cutoff: i64, budget: u64) -> Vec<s
         if item.modified < cutoff || item.bytes > left || item.files.len() > MAX_FILES - names.len() {
             // Provenance receipts can be needed by mounted packages. Drop
             // expired receipts from S3 only. Never prune git mirrors or locks.
-            if !item.path.starts_with("packages/.git-") {
+            if !item.path.starts_with("packages/.") {
                 std.sys.Fs.rename("$base/${item.path}", "$scratch/evicted-$i")?
             }
             continue

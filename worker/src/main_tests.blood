@@ -1,5 +1,14 @@
 namespace worker;
 
+test "failed heartbeats back off with jitter, saturate, then reset on success" {
+    let failures = 0u64
+    for base in [500i64, 1000, 2000, 4000, 8000, 15000, 15000] {
+        assert heartbeat_delay(mut failures, true, base.to_u64() - 1) == base * 2 - 1
+    }
+    assert heartbeat_delay(mut failures, false, 1) == 30000
+    assert heartbeat_delay(mut failures, true, 0) == 500
+}
+
 test "reject paths that leave the worktree and database overrides" {
     assert !valid_id("../x") && !valid_id("") && !valid_id("foo.bar")
     assert valid_id("ABC-99_1")
@@ -42,6 +51,11 @@ priv layer TestCommands: std.sys.Process needs { std.sys.Fs } {
         if cmd.program != "aws" { fail std.sys.io(.Invalid, cmd.program) }
         let report = std.json.decode<Report>(cmd.args[7]) ?? fail std.sys.io(.Invalid, "payload")
         if report.instance != "i-test" || report.host != "100.64.0.3" || report.busy { fail std.sys.io(.Invalid, "report") }
+        if report.action == "heartbeat" && !std.sys.Fs.exists("$root/throttled")? {
+            std.sys.write_text("$root/throttled", "1")?
+            ok.status = .Code { code: 254u8 }
+            return ok
+        }
         if report.action == "drained" && std.sys.Fs.exists("$root/save")? {
             if !std.sys.Fs.exists("$root/first-ack")? {
                 std.sys.write_text("$root/first-ack", "1")?

@@ -15,9 +15,7 @@ priv fn seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { P
     n
 }
 
-priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
-    let endpoint = setting("AWS_LAMBDA_RUNTIME_API")?
-    let base = "http://$endpoint/2018-06-01/runtime/invocation"
+priv fn serve() needs { std.sys.Env, Api, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let cfg = Config {
         table: setting("BLOOD_TABLE")?,
         template: setting("BLOOD_TEMPLATE")?,
@@ -30,7 +28,7 @@ priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Std
     while true {
         // Curl appends the request ID outside the JSON. A literal control
         // byte cannot occur inside a JSON payload.
-        let raw = execute("curl", ["-fsS", "--noproxy", "*", "-w", "\u{001e}%header{lambda-runtime-aws-request-id}", "$base/next"])?
+        let raw = runtime("/next", "")?
         let pair = raw.split("\u{001e}")
         if pair.len() != 2 || pair[1].is_empty() { fail Problem { message: "missing Runtime API request id" } }
         let id = pair[1].clone()
@@ -38,7 +36,7 @@ priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Std
         let route = "response"
         let reply = if parse_event(pair[0]) is .Some(event) {
             handle(cfg, event, now, id) catch {
-                Problem { message } => {
+                Problem { message, .. } => {
                     std.sys.Stdio.eprintln(message)
                     if event.action == "tick" { route = "error" }
                     Reply { state: "error" }
@@ -48,14 +46,13 @@ priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Std
         let payload = if route == "error" {
             "{\"errorMessage\":\"worker reconciliation failed\",\"errorType\":\"WatchdogError\"}"
         } else { std.json.encode(reply) }
-        let _ = execute("curl", ["-fsS", "--noproxy", "*", "-H", "Content-Type: application/json",
-            "--data-binary", payload, "$base/$id/$route"])?
+        let _ = runtime("/$id/$route", payload)?
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
-        serve() catch { Problem { message } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+    provide { std.sys.SystemEnv, Transport, Direct, std.sys.Clock.Live, std.sys.SystemStdio } {
+        serve() catch { Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1u8 } }
         0u8
     }
 }

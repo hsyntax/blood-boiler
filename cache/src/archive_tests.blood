@@ -12,6 +12,10 @@ test "filter receipts and reject links, aliases and traversal before extraction"
     assert !regular_member("${line}objects/plan.key")
     assert !regular_member("lrwx------ 0/0 0 2026-01-03 00:00 packages/$HASH/link -> /tmp")
     assert !allowed("packages/git/$HASH")
+    assert !allowed("packages/.tag-$HASH.lock")
+    assert !allowed("packages/.ws-none-short")
+    assert !allowed("packages/.ws-$HASH/extra")
+    assert !allowed("packages/.env-$HASH")
     assert !allowed("objects/object_receipt/$HASH.lock")
     assert !allowed("objects/c$HASH.pgo")
 }
@@ -28,7 +32,9 @@ test "round trip only compiler output and sealed packages, reject wrong hash" {
         std.sys.write_text("$base/objects/object_receipt/$HASH.k2r", "receipt")?
         std.sys.write_text("$base/packages/$HASH/package.blood", "package")?
         std.sys.write_text("$base/packages/$HASH/café.txt", "ok")?
-        std.sys.write_text("$base/packages/.git-$HASH", HASH)?
+        for prefix in [".git-", ".tag-", ".ws-", ".ws-none-"] {
+            std.sys.write_text("$base/packages/$prefix$HASH", HASH)?
+        }
         std.sys.write_text("$base/objects/plan.key", "private")?
         let sum = pack(base, root)?
         assert digest(sum)
@@ -39,7 +45,9 @@ test "round trip only compiler output and sealed packages, reject wrong hash" {
         assert std.sys.Fs.read_text("$root/stage/objects/object_receipt/$HASH.k2r")? == "receipt"
         assert std.sys.Fs.read_text("$root/stage/packages/$HASH/package.blood")? == "package"
         assert std.sys.Fs.read_text("$root/stage/packages/$HASH/café.txt")? == "ok"
-        assert std.sys.Fs.read_text("$root/stage/packages/.git-$HASH")? == HASH
+        for prefix in [".git-", ".tag-", ".ws-", ".ws-none-"] {
+            assert std.sys.Fs.read_text("$root/stage/packages/$prefix$HASH")? == HASH
+        }
         assert !std.sys.Fs.exists("$root/stage/objects/plan.key")?
     }
 }

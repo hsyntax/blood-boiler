@@ -1,61 +1,128 @@
 namespace controller;
 
-priv fn mock_aws(args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if args[1] == "get-item" {
-        if !std.sys.Fs.exists("/item")? { return "null" }
-        return std.sys.Fs.read_text("/item") ?? fail std.sys.io(std.sys.IoKind.Invalid, "/item")
-    }
-    if args[1] == "put-item" {
-        let prior = if std.sys.Fs.exists("/item")? {
-            std.sys.Fs.read_text("/item") ?? fail std.sys.io(std.sys.IoKind.Invalid, "/item")
-        } else { "null" }
-        let previous = decode_item(prior) ?? fail std.sys.io(std.sys.IoKind.Invalid, prior)
-        if previous.is_empty() {
-            if args[7] != "attribute_not_exists(id)" { fail std.sys.io(std.sys.IoKind.Invalid, "initial condition") }
-        } else if args[7] != "payload = :old" || !args[9].contains(std.json.encode(previous)) {
-            fail std.sys.io(std.sys.IoKind.Invalid, "update condition")
-        }
-        std.sys.write_text("/item", args[5])?
-        return ""
-    }
-    if args[1] == "run-instances" {
-        if std.sys.Fs.exists("/instance")? || (args[5] != "request-1" && args[5] != "fresh") {
-            fail std.sys.io(std.sys.IoKind.Invalid, "duplicate launch")
-        }
-        std.sys.write_text("/interface", args[7])?
-        std.sys.write_text("/instance", "i-123")?
-        if std.sys.Fs.exists("/lost-reply")? { fail std.sys.io(std.sys.IoKind.TimedOut, "run-instances") }
-        return "i-123\n"
-    }
-    if args[1] == "describe-instances" {
-        if args[3] == "Name=tag:Project,Values=state" { return std.sys.Fs.read_text("/inventory") ?? "[]" }
-        if args[3] != "Name=client-token,Values=request-1" && args[3] != "Name=client-token,Values=fresh" { fail std.sys.io(std.sys.IoKind.Invalid, "wrong generation") }
-        if std.sys.Fs.exists("/stale")? { return "None" }
-        return std.sys.Fs.read_text("/instance") ?? "None"
-    }
-    if args[1] == "terminate-instances" && args[3] == "i-123" {
-        std.sys.write_text("/terminated", "i-123")?
-        return ""
-    }
-    fail std.sys.io(std.sys.IoKind.Invalid, "unexpected command")
+priv fn inventory() -> str {
+    "<item><instanceId>i-123</instanceId><clientToken>request-1</clientToken><launchTime>1970-01-01T00:00:10.000Z</launchTime></item>"
 }
 
-priv layer MockAws: std.sys.Process needs { std.sys.Fs } {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        if cmd.program != "aws" { fail std.sys.io(std.sys.IoKind.Invalid, cmd.program) }
-        if cmd.args[1] == "run-instances" && cmd.args[7].contains("SubnetId=subnet-a,") && std.sys.Fs.exists("/capacity")? {
-            return std.sys.Output { status: .Code { code: 254u8 }, stdout: "", stderr: "An error occurred (InsufficientInstanceCapacity)" }
-        }
-        if cmd.args[1] == "run-instances" && std.sys.Fs.exists("/quota")? {
-            return std.sys.Output { status: .Code { code: 254u8 }, stdout: "", stderr: "An error occurred (VcpuLimitExceeded) when calling the RunInstances operation" }
-        }
-        std.sys.Output { status: .Code { code: 0u8 }, stdout: mock_aws(cmd.args)?, stderr: "" }
+priv fn mock_error(code: str) -> Response {
+    Response { status: 400, body: "<Response><Errors><Error><Code>$code</Code></Error></Errors></Response>" }
+}
+
+priv fn mock_aws(action: str, body: str) -> Response needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let ok = Response { status: 200, body: "{}" }
+    if action == "GetItem" {
+        if !body.contains("\"ConsistentRead\":true") { fail Problem { message: "weak read" } }
+        if !std.sys.Fs.exists("/item")? { return ok }
+        ok.body = std.sys.Fs.read_text("/item") ?? fail Problem { message: "invalid item" }
+        return ok
     }
-    fn self_path() -> str fails { std.sys.IoError } { "/test" }
-    fn pid() -> u32 { 1u32 }
-    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
-    fn ignore_sigpipe() {}
-    fn exit(_code: u8) {}
+    if action == "PutItem" {
+        if std.sys.Fs.exists("/conflict")? {
+            return Response { status: 400, body: "{\"__type\":\"ConditionalCheckFailedException\"}" }
+        }
+        let prior = if std.sys.Fs.exists("/item")? {
+            std.sys.Fs.read_text("/item") ?? fail Problem { message: "invalid prior" }
+        } else { "{}" }
+        let previous = decode_item(prior)?
+        if previous.is_empty() {
+            if !body.contains("\"ConditionExpression\":\"attribute_not_exists(id)\"") { fail Problem { message: "initial condition" } }
+        } else if !body.contains("\"ConditionExpression\":\"payload = :old\"") || !body.contains(std.json.encode(previous)) {
+            fail Problem { message: "update condition" }
+        }
+        let _ = decode_item(body)?
+        std.sys.write_text("/item", body)?
+        return ok
+    }
+    if !body.starts_with("Action=$action&Version=2016-11-15&") { fail Problem { message: "wrong EC2 request" } }
+    if action == "RunInstances" {
+        if std.sys.Fs.exists("/all-full")? || (body.contains("SubnetId=subnet-a&") && std.sys.Fs.exists("/capacity")?) {
+            return mock_error("InsufficientInstanceCapacity")
+        }
+        if std.sys.Fs.exists("/quota")? { return mock_error("VcpuLimitExceeded") }
+        if std.sys.Fs.exists("/instance")? || (!body.contains("&ClientToken=request-1&") && !body.contains("&ClientToken=fresh&")) {
+            fail Problem { message: "duplicate launch" }
+        }
+        let pending = std.sys.Fs.read_text("/item") ?? fail Problem { message: "missing launch intent" }
+        let lease = std.json.decode<Lease>(decode_item(pending)?) ?? fail Problem { message: "invalid launch intent" }
+        if !lease.attempting || !body.contains("SubnetId=${lease.subnet}&") || !body.contains("ClientToken=${lease.token}&") {
+            fail Problem { message: "launch intent does not match EC2 request" }
+        }
+        std.sys.write_text("/interface", body)?
+        std.sys.write_text("/instance", inventory())?
+        if std.sys.Fs.exists("/lost-reply")? { fail Problem { message: "lost reply" } }
+        ok.body = "<RunInstancesResponse><instancesSet>${inventory()}</instancesSet></RunInstancesResponse>"
+        return ok
+    }
+    if action == "DescribeInstances" {
+        if std.sys.Fs.exists("/pages")? && !body.contains("&NextToken=") {
+            ok.body = "<DescribeInstancesResponse><reservationSet/><nextToken>x+y/=</nextToken></DescribeInstancesResponse>"
+            return ok
+        }
+        if std.sys.Fs.exists("/pages")? && !body.ends_with("&NextToken=x%2By%2F%3D") {
+            fail Problem { message: "wrong page token" }
+        }
+        let records = if body.contains("Filter.2.Name=tag%3AProject&Filter.2.Value.1=state") {
+            std.sys.Fs.read_text("/inventory") ?? ""
+        } else {
+            if !body.contains("Filter.2.Name=client-token&Filter.2.Value.1=") { fail Problem { message: "wrong generation" } }
+            if std.sys.Fs.exists("/stale")? { "" } else { std.sys.Fs.read_text("/instance") ?? "" }
+        }
+        ok.body = "<DescribeInstancesResponse><reservationSet><item><instancesSet>$records</instancesSet></item></reservationSet></DescribeInstancesResponse>"
+        return ok
+    }
+    if action == "TerminateInstances" && body.ends_with("&InstanceId.1=i-123") {
+        std.sys.write_text("/terminated", "i-123")?
+        ok.body = "<TerminateInstancesResponse/>"
+        return ok
+    }
+    fail Problem { message: "unexpected operation" }
+}
+
+priv layer MockAws: Api needs { std.sys.Fs } {
+    fn request(action: str, body: str) -> Response fails { Problem } {
+        mock_aws(action, body) catch {
+            std.sys.IoError { .. } => fail Problem { message: "mock I/O" },
+            _ => ?,
+        }
+    }
+}
+
+test "EC2 response decoding handles nested fields, page tokens and incomplete replies" {
+    let item = "<item><instanceId>i-123</instanceId><nested><instanceId>i-bad</instanceId></nested></item>"
+    let raw = "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\"><reservationSet><item><instancesSet>$item</instancesSet></item></reservationSet><nextToken>x&amp;y</nextToken></DescribeInstancesResponse>"
+    let page = parse_ec2(raw, "DescribeInstancesResponse")?
+    assert page.workers.len() == 1 && page.workers[0].id == "i-123"
+    assert page.next == "x&y" && escape("x+y/=") == "x%2By%2F%3D"
+    let bad = try parse_ec2("<RunInstancesResponse><instancesSet>", "RunInstancesResponse")
+    assert bad.is_err()
+}
+
+test "a rejected lease write prevents EC2 launch" {
+    provide { std.sys.MemFs, MockAws } {
+        std.sys.write_text("/conflict", "")?
+        let rejected = try handle(config(), Event { action: "acquire" }, 10, "request-1")
+        assert rejected.is_err() && !std.sys.Fs.exists("/instance")?
+    }
+}
+
+test "an orphan on a later EC2 page is still reaped" {
+    provide { std.sys.MemFs, MockAws } {
+        std.sys.write_text("/pages", "")?
+        std.sys.write_text("/inventory", inventory())?
+        let _ = handle(config(), Event { action: "tick" }, 220, "tick")?
+        assert std.sys.Fs.exists("/terminated")?
+    }
+}
+
+test "one acquire advances immediately to a zone with capacity" {
+    provide { std.sys.MemFs, MockAws } {
+        let cfg = config()
+        cfg.subnets = "subnet-a,subnet-b,subnet-c"
+        std.sys.write_text("/capacity", "")?
+        assert handle(cfg, Event { action: "acquire" }, 10, "request-1")?.state == "starting"
+        assert std.sys.Fs.read_text("/interface")?.contains("SubnetId=subnet-b&")
+        assert handle(cfg, pulse(false), 12, "beat")?.state == "ready"
+    }
 }
 
 test "persisted worker launch, ready state, idle drain and cleanup" {
@@ -115,12 +182,10 @@ test "capacity rejection switches zones but a lost result never does" {
         cfg.subnets = "subnet-a,subnet-b,subnet-c"
         let acquire = Event { action: "acquire" }
         std.sys.write_text("/capacity", "")?
-        assert handle(cfg, acquire, 10, "request-1")?.state == "starting"
-        assert !std.sys.Fs.exists("/instance")?
         std.sys.write_text("/lost-reply", "")?
-        let lost = try handle(cfg, acquire, 25, "second")
+        let lost = try handle(cfg, acquire, 10, "request-1")
         assert lost.is_err()
-        assert std.sys.Fs.read_text("/interface")?.contains("SubnetId=subnet-b,")
+        assert std.sys.Fs.read_text("/interface")?.contains("SubnetId=subnet-b&")
         std.sys.write_text("/stale", "")?
         assert handle(cfg, acquire, 60, "third")?.state == "starting"
         std.sys.Fs.remove("/stale")?
@@ -131,11 +196,30 @@ test "capacity rejection switches zones but a lost result never does" {
     }
 }
 
-test "a definitive rejection does not consume the next bootstrap window" {
+test "a temporary shortage across every zone restarts at the first zone on the next acquire" {
+    provide { std.sys.MemFs, MockAws } {
+        let cfg = config()
+        cfg.subnets = "subnet-a,subnet-b,subnet-c"
+        let acquire = Event { action: "acquire" }
+        std.sys.write_text("/all-full", "")?
+        assert handle(cfg, acquire, 10, "request-1")?.state == "starting"
+        std.sys.Fs.remove("/all-full")?
+        assert handle(cfg, Event { action: "tick" }, 25, "watch")?.state == "starting"
+        assert !std.sys.Fs.exists("/instance")?
+        assert handle(cfg, acquire, 55, "request-2")?.state == "starting"
+        let request = std.sys.Fs.read_text("/interface")?
+        assert request.contains("SubnetId=subnet-a&") && request.contains("ClientToken=request-1&")
+        assert handle(cfg, pulse(false), 65, "ready")?.state == "ready"
+    }
+}
+
+test "a prolonged capacity shortage fails after 90 seconds and releases the lease" {
     provide { std.sys.MemFs, MockAws } {
         let acquire = Event { action: "acquire" }
         std.sys.write_text("/capacity", "")?
-        let denied = try handle(config(), acquire, 10, "request-1")
+        assert handle(config(), acquire, 10, "request-1")?.state == "starting"
+        assert handle(config(), acquire, 99, "request-2")?.state == "starting"
+        let denied = try handle(config(), acquire, 100, "request-3")
         assert denied.is_err()
         std.sys.Fs.remove("/capacity")?
         assert handle(config(), acquire, 800, "fresh")?.state == "starting"
@@ -144,9 +228,6 @@ test "a definitive rejection does not consume the next bootstrap window" {
     }
 }
 
-priv fn inventory() -> str {
-    "[{\"id\":\"i-123\",\"token\":\"request-1\",\"started\":\"1970-01-01T00:00:10+00:00\"}]"
-}
 
 test "a late worker is reaped even after the lease expires" {
     provide { std.sys.MemFs, MockAws } {
@@ -177,7 +258,7 @@ test "orphan sweep honors startup grace and ignores a live lease" {
 
 test "corrupt lease raises a watchdog failure but cannot hide an over-age instance" {
     provide { std.sys.MemFs, MockAws } {
-        std.sys.write_text("/item", "{\"payload\":{\"S\":\"broken\"}}")?
+        std.sys.write_text("/item", "{\"Item\":{\"payload\":{\"S\":\"broken\"}}}")?
         std.sys.write_text("/inventory", inventory())?
         let failed = try handle(config(), Event { action: "tick" }, 22000, "alarm")
         assert failed.is_err() && std.sys.Fs.exists("/terminated")?
@@ -187,7 +268,7 @@ test "corrupt lease raises a watchdog failure but cannot hide an over-age instan
 test "read deployed empty state before first new launch" {
     provide { std.sys.MemFs, MockAws } {
         let empty = "{\"token\":\"\",\"born\":0,\"instance\":\"\",\"host\":\"\",\"heartbeat\":0,\"activity\":0,\"draining\":0,\"terminating\":false}"
-        std.sys.write_text("/item", "{\"payload\":{\"S\":${std.json.encode(empty)}}}")?
+        std.sys.write_text("/item", "{\"Item\":{\"payload\":{\"S\":${std.json.encode(empty)}}}}")?
         assert handle(config(), Event { action: "acquire" }, 10, "request-1")?.state == "starting"
     }
 }

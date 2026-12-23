@@ -1,102 +1,106 @@
 namespace controller;
 
-priv struct Problem { priv message: str }
-
-/// Neither events nor shell text become commands. CLI arguments are passed
-/// directly, and only the launch template + Runtime API provide EC2 inputs.
-priv fn execute(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
-    let cmd = std.sys.command(program)
-    for arg in args { std.sys.arg(mut cmd, arg) }
-    if program == "aws" { std.sys.timeout(mut cmd, 15_000_000_000) }
-    let out = std.sys.Process.run_status(cmd) ?? fail Problem { message: "cannot execute $program" }
-    if out.status is .Code { code: 0u8 } { return out.stdout }
-    fail Problem { message: "$program failed: ${out.stderr}" }
-}
-
-priv fn aws(args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
-    execute("aws", args)?.trim()
-}
-
-priv fn decode_item(item: str) -> str fails { Problem } {
-    if item == "null" { return "" }
-    let payload = std.json.Cursor.new(item).field("payload") ?? fail Problem { message: "missing lease payload" }
+priv fn decode_item(raw: str) -> str fails { Problem } {
+    let entry = std.json.Cursor.new(raw).get_field("Item") ?? fail Problem { message: "invalid GetItem response" }
+    let .Some(item) = entry else { return "" }
+    let payload = item.field("payload") ?? fail Problem { message: "missing lease payload" }
     let value = payload.field("S") ?? fail Problem { message: "invalid lease type" }
     let saved = value.as_str() ?? fail Problem { message: "invalid lease value" }
     if saved.is_empty() { fail Problem { message: "empty lease" } }
     saved
 }
 
-priv fn read_state(cfg: Config) -> str needs { std.sys.Process } fails { Problem } {
-    let item = aws(["dynamodb", "get-item", "--table-name", cfg.table.clone(),
-        "--key", "{\"id\":{\"S\":\"builder\"}}", "--consistent-read", "--query", "Item", "--output", "json"])?
-    decode_item(item)?
+priv fn read_state(cfg: Config) -> str needs { Api } fails { Problem } {
+    let table = std.json.encode(cfg.table)
+    decode_item(dynamo("GetItem", "{\"TableName\":$table,\"Key\":{\"id\":{\"S\":\"builder\"}},\"ConsistentRead\":true}")?)?
 }
 
 /// Compare-and-set on the exact previously read item, including when absent.
-/// Retried calls see whichever generation won the previous launch.
-priv fn commit(cfg: Config, previous: str, lease: Lease) -> str needs { std.sys.Process } fails { Problem } {
+priv fn commit(cfg: Config, previous: str, lease: Lease) -> str needs { Api } fails { Problem } {
     let next = std.json.encode(lease)
     if next == previous { return next }
     let payload = std.json.encode(next)
     let item = "{\"id\":{\"S\":\"builder\"},\"payload\":{\"S\":$payload}}"
-    let args: Vec<str> = ["dynamodb", "put-item", "--table-name", cfg.table.clone(), "--item", item, "--condition-expression"]
-    if previous.is_empty() {
-        args.push("attribute_not_exists(id)")
-    } else {
-        args.push("payload = :old")
-        args.push("--expression-attribute-values")
-        args.push("{\":old\":{\"S\":${std.json.encode(previous)}}}")
-    }
-    let _ = aws(args)?
+    let condition = if previous.is_empty() { "\"ConditionExpression\":\"attribute_not_exists(id)\"" }
+        else {
+            let prior = std.json.encode(previous)
+            "\"ConditionExpression\":\"payload = :old\",\"ExpressionAttributeValues\":{\":old\":{\"S\":$prior}}"
+        }
+    let table = std.json.encode(cfg.table)
+    let _ = dynamo("PutItem", "{\"TableName\":$table,\"Item\":$item,$condition}")?
     next
-}
-
-priv fn launch(cfg: Config, token: str, subnet: str) -> str needs { std.sys.Process } fails { Problem } {
-    let nic = "DeviceIndex=0,SubnetId=$subnet,Groups=[${cfg.group}],AssociatePublicIpAddress=true,DeleteOnTermination=true"
-    let id = aws(["ec2", "run-instances", "--launch-template", "LaunchTemplateId=${cfg.template}",
-        "--client-token", token.clone(), "--network-interfaces", nic, "--count", "1", "--query", "Instances[0].InstanceId", "--output", "text"])?
-    if !id.starts_with("i-") { fail Problem { message: "missing RunInstances id" } }
-    id
-}
-
-/// Resolve an uncertain launch on the next invocation. Avoid retrying a launch
-/// from a scheduled tick. Only a client can request additional capacity.
-priv fn recover(token: str) -> str needs { std.sys.Process } fails { Problem } {
-    let id = aws(["ec2", "describe-instances", "--filters", "Name=client-token,Values=$token",
-        "Name=instance-state-name,Values=pending,running,stopping,stopped",
-        "--query", "Reservations[].Instances[].InstanceId | [0]", "--output", "text"])?
-    if id.is_empty() || id == "None" { return "" }
-    if !id.starts_with("i-") { fail Problem { message: "unexpected DescribeInstances response" } }
-    id
-}
-
-@derive(std.Json)
-priv struct Worker {
-    priv id: str,
-    priv token: str,
-    priv started: str,
 }
 
 /// Reconcile only instances tagged by this launch template. A lost lease
 /// must not disable the cost ceiling. Give new instances time to appear.
-priv fn reconcile(cfg: Config, active: Lease, now: u64, grace: u64) needs { std.sys.Process } fails { Problem } {
-    let raw = aws(["ec2", "describe-instances", "--filters", "Name=tag:Project,Values=${cfg.project}",
-        "Name=tag:Role,Values=worker", "Name=tag:aws:ec2launchtemplate:id,Values=${cfg.template}",
-        "Name=instance-state-name,Values=pending,running,stopping,stopped",
-        "--query", "Reservations[].Instances[].{id:InstanceId,token:ClientToken,started:LaunchTime}", "--output", "json"])?
-    let workers = std.json.decode<Vec<Worker>>(raw) ?? fail Problem { message: "invalid worker inventory" }
+priv fn reconcile(cfg: Config, active: Lease, now: u64, grace: u64) needs { Api } fails { Problem } {
+    let project = escape(cfg.project)
+    let template = escape(cfg.template)
+    let filters = "Filter.2.Name=tag%3AProject&Filter.2.Value.1=$project&Filter.3.Name=tag%3ARole&Filter.3.Value.1=worker"
+    filters.push("&Filter.4.Name=tag%3Aaws%3Aec2launchtemplate%3Aid&Filter.4.Value.1=$template")
+    let workers = describe(filters)?
     for w in workers {
         if w.id == active.instance || (active.instance.is_empty() && !active.token.is_empty() && w.token == active.token) { continue }
         let start = std.time.parse_rfc3339(w.started) ?? fail Problem { message: "invalid worker launch time" }
         if elapsed(now, start.ns.to_u64() / 1_000_000_000u64) >= grace {
-            let _ = aws(["ec2", "terminate-instances", "--instance-ids", w.id.clone()])?
+            terminate(w.id)?
         }
     }
 }
 
-priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs { std.sys.Process } fails { Problem } {
+/// Record the zone and token before every attempt. Only a definitive
+/// capacity rejection can advance to another zone within this invocation.
+priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> Reply needs { Api } fails { Problem } {
+    let zones = cfg.subnets.split(",")
+    if lease.subnet.is_empty() { lease.subnet = zones[0].clone() }
+    if elapsed(now, lease.activity) > 90 { lease.born = now }
+    lease.activity = now
+    let current = previous.clone()
+    loop {
+        lease.attempting = true
+        let saved = commit(cfg, current, lease)?
+        let attempt = try launch(cfg, lease.token, lease.subnet)
+        lease.attempting = false
+        match attempt {
+            .Ok(id) => {
+                lease.instance = id
+                lease.born = now
+                let _ = commit(cfg, saved, lease)?
+                return Reply { state: "starting" }
+            },
+            .Err(Problem { message, code }) => {
+                if code == "InsufficientInstanceCapacity" {
+                    let next = ""
+                    for i in 1..zones.len() {
+                        if lease.subnet == zones[i - 1] { next = zones[i].clone(); break }
+                    }
+                    if !next.is_empty() {
+                        lease.subnet = next
+                        current = saved
+                        continue
+                    }
+                    // Every zone definitely rejected this request. Let the next
+                    // client poll retry the full list, retaining the launch token.
+                    lease.subnet = zones[0].clone()
+                }
+                let transient = code == "VcpuLimitExceeded" || code == "InsufficientInstanceCapacity"
+                if transient && elapsed(now, lease.born) < 90 {
+                    let _ = commit(cfg, saved, lease)?
+                    return Reply { state: "starting" }
+                }
+                if transient || code == "UnauthorizedOperation" || code == "InvalidParameterValue" {
+                    let _ = commit(cfg, saved, Lease {})?
+                }
+                // On a transport error the persisted lease still says attempting.
+                fail Problem { message, code }
+            },
+        }
+    }
+}
+
+priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs { Api } fails { Problem } {
     let previous = read_state(cfg) catch {
-        Problem { message } => {
+        Problem { message, .. } => {
             if event.action == "tick" { reconcile(cfg, Lease {}, now, cfg.maximum)? }
             fail Problem { message }
         },
@@ -126,54 +130,17 @@ priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs {
             let id = recover(lease.token)?
             if !id.is_empty() && id != lease.instance { fail Problem { message: "lease instance mismatch" } }
             // A stale Describe response does not invalidate the recorded ID.
-            let _ = aws(["ec2", "terminate-instances", "--instance-ids", lease.instance.clone()]) catch {
-                Problem { message } => {
-                    if !message.contains("(InvalidInstanceID.NotFound)") { fail Problem { message } }
-                    ""
+            terminate(lease.instance) catch {
+                Problem { message, code } => {
+                    if code != "InvalidInstanceID.NotFound" { fail Problem { message, code } }
                 },
             }
         }
         let _ = commit(cfg, fenced, Lease {})?
         return Reply { state: "terminated" }
     }
-    if decision is .Launch {
-        let zones = cfg.subnets.split(",")
-        if lease.subnet.is_empty() { lease.subnet = zones[0].clone() }
-        if elapsed(now, lease.activity) > 90 { lease.born = now }
-        lease.activity = now
-        // Record uncertainty BEFORE the call. EC2 client tokens are zonal.
-        // A timeout can never authorize an attempt in another zone.
-        lease.attempting = true
-        let saved = commit(cfg, previous, lease)?
-        lease.instance = launch(cfg, lease.token, lease.subnet) catch {
-            Problem { message } => {
-                let quota = message.contains("(VcpuLimitExceeded)")
-                let capacity = message.contains("(InsufficientInstanceCapacity)")
-                lease.attempting = false
-                if quota && elapsed(now, lease.born) < 90 {
-                    let _ = commit(cfg, saved, lease)?
-                    return Reply { state: "starting" }
-                }
-                if capacity {
-                    for i in 1..zones.len() {
-                        if lease.subnet == zones[i - 1] {
-                            lease.subnet = zones[i].clone()
-                            let _ = commit(cfg, saved, lease)?
-                            return Reply { state: "starting" }
-                        }
-                    }
-                }
-                if quota || capacity || message.contains("(UnauthorizedOperation)") || message.contains("(InvalidParameterValue)") {
-                    let _ = commit(cfg, saved, Lease {})?
-                }
-                fail Problem { message }
-            },
-        }
-        lease.attempting = false
-        lease.born = now
-        lease.activity = now
-        let _ = commit(cfg, saved, lease)?
-    } else { let _ = commit(cfg, previous, lease)? }
+    if decision is .Launch { return start_worker(cfg, mut lease, previous, now)? }
+    let _ = commit(cfg, previous, lease)?
     if decision is .Retire {
         if event.action == "heartbeat" { return Reply { state: "retiring" } }
         return Reply { state: "draining" }

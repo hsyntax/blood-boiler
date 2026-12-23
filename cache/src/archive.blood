@@ -19,6 +19,13 @@ priv fn object(name: str) -> bool {
     digest(key[1u64..key.len()])
 }
 
+priv fn package_receipt(name: str) -> bool {
+    for prefix in [".git-", ".tag-", ".ws-none-", ".ws-"] {
+        if name.starts_with(prefix) { return digest(name[prefix.len()..name.len()]) }
+    }
+    false
+}
+
 priv fn allowed(path: str) -> bool {
     if path.contains("\\") || path.contains("\n") || path.contains("\r") { return false }
     let p = path.split("/")
@@ -33,7 +40,7 @@ priv fn allowed(path: str) -> bool {
         return pair.len() == 2 && digest(pair[0]) && (pair[1] == "k2r" || pair[1] == "k2g")
     }
     if p[0] != "packages" { return false }
-    if p.len() == 2 { return p[1].starts_with(".git-") && digest(p[1][5u64..p[1].len()]) }
+    if p.len() == 2 { return package_receipt(p[1]) }
     digest(p[1])
 }
 

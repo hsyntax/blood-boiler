@@ -2,5 +2,14 @@ Package {
     name: "controller"
     src: "src"
     entry: "controller.main"
+    deps: [Dep { name: "xml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["boiler_request"]
+        linux: Link {
+            c_sources: ["transport.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["curl"]
+        }
+    }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

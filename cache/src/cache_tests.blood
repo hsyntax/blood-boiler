@@ -94,11 +94,15 @@ test "pruning removes whole expired or oversized entries and preserves unrelated
         defer std.sys.Fs.close_quiet(move lock)
         std.sys.Fs.lock(lock, .Shared)?
         assert (try snapshot(root, root)).is_err()
-        std.sys.write_text("$base/packages/.git-$HASH", HASH)?
+        for prefix in [".git-", ".tag-", ".ws-", ".ws-none-"] {
+            std.sys.write_text("$base/packages/$prefix$HASH", HASH)?
+        }
         std.sys.Fs.make_dir_all("$root/next")?
         assert select_files(base, "$root/next", std.sys.Clock.wall().ns + 1_000_000_000, MAX_BYTES)?.is_empty()
         assert !std.sys.Fs.exists("$base/objects/o$HASH.o")?
         assert std.sys.Fs.exists("$base/objects/plan.key")?
-        assert std.sys.Fs.exists("$base/packages/.git-$HASH")?
+        for prefix in [".git-", ".tag-", ".ws-", ".ws-none-"] {
+            assert std.sys.Fs.exists("$base/packages/$prefix$HASH")?
+        }
     }
 }

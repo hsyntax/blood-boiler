@@ -110,7 +110,7 @@ runcmd:
     install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
     echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
     apt-get -o Acquire::Retries=4 update
-    apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip clang lld build-essential git
+    apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip clang lld build-essential git libcurl4-openssl-dev
     # Version and binary fingerprints cover both the AMI and live package updates.
     LC_ALL=C dpkg-query -W > blood-packages
     sha256sum /usr/bin/clang /usr/bin/ld.lld >> blood-packages

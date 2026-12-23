@@ -15,12 +15,13 @@ Run `blood` as usual. **blood-boiler** starts an ephemeral EC2 worker on demand 
 
 ## Try it locally
 
-Use Linux x86-64, Blood 0.0.19 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git, and rsync 3.1+. Keep the original Blood compiler installed. The [offline integration test](wrapper/README.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
+Use Linux x86-64, Blood 0.0.19 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git, and rsync 3.1+. Building the controller also requires libcurl headers and libraries (`libcurl4-openssl-dev` on Ubuntu 24.04). Keep the original Blood compiler installed. The [offline integration test](wrapper/README.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
 
 Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler. The controller uses Blood's `verify` package as a test-only dependency. Its [lease model](controller/src/model_tests.blood) explores the production transition function across a finite set of clock values, delayed events, failed launches and interrupted termination. The model assumes serialized decisions. Real AWS and Tailscale calls still need a deployment test.
 
 ```sh
 export BLOOD_REMOTE=never
+(cd controller && blood pkg fetch)
 for component in controller worker cache wrapper; do
   (cd "$component" && blood test src/ && blood check src/ && blood lint src/) || exit 1
 done
@@ -32,6 +33,7 @@ Build on Linux x86-64 with glibc 2.39 or earlier, such as Ubuntu 24.04. The pack
 
 ```sh
 export BLOOD_REAL="$HOME/.blood/bin/blood"
+(cd controller && "$BLOOD_REAL" pkg fetch)
 (cd packaging && BLOOD_REMOTE=never "$BLOOD_REAL" run packaging.main)
 ```
 
@@ -58,11 +60,13 @@ Use `BLOOD_REMOTE=auto` for local fallback on acquisition failure. Set `BLOOD_RE
 
 ## Lifecycle
 
-1. **Acquire.** The client invokes Lambda with an acquire request. The [controller](controller/src/lifecycle.blood) serializes transitions and records the selected subnet and EC2 client token in DynamoDB before launching. Only a definite capacity rejection permits a retry in another availability zone. A lost response triggers lookup by client token. Concurrent callers poll for the same worker.
+1. **Acquire.** The client invokes Lambda with an acquire request. The [controller](controller/src/lifecycle.blood) serializes transitions and records the selected subnet and EC2 client token in DynamoDB before launching. A definite capacity rejection lets the same invocation immediately try the next availability zone. A lost response triggers lookup by client token. Concurrent callers poll for the same worker.
 2. **Boot.** [Cloud-init](infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/blood`, installs the checksum-pinned deployment artifacts, joins Tailscale with the EC2 role, and starts the [worker](worker/src/service.blood). The worker attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
 3. **Sync.** Git selects tracked and non-ignored untracked files, including local edits. The client turns that list into rsync include rules and sends changes directly from the checkout over Tailscale SSH. Rsync deletes stale remote files. Review the inputs for secrets. Exclusions do not provide secret detection. Source and compiler output bypass Lambda.
 4. **Execute.** A lease spans upload, execution and fetch. Different worktrees can use different slots concurrently. The worker streams the compiler's output, and the client downloads successful executable builds. Qualified `blood run` entries on Linux x86-64 build remotely and run on the client.
-5. **Drain.** The worker reports every 30 seconds. After 10 idle minutes, it closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration also handles an abrupt loss of the host.
+5. **Drain.** The worker reports every 30 seconds. After a failed heartbeat, the first retry waits 500–999 ms. Subsequent delays double with random jitter up to 30 seconds. After 10 idle minutes, it closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration also handles an abrupt loss of the host.
+
+The controller calls DynamoDB and EC2 directly over HTTPS. Its [libcurl binding](controller/transport.c) signs requests with the Lambda role's temporary credentials and reuses connections. The runtime also uses libcurl for Lambda events and replies. The client and worker still use AWS CLI v2 for Lambda invocation and the worker uses it for S3 transfers.
 
 The [scheduled watchdog](infra/controller.tf) runs every minute. Defaults allow 15 minutes to bootstrap. After 90 seconds without a heartbeat, the controller withholds the worker from clients. Five minutes of silence triggers termination, with a 75-second grace period on recovery from a controller outage. The watchdog checks for orphaned workers with the project, role and launch template tags. It allows three minutes for new instances and enforces the hard age limit even if it cannot read the lease. Watchdog failures trigger a CloudWatch alarm. The alarm has no notification destination by default.
 

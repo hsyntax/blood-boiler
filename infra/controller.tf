@@ -14,7 +14,6 @@ resource "aws_lambda_function" "controller" {
   reserved_concurrent_executions = 1
   environment {
     variables = {
-      AWS_MAX_ATTEMPTS     = "1"
       BLOOD_TABLE          = aws_dynamodb_table.controller.name
       BLOOD_TEMPLATE       = aws_launch_template.worker.id
       BLOOD_PROJECT        = var.name
