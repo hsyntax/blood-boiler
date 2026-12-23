@@ -90,8 +90,8 @@ compiler paths bypass the wrapper and prevent recursion.
 ## Operation
 
 Set `BLOOD_BUILDER_TIMING=1` to print source sync time to stderr after a
-successful upload. The total adds local staging (Git file selection and
-the temporary mirror) and remote rsync (including SSH and checksum checks).
+successful upload. The total adds manifest preparation (Git file selection,
+exclusion checks and rsync rules) and rsync (including SSH and checksums).
 It excludes worker startup, workspace reservation, compiler upload and
 compilation. For example, with the shell function enabled, run
 `BLOOD_BUILDER_TIMING=1 blood check compiler/drive/`.
@@ -142,8 +142,12 @@ independent six-hour limit. A disconnected client cannot resume an interrupted j
 
 Only use with a trusted builder and other trusted users of that builder.
 `git ls-files` selects tracked files plus non-ignored untracked files, including
-local edits. A temporary rsync mirror reuses local hard links where possible.
-Rsync checksums the remote tree and deletes stale paths. Common credential files,
+local edits. The wrapper converts these paths and their parent directories
+to literal, root-relative rsync include rules. Rsync reads directly from the
+checkout, checksums files and deletes stale or newly ignored paths on the
+worker. Avoid editing files during transfer. Symlinks pointing outside the
+checkout are skipped. A symlink with a non-UTF-8 name blocks remote execution
+because the wrapper cannot verify its target. Common credential files,
 Git internals and Blood stores are excluded. A tracked exclusion blocks remote
 execution. Use Git ignore rules for untracked output and dependency directories
 such as `target` and `node_modules`. Exclusions are a guardrail. Other tracked
@@ -176,16 +180,19 @@ and Blood compiler locally. No credentials or cloud resources are required.
   cd "$sandbox/client"
   echo 'Package { name: "probe" }' > package.blood
   echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
-  touch .env untracked
+  touch .env untracked later-ignored
   wrapper build --dev probe.main -o "$sandbox/result file"
   "$sandbox/result file"
   wrapper run probe.main -- "two words"
   set -- "$sandbox"/server/workspaces/*/src
   test -f "$1/untracked"
+  test -f "$1/later-ignored"
   test ! -e "$1"/.env
   rm untracked
+  echo later-ignored > .gitignore
   wrapper check
   test ! -e "$1"/untracked
+  test ! -e "$1"/later-ignored
   test -z "$(ls -A "$sandbox/server/jobs")"
 )
 ```

@@ -15,11 +15,6 @@ priv fn stream(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.I
     status(std.sys.Process.run_status(cmd)?.status)
 }
 
-priv fn transfer(argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Problem } {
-    let result = stream(argv)?
-    if result != 0 { fail Problem { message: "rsync failed ($result)" } }
-}
-
 // rsync's '-l builder' form is unsupported by tailscale ssh. This fixed
 // adapter prepends the user to argv[1]. It never evaluates input as code.
 priv const RSH: str = "sh -c 'exec tailscale ssh \"builder@$$@\"' rsh"
@@ -62,7 +57,8 @@ priv fn acquire(tmp: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.En
 priv struct Session {
     priv host: str,
     priv worker: str,
-    priv staging_ns: u64,
+    priv manifest_ns: u64,
+    priv root: str,
     priv work: str,
     priv job: str,
     priv source: str,
@@ -160,10 +156,74 @@ priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-/// Git supplies the tracked and non-ignored untracked file names. A local
-/// hard-link mirror lets rsync delete previously uploaded files that disappeared
-/// or became ignored. Refuse tracked exclusions before paying to boot a worker.
-priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
+priv fn glob_byte(c: u8) -> bool { c == '*' || c == '?' || c == '[' }
+
+/// Use anchored, NUL-separated rules so Git names cannot introduce filter
+/// directives. Rsync treats backslashes literally unless a glob is present.
+priv fn include_path(mut rules: std.bytes.Bytes, path: [u8]) {
+    let glob = for c in path {
+        if glob_byte(c) { break true }
+    } else { false }
+    rules.push_str("/")
+    if glob {
+        for c in path {
+            if glob_byte(c) || c == '\\' { rules.push_str("\\") }
+            rules.push_byte(c)
+        }
+    } else { rules.push_bytes(path) }
+    rules.push_byte(0)
+}
+
+/// A receiver that skips an unsafe symlink can leave the previous file
+/// in place. Omit the link on the sender too, so deletion still takes effect.
+priv fn selected_file(root: str, name: [u8]) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let stat = std.sys.Fs.stat_os(std.path.OsPath.from_str(root).join(name)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { kind: .NotDir, .. } => return false,
+        e => fail e,
+    }
+    if !(stat.kind is .Symlink) { return stat.kind is .File }
+    let path = std.text.from_utf8_slice(name) ?? fail Problem { message: "cannot check a non-UTF-8 symlink name" }
+    let target = std.sys.Fs.read_link("$root/$path")?
+    if target.starts_with("/") { return false }
+    let parent = std.path.parent(path) ?? "."
+    let resolved = std.path.normalize("$parent/$target")
+    resolved != ".." && !resolved.starts_with("../")
+}
+
+/// Include only the parent directories needed to reach selected files.
+/// Adjacent Git entries often share the whole directory prefix.
+priv fn source_rules(root: str, files: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let rules = std.bytes.Bytes.with_capacity(files.len())
+    let start: u64 = 0
+    let previous: u64 = 0
+    let previous_end: u64 = 0
+    while start < files.len() {
+        let end = std.bytes.find_byte(files.view_of(), start, files.len(), 0)
+        let name = files.view_range(start, end)
+        if end > start && files[end - 1] != '/' && selected_file(root, name)? {
+            let shared = std.bytes.common_prefix_len(files.view_range(previous, previous_end), name)
+            for i in shared..name.len {
+                if name[i] == '/' { include_path(mut rules, name[0..i + 1]) }
+            }
+            include_path(mut rules, name)
+            previous = start
+            previous_end = end
+        }
+        start = end + 1
+    }
+    rules.into_vec()
+}
+
+priv fn exclusions() -> Vec<str> {
+    [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
+        "*.key", "*.p12", "*.pfx", "*.tfstate*", ".netrc", ".npmrc", "id_rsa*", "id_ed25519*",
+        "credentials", "credentials.json"]
+}
+
+/// Refuse tracked exclusions before paying to boot a worker.
+priv fn prepare_manifest(root: str, tmp: str) needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, Problem }
 {
     let manifest = "$tmp/files"
@@ -173,13 +233,7 @@ priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
         fail Problem { message: "remote builds require a Git working tree" }
     }
     let tracked: Vec<str> = ["git", "-C", root.clone(), "ls-files", "--cached", "-z", "--"]
-    let cmd: Vec<str> = ["rsync", "-ltp", "--from0", "--files-from=$manifest", "--safe-links",
-        "--ignore-missing-args", "--link-dest=$root"]
-    for pattern in [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
-        "*.key", "*.p12", "*.pfx", "*.tfstate*", ".netrc", ".npmrc", "id_rsa*", "id_ed25519*",
-        "credentials", "credentials.json"] {
-        cmd.push("--exclude=$pattern")
-        cmd.push("--exclude=**/$pattern/***")
+    for pattern in exclusions() {
         tracked.push(":(glob)**/$pattern")
         tracked.push(":(glob)**/$pattern/**")
     }
@@ -190,17 +244,27 @@ priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
     if !excluded.stdout.is_empty() {
         fail Problem { message: "tracked files match credential or store exclusions, refusing an incomplete remote build" }
     }
-    cmd.push("--")
-    cmd.push("$root/")
-    cmd.push("$tmp/src/")
-    transfer(cmd)?
+    std.sys.Fs.write("$tmp/include", source_rules(root, std.sys.Fs.read(manifest)?)?)?
 }
 
-priv fn sync_timing(staging_ns: u64, upload_ns: u64) -> str {
-    let staging = (staging_ns + 500_000) / 1_000_000
+/// --files-from alone leaves stale siblings on the receiver. Walk the
+/// allowlisted tree so --delete-excluded also removes newly ignored files.
+priv fn source_command(root: str, tmp: str, destination: str) -> Vec<str> {
+    let cmd: Vec<str> = ["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete-excluded", "--from0"]
+    for pattern in exclusions() { cmd.push("--exclude=$pattern") }
+    cmd.push("--include-from=$tmp/include")
+    cmd.push("--exclude=*")
+    cmd.push("--")
+    cmd.push("$root/")
+    cmd.push("$destination/")
+    cmd
+}
+
+priv fn sync_timing(manifest_ns: u64, upload_ns: u64) -> str {
+    let manifest = (manifest_ns + 500_000) / 1_000_000
     let transfer_ms = (upload_ns + 500_000) / 1_000_000
-    let total = staging + transfer_ms
-    "blood-builder: source sync $total ms (staging $staging ms, rsync $transfer_ms ms)"
+    let total = manifest + transfer_ms
+    "blood-builder: source sync $total ms (manifest $manifest ms, rsync $transfer_ms ms)"
 }
 
 priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_local: bool, seed: str) -> u8
@@ -224,10 +288,10 @@ priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_loc
     }
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     let started = std.sys.Clock.now()
-    upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete", "--", "$tmp/src/", "${s.host}:${s.source}/"])?
+    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}"))?
     let upload_ns = std.sys.Clock.now() - started
     if (std.sys.Env.var("BLOOD_BUILDER_TIMING") ?? "") == "1" {
-        std.sys.Stdio.eprintln(sync_timing(s.staging_ns, upload_ns))
+        std.sys.Stdio.eprintln(sync_timing(s.manifest_ns, upload_ns))
     }
     upload(s, watch, mut pulse, ["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
     let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]

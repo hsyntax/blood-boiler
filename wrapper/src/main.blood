@@ -73,11 +73,11 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
         fail Problem { message: "choose TMPDIR outside the source tree" }
     }
     let started = std.sys.Clock.now()
-    snapshot(root, tmp)?
-    let staging_ns = std.sys.Clock.now() - started
+    prepare_manifest(root, tmp)?
+    let manifest_ns = std.sys.Clock.now() - started
     let host = acquire(tmp)?
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
-    let s = Session { host, worker, staging_ns, work: work.clone(), job: job.clone(),
+    let s = Session { host, worker, manifest_ns, root: root.clone(), work: work.clone(), job: job.clone(),
         source: "$base/workspaces/$work/src", dir: "$base/jobs/$job" }
     s
 }
