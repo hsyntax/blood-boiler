@@ -62,6 +62,8 @@ Attach the policy identified by `terraform output -raw client_policy_arn` to you
 
 ## Operation and cleanup
 
+On a quick restart, EC2 can still count the previous instance against the regional vCPU quota. For the first 90 seconds after a launch request, the controller treats `VcpuLimitExceeded` as pending. Each client poll retries with the original EC2 client token. Persistent quota errors appear in the Lambda logs and fail the acquisition.
+
 The default idle interval is 900 seconds. The hard lifetime limit defaults to 21,600 seconds, including active jobs. Configure `idle_seconds` and `max_seconds` before deployment. If startup fails, inspect the Lambda log group and the EC2 console output. For a running instance an administrator can inspect the cloud-init output and the `blood-tailnet` and `blood-worker` systemd journals. Check that `/srv/blood` is a mount and that the worker's user manager exposes CPU and memory controllers.
 
 The worker only formats the one device identified as Amazon EC2 NVMe Instance Storage. It fails startup when that disk is missing or ambiguous. The disposable 20 GiB root volume is encrypted and deleted on termination. Avoid stopping and restarting workers because the instance store will be erased. Cache objects expire after 30 days by object age. Incomplete uploads expire after one day. The bucket's bootstrap artifacts and ECR images remain billable between builds. The log group retains seven days of logs.

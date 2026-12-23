@@ -40,6 +40,9 @@ priv fn mock_aws(args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoE
 priv layer MockAws: std.sys.Process needs { std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         if cmd.program != "aws" { fail std.sys.io(std.sys.IoKind.Invalid, cmd.program) }
+        if cmd.args[1] == "run-instances" && std.sys.Fs.exists("/quota")? {
+            return std.sys.Output { status: .Code { code: 254u8 }, stdout: "", stderr: "An error occurred (VcpuLimitExceeded) when calling the RunInstances operation" }
+        }
         std.sys.Output { status: .Code { code: 0u8 }, stdout: mock_aws(cmd.args)?, stderr: "" }
     }
     fn self_path() -> str fails { std.sys.IoError } { "/test" }
@@ -64,6 +67,28 @@ test "persisted worker launch, ready state, idle drain and cleanup" {
         assert handle(config(), Event { action: "drained", instance: "i-123" }, 1000, "done")?.state == "terminated"
         assert std.sys.Fs.exists("/terminated")?
         assert handle(config(), pulse(true), 1010, "stale")?.state == "error"
+    }
+}
+
+test "quota held by a terminating worker retries on acquire with the original token" {
+    provide { std.sys.MemFs, MockAws } {
+        std.sys.write_text("/quota", "")?
+        let acquire = Event { action: "acquire" }
+        assert handle(config(), acquire, 10, "request-1")?.state == "starting"
+        assert !std.sys.Fs.exists("/instance")?
+        std.sys.Fs.remove("/quota")?
+        assert handle(config(), acquire, 40, "request-2")?.state == "starting"
+        assert handle(config(), pulse(true), 60, "ready")?.host == "100.100.0.1"
+    }
+}
+
+test "persistent quota errors surface after the shutdown grace period" {
+    provide { std.sys.MemFs, MockAws } {
+        std.sys.write_text("/quota", "")?
+        let acquire = Event { action: "acquire" }
+        assert handle(config(), acquire, 10, "request-1")?.state == "starting"
+        let denied = try handle(config(), acquire, 100, "request-2")
+        assert denied.is_err()
     }
 }
 

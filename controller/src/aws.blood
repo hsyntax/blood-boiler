@@ -96,7 +96,16 @@ priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs {
     }
     let saved = commit(cfg, previous, lease)?
     if decision is .Launch {
-        lease.instance = launch(cfg, lease.token)?
+        // EC2 counts a shutting-down worker against the regional vCPU quota.
+        // Let the next acquire retry with the same persisted client token.
+        lease.instance = launch(cfg, lease.token) catch {
+            Problem { message } => {
+                if message.contains("(VcpuLimitExceeded)") && elapsed(now, lease.born) < 90 {
+                    return Reply { state: "starting" }
+                }
+                fail Problem { message }
+            },
+        }
         let _ = commit(cfg, saved, lease)?
     }
     if decision is .Serve { return Reply { state: "ready", host: lease.host } }
