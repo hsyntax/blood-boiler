@@ -7,7 +7,7 @@ Use one deployment per trusted team. Terraform owns the launch template. The con
 - Use Terraform 1.7 or later and AWS CLI v2. Authenticate to the intended commercial AWS account, then check `aws sts get-caller-identity`. The operator needs deployment permissions for the resources in this directory, including ECR image push, Lambda image repository policy management and IAM role passing. Keep Terraform state private and use a locking backend for shared deployments.
 - The default region is `us-east-1`. Check the regional EC2 Standard On-Demand vCPU quota for 32 vCPUs on `c8id.8xlarge` or 64 on `c8id.16xlarge`. Lambda needs quota to reserve one execution while leaving 100 unreserved. Terraform provisions a subnet per eligible standard availability zone. Set `availability_zone` to restrict launches to one zone and disable capacity fallback.
 - An account administrator must enable [AWS outbound identity federation](https://tailscale.com/docs/features/workload-identity-federation) once under IAM account settings. Verify with `aws iam get-outbound-web-identity-federation-info`. Terraform reads this account-wide setting so destroying one stack leaves other workloads alone.
-- Configure the [Tailscale Terraform provider](https://registry.terraform.io/providers/tailscale/tailscale/latest/docs) via its environment variables, for example `TAILSCALE_TAILNET` and `TAILSCALE_API_KEY`, using credentials that can manage federated identities for `tag:blood-builder`. These credentials stay on the deploying machine. The launch template only holds the public federation client ID and audience.
+- Configure the [Tailscale Terraform provider](https://registry.terraform.io/providers/tailscale/tailscale/latest/docs) via its environment variables, for example `TAILSCALE_TAILNET` and `TAILSCALE_API_KEY`, using credentials that can manage federated identities for `tag:blood-boiler`. These credentials stay on the deploying machine. The launch template only holds the public federation client ID and audience.
 - Build the binaries and toolchain archive as described in the repository README. The input directory defaults to `../dist` and must contain `worker`, `cache` and `toolchain.tar.zst`. The archive must unpack directly to `bin/blood` and its runtime assets. Ensure the compiler and assets are readable by the unprivileged builder user.
 
 ## Tailnet policy
@@ -17,12 +17,12 @@ Merge the following example into the existing policy after replacing the example
 ```json
 {
   "groups": { "group:build-users": ["developer@example.com"] },
-  "tagOwners": { "tag:blood-builder": ["autogroup:admin"] },
+  "tagOwners": { "tag:blood-boiler": ["autogroup:admin"] },
   "grants": [
-    { "src": ["group:build-users"], "dst": ["tag:blood-builder"], "ip": ["tcp:22"] }
+    { "src": ["group:build-users"], "dst": ["tag:blood-boiler"], "ip": ["tcp:22"] }
   ],
   "ssh": [
-    { "action": "accept", "src": ["group:build-users"], "dst": ["tag:blood-builder"], "users": ["builder"] }
+    { "action": "accept", "src": ["group:build-users"], "dst": ["tag:blood-boiler"], "users": ["builder"] }
   ]
 }
 ```

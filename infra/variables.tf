@@ -7,7 +7,7 @@ variable "region" {
 variable "name" {
   description = "Environment name and tag used to restrict controller permissions."
   type        = string
-  default     = "blood-builder"
+  default     = "blood-boiler"
   validation {
     condition     = can(regex("^[a-z][a-z0-9-]{1,34}[a-z0-9]$", var.name))
     error_message = "Choose 3 to 36 lowercase alphanumeric or hyphen characters, starting with a letter and ending in a letter or number."

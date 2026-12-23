@@ -71,7 +71,7 @@ write_files:
   - path: /etc/systemd/system/blood-tailnet.service
     content: |
       [Unit]
-      Description=Join the ephemeral Blood builder to the tailnet
+      Description=Join the ephemeral Blood Boiler to the tailnet
       Wants=network-online.target
       After=network-online.target tailscaled.service
       Requires=tailscaled.service
@@ -81,7 +81,7 @@ write_files:
       Type=oneshot
       RemainAfterExit=yes
       Environment=AWS_REGION=${region}
-      ExecStart=/usr/bin/tailscale up --ssh --auth-exchange-attempts=4 --hostname=${controller} --advertise-tags=tag:blood-builder --client-id=${client_id}?ephemeral=true&preauthorized=true --audience=${audience}
+      ExecStart=/usr/bin/tailscale up --ssh --auth-exchange-attempts=4 --hostname=${controller} --advertise-tags=tag:blood-boiler --client-id=${client_id}?ephemeral=true&preauthorized=true --audience=${audience}
       ExecStop=/usr/bin/tailscale logout
       TimeoutStopSec=10
 

@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2200" height="1024" viewBox="0 0 1100 512" role="img" aria-labelledby="title desc">
+<title id="title">How blood-boiler runs a build</title>
+<desc id="desc">Lambda starts an ephemeral worker in your AWS account. Your checkout sends changes over Tailscale and receives results. The worker saves and restores caches using S3 and terminates after ten idle minutes by default. Local commands bypass AWS.</desc>
+<defs>
+  <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#273544"/></pattern>
+  <marker id="red" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#ff7773"/></marker>
+  <marker id="blue" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#79dace"/></marker>
+  <marker id="gray" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#acbdd2"/></marker>
+  <style>
+    text{font-family:"DejaVu Sans",sans-serif;fill:#f6f8fc;font-size:20px}
+    .cap{font-size:15px;font-weight:bold;letter-spacing:2.7px;fill:#afc0d5}
+    .label{font-weight:bold;font-size:23px}
+    .note{font-size:17px;fill:#c2cfdf}
+    .mono{font-family:"DejaVu Sans Mono",monospace;font-size:19px}
+    .pink{fill:#ff9087}.teal{fill:#89e5d9}
+    .box{fill:#172537;stroke:#40526a;stroke-width:1.5}
+    .icon{fill:none;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+    .wire{stroke-width:2.5;fill:none}
+  </style>
+</defs>
+<rect width="1100" height="512" rx="22" fill="#0d1623"/>
+<rect x="10" y="10" width="1080" height="492" rx="15" fill="url(#dots)"/>
+<rect x="652" y="16" width="432" height="480" rx="16" fill="#111f2e" stroke="#36465a" stroke-dasharray="5 5"/>
+<text x="36" y="45" class="cap">YOUR MACHINE</text>
+<text x="682" y="45" class="cap">YOUR AWS ACCOUNT</text>
+<rect x="34" y="65" width="326" height="264" rx="15" class="box"/>
+<rect x="51" y="83" width="292" height="53" rx="9" fill="#0c1520"/>
+<text x="69" y="116" class="mono"><tspan class="pink">$</tspan> blood build …</text>
+<path fill="#ff7773" d="M78 157C74 169 61 180 61 191a17 17 0 0 0 34 0c0-11-13-22-17-34Z"/>
+<path class="icon" stroke="#fff" d="M70 190q0 8 8 9"/>
+<text x="110" y="183" class="label">blood-boiler</text>
+<text x="110" y="207" class="note">Command shim</text>
+<path d="M55 230H338" stroke="#40526a"/>
+<path class="icon" stroke="#89e5d9" d="M60 265h15l6 6h16v23H60Zm0 12h37"/>
+<text x="110" y="276" class="label">Git checkout</text>
+<text x="110" y="302" class="note">Includes local edits</text>
+<path class="wire" stroke="#acbdd2" marker-end="url(#gray)" d="M72 329V392"/>
+<text x="96" y="367" class="note">Local-only commands</text>
+<rect class="box" x="34" y="399" width="326" height="77" rx="14"/>
+<path class="icon" stroke="#acbdd2" d="M62 426l11 10-11 10m16 0h16"/>
+<text x="110" y="445" class="label">Local compiler</text>
+<rect x="677" y="65" width="382" height="85" rx="14" class="box"/>
+<path class="icon" stroke="#ff9087" d="M701 90h12l17 36h7m-20-27-14 27" style="stroke-width:4"/>
+<text x="757" y="102" class="label">AWS Lambda</text>
+<text x="757" y="130" class="note">Starts or reuses a worker</text>
+<path d="M716 150v44" class="wire" stroke="#ff7773" marker-end="url(#red)"/>
+<text x="749" y="180" class="note">Terminates it after 10 min idle*</text>
+<rect x="677" y="201" width="382" height="124" rx="14" fill="#103337" stroke="#49aeaa" stroke-width="2"/>
+<g class="icon" stroke="#89e5d9" transform="translate(700 244)">
+  <rect width="34" height="34" rx="6"/><rect x="9" y="9" width="16" height="16" rx="2"/>
+  <path d="M10 0v-6m14 6v-6M10 34v6m14-6v6M0 10h-6m6 14h-6m40-14h6m-6 14h6"/>
+</g>
+<text x="757" y="239" class="label teal">Ephemeral EC2</text>
+<text x="757" y="269">Builds on local NVMe</text>
+<text x="757" y="298" class="note">Linux · x86-64</text>
+<path d="M706 325v66m24 8v-66" class="wire" stroke="#79dace" marker-end="url(#blue)"/>
+<text x="757" y="357" class="note">Save before shutdown</text>
+<text x="757" y="381" class="note">Restore on the next boot</text>
+<rect x="677" y="399" width="382" height="77" rx="14" class="box"/>
+<g class="icon" stroke="#89e5d9"><ellipse cx="717" cy="423" rx="18" ry="6"/><path d="M699 423v28c0 8 36 8 36 0v-28m-36 14c0 8 36 8 36 0"/></g>
+<text x="757" y="445" class="label">S3 build caches</text>
+<g text-anchor="middle">
+  <text x="517" y="90" class="pink">Request a worker</text>
+  <path d="M360 108h308" class="wire" stroke="#ff7773" stroke-dasharray="7 5" marker-end="url(#red)"/>
+  <text x="517" y="202" class="teal">Changed files</text>
+  <path d="M360 218h308" class="wire" stroke="#79dace" marker-end="url(#blue)"/>
+  <text x="517" y="258" class="note">rsync · Tailscale SSH</text>
+  <path d="M677 280H369" class="wire" stroke="#79dace" marker-end="url(#blue)"/>
+  <text x="517" y="312" class="teal">Results and artifacts</text>
+  <text x="511" y="444" class="note">* Default idle timeout</text>
+</g>
+</svg>

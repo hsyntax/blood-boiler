@@ -37,11 +37,11 @@ resource "aws_iam_instance_profile" "worker" {
 }
 
 resource "tailscale_federated_identity" "worker" {
-  description = "Blood builder"
+  description = "Blood Boiler"
   issuer      = data.aws_iam_outbound_web_identity_federation.account.issuer_identifier
   subject     = aws_iam_role.service["worker"].arn
   scopes      = ["auth_keys"]
-  tags        = ["tag:blood-builder"]
+  tags        = ["tag:blood-boiler"]
 }
 
 resource "aws_iam_role_policy" "worker" {

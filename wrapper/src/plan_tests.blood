@@ -1,7 +1,33 @@
 namespace wrapper;
 
+test "remote routing requires user config or an explicit override" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("boiler-home")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let dir = "$home/.config/blood-boiler"
+        std.sys.Fs.make_dir_all(dir)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            assert target()? is .None
+            std.sys.write_text("$dir/remote.json", "{}")?
+            let invalid = try { let _ = target()?; false } catch { Problem { .. } => true, e => fail e }
+            assert invalid
+            std.sys.write_text("$dir/remote.json", "{\"controller\":\"blood-boiler\",\"aws_region\":\"us-west-2\"}")?
+            assert target()? is .Some(.Lambda(c)) && c.controller == "blood-boiler" && c.aws_region == "us-west-2"
+            std.sys.Env.Test.set("BLOOD_CONTROLLER", "other")
+            assert target()? is .Some(.Lambda(override_config)) && override_config.controller == "other" && override_config.aws_region == ""
+            std.sys.Env.Test.set("BLOOD_BOILER_HOST", "local-test")
+            assert target()? is .Some(.Host(host)) && host == "local-test"
+        }
+    }
+}
+
 test "source sync reports rounded manifest and rsync times in milliseconds" {
-    assert sync_timing(1_900_000, 12_200_000) == "blood-builder: source sync 14 ms (manifest 2 ms, rsync 12 ms)"
+    assert sync_timing(1_900_000, 12_200_000, true) == "Source synced · 14 ms (manifest 2 ms, rsync 12 ms)"
+    assert sync_timing(300_000_000, 2_260_000_000, false) == "Source synced · 2.56s"
+    assert elapsed(1_050_000_000) == "1.05s"
+    assert elapsed(59_999_000_000) == "60.00s"
 }
 
 test "only a compiler build entry selects a local bootstrap compiler" {

@@ -1,15 +1,15 @@
 mock_provider "aws" {
   mock_resource "aws_iam_instance_profile" {
-    defaults = { arn = "arn:aws:iam::123456789012:instance-profile/blood-builder" }
+    defaults = { arn = "arn:aws:iam::123456789012:instance-profile/blood-boiler" }
   }
   mock_resource "aws_iam_role" {
-    defaults = { arn = "arn:aws:iam::123456789012:role/blood-builder" }
+    defaults = { arn = "arn:aws:iam::123456789012:role/blood-boiler" }
   }
   mock_resource "aws_lambda_function" {
-    defaults = { arn = "arn:aws:lambda:us-east-1:123456789012:function:blood-builder" }
+    defaults = { arn = "arn:aws:lambda:us-east-1:123456789012:function:blood-boiler" }
   }
   mock_resource "aws_ecr_repository" {
-    defaults = { repository_url = "123456789012.dkr.ecr.us-east-1.amazonaws.com/blood-builder" }
+    defaults = { repository_url = "123456789012.dkr.ecr.us-east-1.amazonaws.com/blood-boiler" }
   }
   mock_data "aws_availability_zones" {
     defaults = { names = ["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d"] }

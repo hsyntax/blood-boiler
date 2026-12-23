@@ -242,7 +242,7 @@ priv fn busy(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
 }
 
 priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let root = std.sys.Env.var("BLOOD_BUILDER_ROOT") ?? "/srv/blood"
+    let root = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
     if !root.starts_with("/") || root == "/" { return 2 }
     let action = std.sys.Env.arg(0) ?? ""
     if action == "serve" { return serve(root)? }

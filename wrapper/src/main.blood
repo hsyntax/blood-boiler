@@ -3,7 +3,10 @@ namespace wrapper;
 priv fn compiler() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, Problem }
 {
-    let real = std.sys.Env.var("BLOOD_REAL") ?? fail Problem { message: "set BLOOD_REAL to the absolute compiler path" }
+    let real = std.sys.Env.var("BLOOD_REAL") ?? {
+        let home = std.sys.Env.var("HOME") ?? fail Problem { message: "set BLOOD_REAL to the absolute compiler path" }
+        "$home/.blood/bin/blood"
+    }
     if !real.starts_with("/") { fail Problem { message: "BLOOD_REAL must be absolute" } }
     let resolved = std.sys.Fs.resolve(real)?
     if std.sys.Fs.resolve(std.sys.Process.self_path()?)? == resolved {
@@ -12,9 +15,14 @@ priv fn compiler() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     resolved
 }
 
-priv fn local(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn notice(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[blood-boiler] $message")
+}
+
+priv fn local(args: Vec<str>, reason: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
+    notice("Local execution · $reason")
     inherited(compiler()?, args)?
 }
 
@@ -58,16 +66,49 @@ priv fn workspace_id(root: str) -> str needs { std.sys.Env, std.sys.Process } fa
     std.enc.hex_32(std.hash.blake3(bytes.view_of()))
 }
 
-priv struct Remote { priv base: str, priv job: str }
+@derive(std.Json)
+priv struct Controller { priv controller: str, priv aws_region: str }
+
+priv enum Target { Host(str), Lambda(Controller) }
+
+/// Only a user-owned setting or an explicit environment override can
+/// enable uploads. Never look for a controller in the project being built.
+priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if std.sys.Env.var("BLOOD_BOILER_HOST") is .Some(host) { return .Some(.Host(host)) }
+    if std.sys.Env.var("BLOOD_CONTROLLER") is .Some(controller) {
+        return .Some(.Lambda(Controller { controller, aws_region: "" }))
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let file = "$home/.config/blood-boiler/remote.json"
+    if !std.sys.Fs.exists(file)? { return .None }
+    let raw = std.sys.Fs.read_text(file) catch {
+        std.Malformed { .. } => fail Problem { message: "invalid UTF-8 in $file" },
+        e => fail e,
+    }
+    let config = std.json.decode<Controller>(raw) ?? fail Problem { message: "invalid controller config in $file" }
+    if !safe_host(config.controller) || !safe_host(config.aws_region) {
+        fail Problem { message: "invalid controller or region in $file" }
+    }
+    .Some(.Lambda(config))
+}
+
+priv struct Remote { priv base: str, priv job: str, priv target: Target }
 
 priv fn connect(root: str, tmp: str, remote: Remote) -> Session
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
     let base = remote.base
     let job = remote.job
     let worker = std.sys.Env.var("BLOOD_WORKER") ?? "/usr/local/bin/blood-worker"
     if !safe_path(worker) || !safe_path(base) { fail Problem { message: "invalid remote path" } }
+    let location = match remote.target {
+        .Host(_) => "Tailscale",
+        .Lambda(config) => if config.aws_region.is_empty() {
+            std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "AWS"
+        } else { config.aws_region.clone() },
+    }
+    notice("Remote build · $location · preparing source list")
     let work = workspace_id(root)?
     if std.path.is_under_in(std.path.host_flavor(), tmp, root) {
         fail Problem { message: "choose TMPDIR outside the source tree" }
@@ -75,9 +116,13 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     let started = std.sys.Clock.now()
     prepare_manifest(root, tmp)?
     let manifest_ns = std.sys.Clock.now() - started
-    let host = acquire(tmp)?
+    let requested = std.sys.Clock.now()
+    let host = match remote.target {
+        .Host(value) => value.clone(),
+        .Lambda(config) => acquire(tmp, config)?,
+    }
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
-    let s = Session { host, worker, manifest_ns, root: root.clone(), work: work.clone(), job: job.clone(),
+    let s = Session { host, worker, manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
         source: "$base/workspaces/$work/src", dir: "$base/jobs/$job" }
     s
 }
@@ -90,19 +135,22 @@ priv fn run(args: Vec<str>) -> u8
     if mode != "always" && mode != "never" && mode != "auto" {
         fail Problem { message: "BLOOD_REMOTE must be auto, always or never" }
     }
-    if mode == "never" || (mode == "auto" && std.sys.Env.var("BLOOD_CONTROLLER") is .None &&
-            std.sys.Env.var("BLOOD_BUILDER_HOST") is .None) { return local(args)? }
+    if mode == "never" { return local(args, "BLOOD_REMOTE=never")? }
 
-    let base = std.sys.Env.var("BLOOD_BUILDER_ROOT") ?? "/srv/blood"
+    let base = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
     let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
     let job = std.enc.hex_str(nonce.view_of())
-    let .Some(p) = plan(args, "$base/jobs/$job/out/artifact") else { return local(args)? }
-    if local_settings() { return local(args)? }
+    let .Some(p) = plan(args, "$base/jobs/$job/out/artifact") else { return local(args, "local command or flags")? }
+    if local_settings() { return local(args, "client-specific build settings")? }
+    let .Some(destination) = target()? else {
+        if mode == "auto" { return local(args, "no remote controller configured")? }
+        fail Problem { message: "set BLOOD_CONTROLLER or configure a remote worker" }
+    }
 
     let cwd = std.path.resolve(".")?
     let root = project_root(cwd) catch {
         Problem { message, .. } => {
-            if mode == "auto" { return local(args)? }
+            if mode == "auto" { return local(args, message)? }
             fail Problem { message: message.clone() }
         },
         e => fail e,
@@ -110,11 +158,11 @@ priv fn run(args: Vec<str>) -> u8
     let bootstrap = p.compiler_build &&
         std.sys.Fs.exists("$root/compiler/package.blood")? && std.sys.Fs.exists("$root/std/package.blood")?
     if std.sys.Env.var("BLOOD_STD_STORE") is .Some(store) {
-        if !bootstrap || !(store.is_empty() || store == "0") { return local(args)? }
+        if !bootstrap || !(store.is_empty() || store == "0") { return local(args, "custom standard library")? }
     }
-    if bootstrap && (!std.os.linux() || !(std.os.host_arch_raw() is .Some(.X86_64))) { return local(args)? }
+    if bootstrap && (!std.os.linux() || !(std.os.host_arch_raw() is .Some(.X86_64))) { return local(args, "incompatible compiler seed")? }
     let seed = if bootstrap { compiler()? } else { "" }
-    let tmp = std.r#test.TempDir.with_prefix("blood-builder")?
+    let tmp = std.r#test.TempDir.with_prefix("blood-boiler")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let path = tmp.path()
     let output = if p.program is .Some { "$path/program" }
@@ -128,18 +176,16 @@ priv fn run(args: Vec<str>) -> u8
             fail Problem { message: "choose a separate output for the new compiler" }
         }
     }
-    let s = connect(root, path, Remote { base, job }) catch {
+    let s = connect(root, path, Remote { base, job, target: destination }) catch {
         Problem { message, .. } => {
             if mode == "auto" {
-                std.sys.Stdio.eprintln("blood-builder: $message, using local compiler")
-                return local(args)?
+                return local(args, message)?
             }
             fail Problem { message: message.clone() }
         },
         std.sys.IoError { kind, path: problem } => {
             if mode == "auto" {
-                std.sys.Stdio.eprintln("blood-builder: $problem: ${kind.message()}, using local compiler")
-                return local(args)?
+                return local(args, "$problem: ${kind.message()}")?
             }
             fail std.sys.io(kind, problem)
         },
@@ -150,8 +196,7 @@ priv fn run(args: Vec<str>) -> u8
     let result = run_session(s, path, request, output, p.program is .Some, seed) catch {
         Problem { message, code } => {
             if mode == "auto" && code == 75 {
-                std.sys.Stdio.eprintln("blood-builder: $message, using local compiler")
-                return local(args)?
+                return local(args, message)?
             }
             fail Problem { message, code }
         },
@@ -160,7 +205,7 @@ priv fn run(args: Vec<str>) -> u8
     if result == 0 && p.program is .Some(tail) {
         return inherited(output, tail) catch {
             std.sys.IoError { kind, path: file } => {
-                std.sys.Stdio.eprintln("blood-builder: $file: ${kind.message()}")
+                std.sys.Stdio.eprintln("blood-boiler: $file: ${kind.message()}")
                 if kind is .NotFound { 127u8 } else { 126u8 }
             },
         }
@@ -171,9 +216,9 @@ priv fn run(args: Vec<str>) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         run(std.os.args()) catch {
-            Problem { message, code } => { std.sys.Stdio.eprintln("blood-builder: $message"); code },
+            Problem { message, code } => { std.sys.Stdio.eprintln("blood-boiler: $message"); code },
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("blood-builder: $path: ${kind.message()}")
+                std.sys.Stdio.eprintln("blood-boiler: $path: ${kind.message()}")
                 2u8
             },
         }

@@ -6,7 +6,7 @@ Keep the wrapper separate from the original compiler. From the repository root
 with a packaged client, run the following on Linux.
 
 ```sh
-install -Dm755 dist/blood "$HOME/.local/blood-builder/bin/blood"
+install -Dm755 dist/blood "$HOME/.local/blood-boiler/bin/blood"
 ```
 
 To build the client from source first, run
@@ -14,32 +14,37 @@ To build the client from source first, run
 after creating `dist`. For a different Blood installation, substitute its stable
 launcher path everywhere below. Never use the wrapper itself as the seed.
 
-## Enable or disable
+## Enable for shells, scripts and agents
 
-For a Bash or Zsh session, define the following function. Put it in your shell
-startup file to enable it in future interactive sessions. Adjust the region and
-function name for your deployment. These assignments only affect this command.
+Put `$HOME/.local/bin` first on your PATH. The following Linux setup assumes its
+`blood` entry is absent or a symlink to your compiler. Keep the real compiler
+at `$HOME/.blood/bin/blood` or set `BLOOD_REAL` to its absolute path. Adjust the
+controller and region to match your deployment. Enabling this for your user
+allows supported commands in any trusted project to upload source and incur
+AWS charges.
 
 ```sh
-blood() {
-  BLOOD_REAL="$HOME/.blood/bin/blood" BLOOD_CONTROLLER=blood-builder \
-    AWS_REGION=us-west-2 "$HOME/.local/blood-builder/bin/blood" "$@"
-}
+mkdir -p "$HOME/.local/bin" "$HOME/.config/blood-boiler"
+printf '%s\n' '{"controller":"blood-boiler","aws_region":"us-west-2"}' \
+  > "$HOME/.config/blood-boiler/remote.json"
+ln -sfnT "$HOME/.local/blood-boiler/bin/blood" "$HOME/.local/bin/blood"
+command -v blood
 blood --version
 ```
 
-Use `BLOOD_REMOTE=never blood ...` for one local invocation. Run
-`unset -f blood` to disable the function for this shell. Shell functions do
-not intercept direct executable paths. For scripts, invoke the wrapper by its
-absolute path with the same environment settings.
+Use `BLOOD_REMOTE=never blood ...` for a local invocation. Calling the real
+compiler directly bypasses the shim. Setting `BLOOD_CONTROLLER` overrides the
+file and uses the AWS CLI's normal region selection. `BLOOD_BOILER_HOST`
+takes precedence over both. No shell function or agent instructions are needed.
 
 ## Uninstall
 
-Remove the function from your shell startup file if you saved it there, then run
+Restore the original compiler symlink before removing the shim.
 
 ```sh
-unset -f blood 2>/dev/null || true
-rm -f "$HOME/.local/blood-builder/bin/blood"
+ln -sfnT "$HOME/.blood/bin/blood" "$HOME/.local/bin/blood"
+rm -f "$HOME/.config/blood-boiler/remote.json"
+rm -f "$HOME/.local/blood-boiler/bin/blood"
 command -v blood
 blood --version
 ```
@@ -49,7 +54,7 @@ deployment and caches alone.
 
 ## Build Blood from source
 
-From the Blood Git checkout with the function enabled, use the normal entry point.
+From the Blood Git checkout with the shim enabled, use the normal entry point.
 
 ```sh
 stage="$(mktemp -d)"
@@ -59,7 +64,7 @@ BLOOD_STD_STORE=0 "$stage/blood" build --std-store "$stage/std-store"
 ```
 
 For this entry in a Blood source tree on Linux x86-64, the wrapper resolves
-`BLOOD_REAL` on each invocation. Rsync checks the compiler against a per-workspace
+the real compiler on each invocation. Rsync checks the compiler against a per-workspace
 seed on NVMe under the workspace lease. It transfers a changed seed and runs it
 with the checkout's `std/` and `BLOOD_STD_STORE=0`. Switching the local default
 therefore switches the next self-build. The returned compiler is a separate
@@ -79,8 +84,8 @@ where `current` and `stage` are absolute toolchain directories, use
 ```sh
 git init -q
 git add -f -- .
-BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BLOOD_CONTROLLER=blood-builder \
-  AWS_REGION=us-west-2 "$HOME/.local/blood-builder/bin/blood" \
+BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BLOOD_CONTROLLER=blood-boiler \
+  AWS_REGION=us-west-2 "$HOME/.local/blood-boiler/bin/blood" \
   build blood.drive.main -o "$stage/blood"
 ```
 
@@ -89,12 +94,16 @@ compiler paths bypass the wrapper and prevent recursion.
 
 ## Operation
 
-Set `BLOOD_BUILDER_TIMING=1` to print source sync time to stderr after a
-successful upload. The total adds manifest preparation (Git file selection,
+The first line on stderr identifies local or remote execution. Cold starts,
+workspace waits, worker readiness, source sync time and local fallback reasons
+also appear on stderr. Compiler stdout stays available for JSON and pipelines.
+
+Set `BLOOD_BOILER_TIMING=1` to include a time breakdown after a successful
+upload. The total adds manifest preparation (Git file selection,
 exclusion checks and rsync rules) and rsync (including SSH and checksums).
 It excludes worker startup, workspace reservation, compiler upload and
-compilation. For example, with the shell function enabled, run
-`BLOOD_BUILDER_TIMING=1 blood check compiler/drive/`.
+compilation. For example, run
+`BLOOD_BOILER_TIMING=1 blood check compiler/drive/`.
 
 Use an AWS CLI v2 profile authorized to invoke the controller. The client needs Git,
 rsync 3.1 or newer, a POSIX shell, and a signed-in Tailscale client authorized to
@@ -108,8 +117,8 @@ to that workspace across sync, compilation and artifact download.
   controller runs locally.
 - `BLOOD_REMOTE=always` requires remote execution for supported invocations.
 - `BLOOD_REMOTE=never` passes everything through to `BLOOD_REAL`.
-- `BLOOD_BUILDER_HOST` directly selects a trusted Tailscale peer, bypassing Lambda.
-  `BLOOD_WORKER` and `BLOOD_BUILDER_ROOT` override the remote worker path and
+- `BLOOD_BOILER_HOST` directly selects a trusted Tailscale peer, bypassing Lambda.
+  `BLOOD_WORKER` and `BLOOD_BOILER_ROOT` override the remote worker path and
   filesystem root for testing.
 
 Supported invocations include check, test, read-only lint, bench, profile and
@@ -165,8 +174,8 @@ and Blood compiler locally. No credentials or cloud resources are required.
 ```sh
 (
   set -eu
-  export BLOOD_REAL="$(command -v blood)"
-  sandbox="$(mktemp -d /tmp/blood-builder.XXXXXXXX)"
+  export BLOOD_REAL="$HOME/.blood/bin/blood"
+  sandbox="$(mktemp -d /tmp/blood-boiler.XXXXXXXX)"
   trap 'rm -rf "$sandbox"' EXIT
   mkdir "$sandbox/bin" "$sandbox/server"
   git init -q "$sandbox/client"
@@ -175,8 +184,8 @@ and Blood compiler locally. No credentials or cloud resources are required.
   (cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$sandbox/bin/tailscale")
   ln -s tailscale "$sandbox/bin/aws"
   export PATH="$sandbox/bin:$PATH" BLOOD_WORKER="$sandbox/worker"
-  export BLOOD_BUILDER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BLOOD_REMOTE=always
-  unset BLOOD_BUILDER_HOST BLOOD_DB
+  export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BLOOD_REMOTE=always
+  unset BLOOD_BOILER_HOST BLOOD_DB
   cd "$sandbox/client"
   echo 'Package { name: "probe" }' > package.blood
   echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
@@ -227,7 +236,7 @@ It uses a temporary root and does not make AWS or Tailscale calls.
   set -eu
   export BLOOD_REAL=/bin/sleep BLOOD_WORKER="$PWD/dist/worker"
   tmp=$(mktemp -d)
-  export BLOOD_BUILDER_ROOT="$tmp"
+  export BLOOD_BOILER_ROOT="$tmp"
   prefix="verify-$$"
   echo 4 >"$tmp/use-systemd"
   job() { "$BLOOD_WORKER" "$1" "work-$2" "$prefix-$2"; }

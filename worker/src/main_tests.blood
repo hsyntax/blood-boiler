@@ -69,7 +69,7 @@ test "worker restores before heartbeat and checkpoints before acknowledging a dr
         let root = t.path()
         std.sys.write_text("$root/dirty", "1")?
         provide { std.sys.Env.Test, TestCommands } {
-            std.sys.Env.Test.set("BLOOD_BUILDER_ROOT", root)
+            std.sys.Env.Test.set("BLOOD_BOILER_ROOT", root)
             std.sys.Env.Test.set("BLOOD_INSTANCE_ID", "i-test")
             std.sys.Env.Test.set("BLOOD_CONTROLLER", "test")
             assert serve(root)? == 0

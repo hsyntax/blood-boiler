@@ -87,7 +87,7 @@ priv fn save(prefix: str, root: str, scratch: str) needs { Bucket, std.sys.Fs, s
 }
 
 priv fn start() needs { Bucket, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let root = std.sys.Env.var("BLOOD_BUILDER_ROOT") ?? "/srv/blood"
+    let root = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
     let bucket = std.sys.Env.var("BLOOD_CACHE_BUCKET") ?? ""
     let scope = std.sys.Env.var("BLOOD_CACHE_SCOPE") ?? ""
     if !root.starts_with("/") || root == "/" || bucket.is_empty() || bucket.contains("/") || !digest(scope) {

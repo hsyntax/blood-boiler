@@ -1,6 +1,15 @@
-# blood-builder
+# blood-boiler
 
-Use the normal `blood` command from a trusted development machine to build on a shared, on-demand Linux x86-64 EC2 worker. The client keeps the source of record. The worker keeps each project's Blood store on local NVMe while it runs. Lambda manages the worker even when every client goes offline.
+Run `blood` as usual. **blood-boiler** starts an ephemeral EC2 worker on demand in your AWS account. It builds on local NVMe, returns the results, and saves reusable build caches to S3. After ten idle minutes by default, Lambda terminates the worker. The next worker restores the caches from S3.
+
+![The blood-boiler shim requests an EC2 worker from Lambda. Changed files and results travel directly over Tailscale. The worker builds on NVMe and saves caches to S3. Local-only commands use the installed compiler.](docs/architecture.png)
+
+## Requirements
+
+- **Bring your own AWS account.** You pay for the resources in your account. The deployer needs permission to provision the [infrastructure](infra/README.md#prerequisites), enable outbound identity federation and launch a supported NVMe instance. The default worker needs 32 on-demand Standard vCPUs in your chosen region.
+- **Bring your own Tailscale tailnet.** An administrator sets up the `tag:blood-boiler` policy and credentials for Terraform to manage the worker identity. Each client must be signed in and allowed to use Tailscale SSH as `builder`. Workers join with an ephemeral identity and leave when terminated.
+- **For deployment**, use Linux x86-64, Terraform 1.7+, Docker with Buildx and the [build tools](#try-it-locally) below. See the [deployment guide](infra/README.md) for permissions and setup.
+- **For everyday builds**, install the [shim](wrapper/README.md#install-or-update) alongside the matching Blood compiler, Git, rsync 3.1+, and AWS CLI v2. Your AWS profile needs permission to invoke the controller. Keep your source in a Git working tree.
 
 **Trust boundary.** This is for one person or a team whose members can run code on one another's machines. Tailscale SSH users share a Unix account, writable compiler caches and the worker IAM role. A remote build can return code that runs locally. Only connect trusted clients and build trusted code. Do not use this for public CI or unreviewed pull requests.
 
@@ -22,13 +31,13 @@ done
 Build on Linux x86-64 with glibc 2.39 or earlier, such as Ubuntu 24.04. The packaging command uses the installed compiler and its adjacent `std-store`. If your installation separates these, set `BLOOD_REAL` to the original compiler executable and `BLOOD_STD_STORE` to the corresponding sealed store directory. Use the same compiler on clients and workers.
 
 ```sh
-export BLOOD_REAL="$(command -v blood)"
+export BLOOD_REAL="$HOME/.blood/bin/blood"
 (cd packaging && BLOOD_REMOTE=never "$BLOOD_REAL" run packaging.main)
 ```
 
 This produces `dist/blood` (the client), `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and `controller/bootstrap`. Build the client separately on other supported client platforms as described in the [wrapper guide](wrapper/README.md).
 
-The default worker compiler is pinned at deployment. Terraform uploads the compiler and sealed store bundle under its SHA-256 key. Each worker checks the archive digest before extracting it under `/opt/blood`. To update that compiler, rerun packaging and apply Terraform between worker generations. A different toolchain digest selects a separate S3 cache. [Building Blood itself](wrapper/README.md#build-blood-from-source) uses the client's current Linux x86-64 seed and the checkout's standard library. See the [installation and removal instructions](wrapper/README.md#install-or-update) for a reversible shell setup.
+The default worker compiler is pinned at deployment. Terraform uploads the compiler and sealed store bundle under its SHA-256 key. Each worker checks the archive digest before extracting it under `/opt/blood`. To update that compiler, rerun packaging and apply Terraform between worker generations. A different toolchain digest selects a separate S3 cache. [Building Blood itself](wrapper/README.md#build-blood-from-source) uses the client's current Linux x86-64 seed and the checkout's standard library.
 
 Follow the [Terraform deployment instructions](infra/README.md) to configure IAM outbound federation and the tailnet, push the controller image and deploy the stack. Terraform creates the launch template. The controller launches the EC2 worker only on demand. Keep the Terraform state and controller image digest for updates.
 
