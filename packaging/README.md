@@ -8,7 +8,7 @@ Use Linux x86-64, Blood 0.0.19 with the sealed standard library, Clang 16+, GNU 
 
 ## Try it locally
 
-The [offline integration test](../wrapper/README.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
+The [offline integration test](../wrapper/testing.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
 
 Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler. The controller uses Blood's `verify` package as a test-only dependency. Its [lease model](../controller/src/model_tests.blood) explores the production transition function across a finite set of clock values, delayed events, failed launches and interrupted termination. The model assumes serialized decisions. Real AWS and Tailscale calls still need a deployment test.
 
