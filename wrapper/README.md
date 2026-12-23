@@ -89,6 +89,13 @@ compiler paths bypass the wrapper and prevent recursion.
 
 ## Operation
 
+Set `BLOOD_BUILDER_TIMING=1` to print source sync time to stderr after a
+successful upload. The total adds local staging (Git file selection and
+the temporary mirror) and remote rsync (including SSH and checksum checks).
+It excludes worker startup, workspace reservation, compiler upload and
+compilation. For example, with the shell function enabled, run
+`BLOOD_BUILDER_TIMING=1 blood check compiler/drive/`.
+
 Use an AWS CLI v2 profile authorized to invoke the controller. The client needs Git,
 rsync 3.1 or newer, a POSIX shell, and a signed-in Tailscale client authorized to
 use Tailscale SSH as `builder`. The client works from a Git working tree with an

@@ -62,6 +62,7 @@ priv fn acquire(tmp: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.En
 priv struct Session {
     priv host: str,
     priv worker: str,
+    priv staging_ns: u64,
     priv work: str,
     priv job: str,
     priv source: str,
@@ -195,6 +196,13 @@ priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
     transfer(cmd)?
 }
 
+priv fn sync_timing(staging_ns: u64, upload_ns: u64) -> str {
+    let staging = (staging_ns + 500_000) / 1_000_000
+    let transfer_ms = (upload_ns + 500_000) / 1_000_000
+    let total = staging + transfer_ms
+    "blood-builder: source sync $total ms (staging $staging ms, rsync $transfer_ms ms)"
+}
+
 priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_local: bool, seed: str) -> u8
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
@@ -215,7 +223,12 @@ priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_loc
         }
     }
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
+    let started = std.sys.Clock.now()
     upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete", "--", "$tmp/src/", "${s.host}:${s.source}/"])?
+    let upload_ns = std.sys.Clock.now() - started
+    if (std.sys.Env.var("BLOOD_BUILDER_TIMING") ?? "") == "1" {
+        std.sys.Stdio.eprintln(sync_timing(s.staging_ns, upload_ns))
+    }
     upload(s, watch, mut pulse, ["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
     let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
     if !seed.is_empty() {

@@ -1,5 +1,9 @@
 namespace wrapper;
 
+test "source sync reports rounded staging and rsync times in milliseconds" {
+    assert sync_timing(1_900_000, 12_200_000) == "blood-builder: source sync 14 ms (staging 2 ms, rsync 12 ms)"
+}
+
 test "only a compiler build entry selects a local bootstrap compiler" {
     assert plan(["build", "--dev", "blood.drive.main", "-o", "/tmp/test"], "x") is .Some(p) && p.compiler_build
     assert plan(["build", "blood.drive.main", "-o", "blood"], "x") is .Some(q) && q.compiler_build
