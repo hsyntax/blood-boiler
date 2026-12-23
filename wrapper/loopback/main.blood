@@ -11,8 +11,11 @@ pub fn main() -> u8 {
             return 0
         }
         let worker = std.sys.Env.var("BLOOD_WORKER") ?? ""
+        let bootstrap = args.len() == 10 && args[2] == "env" && args[3].starts_with("BLOOD_REAL=/") &&
+            args[3].ends_with("/seed") && args[4] == "BLOOD_STD_STORE=0" &&
+            args[5] == "BLOOD_TOOLCHAIN_ACTIVE=1" && args[6] == worker && args[7] == "run"
         if args.len() < 4 || args[0] != "ssh" || args[1] != "builder@loopback" ||
-                worker.is_empty() || !(args[2] == worker || args[2] == "rsync" && args[3] == "--server") {
+                worker.is_empty() || !(bootstrap || args[2] == worker || args[2] == "rsync" && args[3] == "--server") {
             return 125
         }
         let words: Vec<std.bytes.Bytes> = []

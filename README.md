@@ -28,7 +28,7 @@ export BLOOD_REAL="$(command -v blood)"
 
 This produces `dist/blood` (the client), `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and `controller/bootstrap`. Build the client separately on other supported client platforms as described in the [wrapper guide](wrapper/README.md).
 
-The worker compiler is pinned at deployment. Terraform uploads the compiler and sealed store bundle under its SHA-256 key. Each worker checks the archive digest before extracting it under `/opt/blood`. Changing `BLOOD_REAL` on a client only changes local execution. To update the remote compiler, rerun packaging and apply Terraform between worker generations. A different toolchain digest selects a separate S3 cache.
+The default worker compiler is pinned at deployment. Terraform uploads the compiler and sealed store bundle under its SHA-256 key. Each worker checks the archive digest before extracting it under `/opt/blood`. To update that compiler, rerun packaging and apply Terraform between worker generations. A different toolchain digest selects a separate S3 cache. [Building Blood itself](wrapper/README.md#build-blood-from-source) uses the client's current Linux x86-64 seed and the checkout's standard library. See the [installation and removal instructions](wrapper/README.md#install-or-update) for a reversible shell setup.
 
 Follow the [Terraform deployment instructions](infra/README.md) to configure IAM outbound federation and the tailnet, push the controller image and deploy the stack. Terraform creates the launch template. The controller launches the EC2 worker only on demand. Keep the Terraform state and controller image digest for updates.
 

@@ -11,6 +11,7 @@ priv struct Request {
 priv struct Plan {
     priv args: Vec<str>,
     priv output: str,
+    priv compiler_build: bool = false,
     priv program: Option<Vec<str>> = .None,
 }
 
@@ -48,6 +49,7 @@ priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
     let words: Vec<str> = []
     let verb: str = ""
     let output: str = ""
+    let compiler_build = false
     let flags: Vec<str> = [
         "--all-errors", "--json", "--no-color", "--self-profile", "--self-profile-json",
         "--all-reaching", "--exact", "--list", "--show-output", "--trace", "--guard",
@@ -92,12 +94,13 @@ priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
                 verb = a.clone()
             }
             if std.path.is_abs(a) || a.split("/").contains("..") { return .None }
+            if verb == "build" && a == "blood.drive.main" { compiler_build = true }
             words.push(a.clone())
         }
         i += 1
     }
     if verb == "" || (verb == "build" && output == "") { return .None }
-    .Some(Plan { args: words, output })
+    .Some(Plan { args: words, output, compiler_build })
 }
 
 /// Only positional transport arguments go through SSH. Source names, compiler

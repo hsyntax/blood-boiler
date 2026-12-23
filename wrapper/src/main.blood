@@ -1,14 +1,37 @@
 namespace wrapper;
 
-priv fn local(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+priv fn compiler() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, Problem }
 {
     let real = std.sys.Env.var("BLOOD_REAL") ?? fail Problem { message: "set BLOOD_REAL to the absolute compiler path" }
     if !real.starts_with("/") { fail Problem { message: "BLOOD_REAL must be absolute" } }
-    if std.path.resolve(std.sys.Process.self_path()?)? == std.path.resolve(real)? {
+    let resolved = std.sys.Fs.resolve(real)?
+    if std.sys.Fs.resolve(std.sys.Process.self_path()?)? == resolved {
         fail Problem { message: "BLOOD_REAL points back to this wrapper" }
     }
-    inherited(real, args)?
+    resolved
+}
+
+priv fn local(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Problem }
+{
+    inherited(compiler()?, args)?
+}
+
+/// Keep builds with client-specific product settings on the client. Do not
+/// silently inherit unrelated worker defaults or forward the client's environment.
+priv fn local_settings() -> bool needs { std.sys.Env } {
+    for name in ["BLOOD_DB", "BLOOD_CC", "BLOOD_LD", "BLOOD_KEEP_SYMS", "BLOOD_CODESIGN",
+        "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD", "BLOOD_NO_RELR", "BLOOD_NATIVE_TARGET",
+        "BLOOD_LTO", "BLOOD_NO_LTO", "BLOOD_STD_SNAPSHOT", "BLOOD_MUSL_SYSROOT",
+        "BLOOD_WIN_DIRECT_LLD", "BLOOD_DEV_BACKEND", "BLOOD_DEV_JIT", "BLOOD_DEV_STANDALONE",
+        "BLOOD_DEV_PROVISION", "BLOOD_CPU", "BLOOD_DEV_STRICT", "BLOOD_PGO_GENERATE",
+        "BLOOD_PGO_USE", "BLOOD_EMIT_RELOCS", "BLOOD_DEV_CC", "BLOOD_RELEASE_CC",
+        "BLOOD_WASM_LD", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "SOURCE_DATE_EPOCH",
+        "TZ", "COMPILER_PATH", "GCC_EXEC_PREFIX"] {
+        if std.sys.Env.var(name) is .Some { return true }
+    }
+    false
 }
 
 priv fn inherited(real: str, args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
@@ -38,7 +61,7 @@ priv fn workspace_id(root: str) -> str needs { std.sys.Env, std.sys.Process } fa
 priv struct Remote { priv base: str, priv job: str }
 
 priv fn connect(root: str, tmp: str, remote: Remote) -> Session
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
     let base = remote.base
@@ -73,7 +96,7 @@ priv fn run(args: Vec<str>) -> u8
     let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
     let job = std.enc.hex_str(nonce.view_of())
     let .Some(p) = plan(args, "$base/jobs/$job/out/artifact") else { return local(args)? }
-    if std.sys.Env.var("BLOOD_DB") is .Some { return local(args)? }
+    if local_settings() { return local(args)? }
 
     let cwd = std.path.resolve(".")?
     let root = project_root(cwd) catch {
@@ -83,6 +106,13 @@ priv fn run(args: Vec<str>) -> u8
         },
         e => fail e,
     }
+    let bootstrap = p.compiler_build &&
+        std.sys.Fs.exists("$root/compiler/package.blood")? && std.sys.Fs.exists("$root/std/package.blood")?
+    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(store) {
+        if !bootstrap || !(store.is_empty() || store == "0") { return local(args)? }
+    }
+    if bootstrap && (!std.os.linux() || !(std.os.host_arch_raw() is .Some(.X86_64))) { return local(args)? }
+    let seed = if bootstrap { compiler()? } else { "" }
     let tmp = std.r#test.TempDir.with_prefix("blood-builder")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let path = tmp.path()
@@ -90,6 +120,12 @@ priv fn run(args: Vec<str>) -> u8
         else if p.output == "" { "" } else { std.path.join(cwd, p.output) }
     if output != "" && std.sys.Fs.exists(output)? && !(std.sys.Fs.stat(output)?.kind is .File) {
         fail Problem { message: "output must be a regular file" }
+    }
+    if bootstrap && std.sys.Fs.exists(output)? {
+        let destination = std.sys.Fs.resolve(output)?
+        if destination == seed || destination == std.sys.Fs.resolve(std.sys.Process.self_path()?)? {
+            fail Problem { message: "choose a separate output for the new compiler" }
+        }
     }
     let s = connect(root, path, Remote { base, job }) catch {
         Problem { message } => {
@@ -110,7 +146,7 @@ priv fn run(args: Vec<str>) -> u8
     // From this point a connection failure could mask an executed build.
     // Never replay it on this machine.
     let request = Request { args: p.args, cwd: std.path.relative(root, cwd) }
-    let result = execute(s, path, request, output, p.program is .Some)?
+    let result = execute(s, path, request, output, p.program is .Some, seed)?
     if result == 0 && p.program is .Some(tail) {
         return inherited(output, tail) catch {
             std.sys.IoError { kind, path: file } => {

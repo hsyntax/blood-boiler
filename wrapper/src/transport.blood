@@ -51,7 +51,7 @@ priv fn acquire(tmp: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.En
         }
         let r = std.json.decode<Reply>(value) ?? fail Problem { message: "unexpected Lambda response" }
         if r.state == "ready" { return r.host }
-        if r.state != "starting" && r.state != "draining" {
+        if r.state != "starting" && r.state != "draining" && r.state != "terminated" {
             fail Problem { message: "builder unavailable (${r.state})" }
         }
         std.sys.Clock.sleep(std.time.millis(3000))
@@ -72,12 +72,17 @@ priv fn call(s: Session, action: str) -> u8 needs { std.sys.Process } fails { st
     stream(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()])?
 }
 
-priv fn prepare(s: Session) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Problem } {
+priv fn prepare(s: Session) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let deadline = std.sys.Clock.now() + 600_000_000_000
+    let waiting = false
     loop {
         let result = call(s, "prepare")?
         if result == 0 { return }
         if result != 75 { fail Problem { message: "cannot prepare remote workspace ($result)" } }
+        if !waiting {
+            std.sys.Stdio.eprintln("blood-builder: waiting for the remote workspace to become available")
+            waiting = true
+        }
         if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy" } }
         std.sys.Clock.sleep(std.time.millis(2000))
     }
@@ -115,24 +120,37 @@ priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
     transfer(cmd)?
 }
 
-priv fn execute(s: Session, tmp: str, request: Request, output: str, run_local: bool) -> u8
+priv fn execute(s: Session, tmp: str, request: Request, output: str, run_local: bool, seed: str) -> u8
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem }
 {
     defer release(s)
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     transfer(["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete", "--", "$tmp/src/", "${s.host}:${s.source}/"])?
     transfer(["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
+    // A source build uses this checkout's std/ and the client's current seed.
+    // The worktree lease covers the checksum, atomic rsync update and execution.
+    let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
+    if !seed.is_empty() {
+        let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
+        let binary = "$ws/seed"
+        if !safe_path(binary) { fail Problem { message: "invalid seed path" } }
+        transfer(["rsync", "-e", RSH, "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
+        command.push("env")
+        command.push("BLOOD_REAL=$binary")
+        command.push("BLOOD_STD_STORE=0")
+        command.push("BLOOD_TOOLCHAIN_ACTIVE=1")
+    }
+    for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
     let code = if run_local {
         // Keep the build success line out of the local program's stdout.
-        let cmd = std.sys.argv_command(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(),
-            "run", s.work.clone(), s.job.clone()])
+        let cmd = std.sys.argv_command(command)
         cmd.stderr = .Inherit
         cmd.stdout = .Capture
         let result = std.sys.Process.run_status(cmd)?
         let rc = status(result.status)
         if rc != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
         rc
-    } else { call(s, "run")? }
+    } else { stream(command)? }
     if code == 0 && output != "" {
         transfer(["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }

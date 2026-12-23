@@ -1,5 +1,13 @@
 namespace wrapper;
 
+test "only a compiler build entry selects a local bootstrap compiler" {
+    assert plan(["build", "--dev", "blood.drive.main", "-o", "/tmp/test"], "x") is .Some(p) && p.compiler_build
+    assert plan(["build", "blood.drive.main", "-o", "blood"], "x") is .Some(q) && q.compiler_build
+    assert plan(["build", "app.main", "-o", "blood.drive.main"], "x") is .Some(r) && !r.compiler_build
+    assert plan(["test", "-k", "blood.drive.main"], "") is .Some(t) && !t.compiler_build
+    assert plan(["build", "--std-store", "std-store"], "x") is .None
+}
+
 test "preserve compiler arguments but isolate the output" {
     let .Some(p) = plan(["--json", "build", "--dev", "a.main", "-o", "/tmp/x y"], "/artifact") else { assert false; return }
     assert p.output == "/tmp/x y"

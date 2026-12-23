@@ -1,17 +1,88 @@
 # Blood client
 
-Build from this directory with the original compiler. Put the resulting executable
-in a different directory from the compiler and keep the compiler's installed
-toolchain intact.
+## Install or update
+
+Keep the wrapper separate from the original compiler. From the repository root
+with a packaged client, run the following on Linux.
 
 ```sh
-export BLOOD_REAL="$(command -v blood)"
-mkdir -p "$HOME/.local/blood-builder/bin"
-"$BLOOD_REAL" build wrapper.main -o "$HOME/.local/blood-builder/bin/blood"
-export BLOOD_CONTROLLER=your-lambda-function-name
-export AWS_REGION=us-east-1
-export PATH="$HOME/.local/blood-builder/bin:$PATH"
+install -Dm755 dist/blood "$HOME/.local/blood-builder/bin/blood"
 ```
+
+To build the client from source first, run
+`(cd wrapper && "$HOME/.blood/bin/blood" build --release wrapper.main -o ../dist/blood)`
+after creating `dist`. For a different Blood installation, substitute its stable
+launcher path everywhere below. Never use the wrapper itself as the seed.
+
+## Enable or disable
+
+For a Bash or Zsh session, define the following function. Put it in your shell
+startup file to enable it in future interactive sessions. Adjust the region and
+function name for your deployment. These assignments only affect this command.
+
+```sh
+blood() {
+  BLOOD_REAL="$HOME/.blood/bin/blood" BLOOD_CONTROLLER=blood-builder \
+    AWS_REGION=us-west-2 "$HOME/.local/blood-builder/bin/blood" "$@"
+}
+blood --version
+```
+
+Use `BLOOD_REMOTE=never blood ...` for one local invocation. Run
+`unset -f blood` to disable the function for this shell. Shell functions do
+not intercept direct executable paths. For scripts, invoke the wrapper by its
+absolute path with the same environment settings.
+
+## Uninstall
+
+Remove the function from your shell startup file if you saved it there, then run
+
+```sh
+unset -f blood 2>/dev/null || true
+rm -f "$HOME/.local/blood-builder/bin/blood"
+command -v blood
+blood --version
+```
+
+Installation and removal leave the original compiler, toolchain symlinks, AWS
+deployment and caches alone.
+
+## Build Blood from source
+
+From the Blood Git checkout with the function enabled, use the normal entry point.
+
+```sh
+BLOOD_REMOTE=always blood build --dev blood.drive.main -o /tmp/blood-dev
+/tmp/blood-dev --version
+```
+
+For this entry in a Blood source tree on Linux x86-64, the wrapper resolves
+`BLOOD_REAL` on each invocation. Rsync checks the compiler against a per-workspace
+seed on NVMe under the workspace lease. It transfers a changed seed and runs it
+with the checkout's `std/` and `BLOOD_STD_STORE=0`. Switching the local default
+therefore switches the next self-build. The returned compiler is a separate
+output. A remote self-build refuses to overwrite the current seed or wrapper.
+Run subsequent stages using that executable directly, including
+`BLOOD_STD_STORE=0 /tmp/blood-dev build --std-store /tmp/std-store` if needed.
+
+For a rebuild helper that extracts `git archive` into a **fresh temporary
+directory**, create an index there before invoking the wrapper. This keeps
+the build restricted to the exported revision. Do not stage an existing
+working tree this way. For example, from the temporary source directory
+where `current` and `stage` are absolute toolchain directories, use
+
+```sh
+git init -q
+git add -f -- .
+BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BLOOD_CONTROLLER=blood-builder \
+  AWS_REGION=us-west-2 "$HOME/.local/blood-builder/bin/blood" \
+  build blood.drive.main -o "$stage/blood"
+```
+
+Keep the helper's remaining steps pointed at `"$stage/blood"`. Explicit
+compiler paths bypass the wrapper and prevent recursion.
+
+## Operation
 
 Use an AWS CLI v2 profile authorized to invoke the controller. The client needs Git,
 rsync 3.1 or newer, a POSIX shell, and a signed-in Tailscale client authorized to
@@ -34,7 +105,9 @@ single-file executable builds with explicit `-o`. On Linux x86_64, `run [--dev |
 workspace entry builds remotely and runs that executable locally with inherited
 stdio, environment, arguments and working directory. The temporary filesystem must
 allow execution, and the builder must be trusted to supply local executables.
-Unsupported forms always stay local, including script runs, builds with implicit
+Unsupported forms always stay local, including builds with client-specific
+product settings such as `BLOOD_CPU`, `BLOOD_LTO`, `BLOOD_CC`, `TZ` or
+`SOURCE_DATE_EPOCH`, custom standard stores, script runs, builds with implicit
 output, flags that write other
 artifacts, absolute source paths, explicit stores, frozen queries and source edits.
 Use `never` for tests needing local credentials, services, machine-specific flags,
@@ -92,4 +165,22 @@ and Blood compiler locally. No credentials or cloud resources are required.
   test ! -e "$1"/untracked
   test -z "$(ls -A "$sandbox/server/jobs")"
 )
+```
+
+To exercise self-hosting with a real source checkout, set `BLOOD_SOURCE` to
+the absolute path of a local Blood Git repository. Run the following inside
+the subshell above before cleanup. It checks the committed revision and uses
+the loopback worker, so allow time for a full local compiler build.
+
+```sh
+mkdir "$sandbox/archive"
+git -C "$BLOOD_SOURCE" archive HEAD | tar -x -C "$sandbox/archive"
+cd "$sandbox/archive"
+git init -q
+git add -f -- .
+BLOOD_STD_STORE=0 wrapper build --dev blood.drive.main -o "$sandbox/compiler"
+"$sandbox/compiler" --version
+set -- "$sandbox"/server/workspaces/*/seed
+test "$#" = 1
+cmp "$BLOOD_REAL" "$1"
 ```
