@@ -14,10 +14,14 @@ resource "aws_lambda_function" "controller" {
   reserved_concurrent_executions = 1
   environment {
     variables = {
-      BLOOD_TABLE        = aws_dynamodb_table.controller.name
-      BLOOD_TEMPLATE     = aws_launch_template.worker.id
-      BLOOD_IDLE_SECONDS = tostring(var.idle_seconds)
-      BLOOD_MAX_SECONDS  = tostring(var.max_seconds)
+      AWS_MAX_ATTEMPTS     = "1"
+      BLOOD_TABLE          = aws_dynamodb_table.controller.name
+      BLOOD_TEMPLATE       = aws_launch_template.worker.id
+      BLOOD_PROJECT        = var.name
+      BLOOD_SUBNETS        = join(",", local.worker_subnets)
+      BLOOD_SECURITY_GROUP = aws_security_group.worker.id
+      BLOOD_IDLE_SECONDS   = tostring(var.idle_seconds)
+      BLOOD_MAX_SECONDS    = tostring(var.max_seconds)
     }
   }
 
@@ -33,9 +37,23 @@ resource "aws_lambda_function" "controller" {
   }
   depends_on = [
     aws_iam_role_policy.controller, aws_iam_role_policy.worker,
-    aws_route.internet, aws_route_table_association.builder,
+    aws_route.internet, aws_route_table_association.builder, aws_route_table_association.fallback,
     aws_vpc_security_group_egress_rule.worker, aws_vpc_endpoint.s3
   ]
+}
+
+resource "aws_cloudwatch_metric_alarm" "controller_errors" {
+  alarm_name          = "${var.name}-controller-errors"
+  alarm_description   = "Inspect the controller logs and worker leases for failed lifecycle operations."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Errors"
+  dimensions          = { FunctionName = aws_lambda_function.controller.function_name }
+  statistic           = "Sum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
 }
 
 resource "aws_scheduler_schedule" "tick" {

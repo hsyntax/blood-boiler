@@ -19,15 +19,18 @@ priv fn mock_aws(args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoE
         return ""
     }
     if args[1] == "run-instances" {
-        if std.sys.Fs.exists("/instance")? || args[5] != "request-1" {
+        if std.sys.Fs.exists("/instance")? || (args[5] != "request-1" && args[5] != "fresh") {
             fail std.sys.io(std.sys.IoKind.Invalid, "duplicate launch")
         }
+        std.sys.write_text("/interface", args[7])?
         std.sys.write_text("/instance", "i-123")?
         if std.sys.Fs.exists("/lost-reply")? { fail std.sys.io(std.sys.IoKind.TimedOut, "run-instances") }
         return "i-123\n"
     }
     if args[1] == "describe-instances" {
-        if args[3] != "Name=client-token,Values=request-1" { fail std.sys.io(std.sys.IoKind.Invalid, "wrong generation") }
+        if args[3] == "Name=tag:Project,Values=state" { return std.sys.Fs.read_text("/inventory") ?? "[]" }
+        if args[3] != "Name=client-token,Values=request-1" && args[3] != "Name=client-token,Values=fresh" { fail std.sys.io(std.sys.IoKind.Invalid, "wrong generation") }
+        if std.sys.Fs.exists("/stale")? { return "None" }
         return std.sys.Fs.read_text("/instance") ?? "None"
     }
     if args[1] == "terminate-instances" && args[3] == "i-123" {
@@ -40,6 +43,9 @@ priv fn mock_aws(args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoE
 priv layer MockAws: std.sys.Process needs { std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         if cmd.program != "aws" { fail std.sys.io(std.sys.IoKind.Invalid, cmd.program) }
+        if cmd.args[1] == "run-instances" && cmd.args[7].contains("SubnetId=subnet-a,") && std.sys.Fs.exists("/capacity")? {
+            return std.sys.Output { status: .Code { code: 254u8 }, stdout: "", stderr: "An error occurred (InsufficientInstanceCapacity)" }
+        }
         if cmd.args[1] == "run-instances" && std.sys.Fs.exists("/quota")? {
             return std.sys.Output { status: .Code { code: 254u8 }, stdout: "", stderr: "An error occurred (VcpuLimitExceeded) when calling the RunInstances operation" }
         }
@@ -100,5 +106,100 @@ test "interrupted launch recovers by token without creating a second instance" {
         assert interrupted.is_err()
         assert handle(config(), acquire, 20, "again")?.state == "starting"
         assert handle(config(), pulse(true), 30, "ready")?.host == "100.100.0.1"
+    }
+}
+
+test "capacity rejection switches zones but a lost result never does" {
+    provide { std.sys.MemFs, MockAws } {
+        let cfg = config()
+        cfg.subnets = "subnet-a,subnet-b,subnet-c"
+        let acquire = Event { action: "acquire" }
+        std.sys.write_text("/capacity", "")?
+        assert handle(cfg, acquire, 10, "request-1")?.state == "starting"
+        assert !std.sys.Fs.exists("/instance")?
+        std.sys.write_text("/lost-reply", "")?
+        let lost = try handle(cfg, acquire, 25, "second")
+        assert lost.is_err()
+        assert std.sys.Fs.read_text("/interface")?.contains("SubnetId=subnet-b,")
+        std.sys.write_text("/stale", "")?
+        assert handle(cfg, acquire, 60, "third")?.state == "starting"
+        std.sys.Fs.remove("/stale")?
+        assert handle(cfg, pulse(true), 80, "ready")?.state == "ready"
+        std.sys.write_text("/stale", "")?
+        assert handle(cfg, Event { action: "tick" }, 22000, "hard")?.state == "terminated"
+        assert std.sys.Fs.exists("/terminated")?
+    }
+}
+
+test "a definitive rejection does not consume the next bootstrap window" {
+    provide { std.sys.MemFs, MockAws } {
+        let acquire = Event { action: "acquire" }
+        std.sys.write_text("/capacity", "")?
+        let denied = try handle(config(), acquire, 10, "request-1")
+        assert denied.is_err()
+        std.sys.Fs.remove("/capacity")?
+        assert handle(config(), acquire, 800, "fresh")?.state == "starting"
+        assert handle(config(), Event { action: "tick" }, 915, "tick")?.state == "starting"
+        assert handle(config(), pulse(false), 930, "ready")?.state == "ready"
+    }
+}
+
+priv fn inventory() -> str {
+    "[{\"id\":\"i-123\",\"token\":\"request-1\",\"started\":\"1970-01-01T00:00:10+00:00\"}]"
+}
+
+test "a late worker is reaped even after the lease expires" {
+    provide { std.sys.MemFs, MockAws } {
+        let tick = Event { action: "tick" }
+        std.sys.write_text("/lost-reply", "")?
+        std.sys.write_text("/stale", "")?
+        let lost = try handle(config(), Event { action: "acquire" }, 10, "request-1")
+        assert lost.is_err()
+        assert handle(config(), tick, 910, "lost")?.state == "terminated"
+        assert !std.sys.Fs.exists("/terminated")?
+        std.sys.write_text("/inventory", inventory())?
+        assert handle(config(), tick, 970, "watch")?.state == "terminated"
+        assert std.sys.Fs.exists("/terminated")?
+    }
+}
+
+test "orphan sweep honors startup grace and ignores a live lease" {
+    provide { std.sys.MemFs, MockAws } {
+        let tick = Event { action: "tick" }
+        std.sys.write_text("/inventory", inventory())?
+        let _ = handle(config(), tick, 189, "early")?
+        assert !std.sys.Fs.exists("/terminated")?
+        let _ = handle(config(), Event { action: "acquire" }, 190, "request-1")?
+        let _ = handle(config(), tick, 250, "later")?
+        assert !std.sys.Fs.exists("/terminated")?
+    }
+}
+
+test "corrupt lease raises a watchdog failure but cannot hide an over-age instance" {
+    provide { std.sys.MemFs, MockAws } {
+        std.sys.write_text("/item", "{\"payload\":{\"S\":\"broken\"}}")?
+        std.sys.write_text("/inventory", inventory())?
+        let failed = try handle(config(), Event { action: "tick" }, 22000, "alarm")
+        assert failed.is_err() && std.sys.Fs.exists("/terminated")?
+    }
+}
+
+test "read deployed empty state before first new launch" {
+    provide { std.sys.MemFs, MockAws } {
+        let empty = "{\"token\":\"\",\"born\":0,\"instance\":\"\",\"host\":\"\",\"heartbeat\":0,\"activity\":0,\"draining\":0,\"terminating\":false}"
+        std.sys.write_text("/item", "{\"payload\":{\"S\":${std.json.encode(empty)}}}")?
+        assert handle(config(), Event { action: "acquire" }, 10, "request-1")?.state == "starting"
+    }
+}
+
+test "a returning client gets a new quota grace period and full startup window" {
+    provide { std.sys.MemFs, MockAws } {
+        let acquire = Event { action: "acquire" }
+        std.sys.write_text("/quota", "")?
+        assert handle(config(), acquire, 10, "request-1")?.state == "starting"
+        assert handle(config(), acquire, 800, "later")?.state == "starting"
+        std.sys.Fs.remove("/quota")?
+        assert handle(config(), acquire, 820, "later")?.state == "starting"
+        assert handle(config(), pulse(false), 930, "ready")?.state == "ready"
     }
 }

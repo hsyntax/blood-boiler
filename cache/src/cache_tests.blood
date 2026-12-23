@@ -1,0 +1,104 @@
+namespace cache;
+
+priv layer TestBucket: Bucket needs { std.sys.Fs, std.sys.Process } {
+    fn has_manifest(prefix: str) -> bool fails { std.sys.IoError } {
+        if std.sys.Fs.exists("$prefix/outage")? { fail std.sys.io(.Invalid, "S3 unavailable") }
+        if std.sys.Fs.exists("$prefix/transient")? {
+            std.sys.Fs.remove("$prefix/transient")?
+            fail std.sys.io(.Invalid, "S3 unavailable")
+        }
+        std.sys.Fs.exists("$prefix/latest.json")?
+    }
+    fn copy(from: str, to: str) fails { std.sys.IoError } {
+        let dir = std.path.parent(to) ?? fail std.sys.io(.Invalid, to)
+        if to.ends_with("/latest.json") && std.sys.Fs.exists("$dir/deny-publish")? {
+            fail std.sys.io(.Denied, to)
+        }
+        let _ = run(["cp", "--", from.clone(), to.clone()])?
+    }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+}
+
+test "save rotates validated generations and preserves the last usable fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.with_prefix("cache-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let remote = "$root/remote"
+        let scratch = "$root/scratch"
+        let prefix = remote.clone()
+        let file = "$root/cache/objects/o$HASH.o"
+        std.sys.Fs.make_dir_all(remote)?
+        std.sys.Fs.make_dir_all(scratch)?
+        provide { TestBucket } {
+            restore(prefix, root, scratch)?
+            assert !std.sys.Fs.exists("$root/cache")?
+            std.sys.Fs.make_dir_all("$root/cache/objects")?
+            std.sys.write_text(file, "first")?
+            save(prefix, root, scratch)?
+            let first = load_manifest(prefix, scratch)?
+            assert first.previous.is_empty()
+            std.sys.write_text(file, "second")?
+            save(prefix, root, scratch)?
+            let second = load_manifest(prefix, scratch)?
+            assert second.current != first.current && second.previous == first.current
+            save(prefix, root, scratch)?
+            assert load_manifest(prefix, scratch)?.previous == first.current
+            std.sys.write_text("$remote/deny-publish", "1")?
+            std.sys.write_text(file, "third")?
+            assert (try save(prefix, root, scratch)).is_err()
+            assert load_manifest(prefix, scratch)?.current == second.current
+            assert std.sys.Fs.exists("$remote/${first.current}.tar.zst")?
+            std.sys.Fs.remove("$remote/deny-publish")?
+            std.sys.Fs.remove_tree("$root/cache")?
+            std.sys.Fs.remove("$root/restored")?
+            std.sys.write_text("$remote/${second.current}.tar.zst", "broken")?
+            std.sys.write_text("$remote/transient", "1")?
+            restore(prefix, root, scratch)?
+            assert std.sys.Fs.read_text(file)? == "first"
+            std.sys.write_text(file, "new")?
+            save(prefix, root, scratch)?
+            assert load_manifest(prefix, scratch)?.previous == first.current
+            assert !std.sys.Fs.exists("$remote/${second.current}.tar.zst")?
+            std.sys.Fs.remove_tree("$root/cache")?
+            let before = std.sys.Fs.read_text("$remote/latest.json")?
+            std.sys.write_text("$remote/outage", "1")?
+            assert (try restore(prefix, root, scratch)).is_err()
+            std.sys.Fs.remove("$remote/outage")?
+            std.sys.Fs.make_dir_all("$root/cache/objects")?
+            std.sys.write_text(file, "cold")?
+            assert (try save(prefix, root, scratch)).is_err()
+            assert std.sys.Fs.read_text("$remote/latest.json")? == before
+            std.sys.write_text("$remote/latest.json", "invalid")?
+            assert (try save(prefix, root, scratch)).is_err()
+            assert std.sys.Fs.read_text("$remote/latest.json")? == "invalid"
+        }
+    }
+}
+
+test "pruning removes whole expired or oversized entries and preserves unrelated files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.with_prefix("cache-prune")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let base = "$root/cache"
+        std.sys.Fs.make_dir_all("$base/objects")?
+        std.sys.Fs.make_dir_all("$base/packages/$HASH")?
+        std.sys.write_text("$base/objects/o$HASH.o", "ok")?
+        std.sys.write_text("$base/objects/plan.key", "private")?
+        std.sys.write_text("$base/packages/$HASH/a", "a")?
+        std.sys.write_text("$base/packages/$HASH/b", "zz")?
+        assert select_files(base, root, 0, 2)? == ["objects/o$HASH.o"]
+        assert !std.sys.Fs.exists("$base/packages/$HASH")?
+        let lock = std.sys.Fs.open("$root/cache.lock", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .Shared)?
+        assert (try snapshot(root, root)).is_err()
+        std.sys.write_text("$base/packages/.git-$HASH", HASH)?
+        std.sys.Fs.make_dir_all("$root/next")?
+        assert select_files(base, "$root/next", std.sys.Clock.wall().ns + 1_000_000_000, MAX_BYTES)?.is_empty()
+        assert !std.sys.Fs.exists("$base/objects/o$HASH.o")?
+        assert std.sys.Fs.exists("$base/objects/plan.key")?
+        assert std.sys.Fs.exists("$base/packages/.git-$HASH")?
+    }
+}

@@ -13,16 +13,16 @@ test "exclusive lease spans sync, run and fetch without blocking unrelated workt
         let t = std.r#test.TempDir.with_prefix("worker-test")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
-        assert dispatch(root, "prepare", Job { workspace: "ws", id: "job1" })? == 0
-        assert dispatch(root, "prepare", Job { workspace: "ws", id: "job2" })? == 75
-        assert dispatch(root, "prepare", Job { workspace: "other", id: "job2" })? == 0
+        assert dispatch(root, "reserve", Job { workspace: "ws", id: "job1" })? == 0
+        assert dispatch(root, "reserve", Job { workspace: "ws", id: "job2" })? == 75
+        assert dispatch(root, "reserve", Job { workspace: "other", id: "job2" })? == 0
         assert busy(root)?
         assert dispatch(root, "release", Job { workspace: "ws", id: "job2" })? == 2
         assert dispatch(root, "release", Job { workspace: "ws", id: "job1" })? == 0
         assert dispatch(root, "release", Job { workspace: "other", id: "job2" })? == 0
         assert !busy(root)?
         std.sys.write_text("$root/draining", "1")?
-        assert dispatch(root, "prepare", Job { workspace: "ws", id: "job3" })? == 75
+        assert dispatch(root, "reserve", Job { workspace: "ws", id: "job3" })? == 75
     }
 }
 
@@ -43,7 +43,14 @@ priv layer TestCommands: std.sys.Process needs { std.sys.Fs } {
         let report = std.json.decode<Report>(cmd.args[7]) ?? fail std.sys.io(.Invalid, "payload")
         if report.instance != "i-test" || report.host != "100.64.0.3" || report.busy { fail std.sys.io(.Invalid, "report") }
         if report.action == "drained" && std.sys.Fs.exists("$root/save")? {
+            if !std.sys.Fs.exists("$root/first-ack")? {
+                std.sys.write_text("$root/first-ack", "1")?
+                ok.status = .Code { code: 1u8 }
+                return ok
+            }
+            std.sys.write_text(cmd.args[8], std.json.encode(Reply { state: "terminated", host: "" }))?
             std.sys.write_text("$root/done", "1")?
+            return ok
         }
         std.sys.write_text(cmd.args[8], std.json.encode(Reply { state: "draining", host: "" }))?
         ok
@@ -71,5 +78,32 @@ test "worker restores before heartbeat and checkpoints before acknowledging a dr
         assert std.sys.Fs.exists("$root/draining")?
         assert std.sys.Fs.exists("$root/done")?
         assert !std.sys.Fs.exists("$root/saving")?
+    }
+}
+
+test "expired and canceled jobs are reaped and stale commands cannot touch a new lease" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("worker-reap")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let a = Job { workspace: "a", id: "job1" }
+        let b = Job { workspace: "a", id: "job2" }
+        assert dispatch(root, "reserve", a)? == 0
+        assert dispatch(root, "renew", a)? == 0
+        assert dispatch(root, "renew", b)? == 2
+        let touch = std.sys.argv_command(["touch", "-d", "@1", "$root/jobs/job1/live"])
+        assert std.sys.Process.run_status(touch)?.status is .Code { code: 0 }
+        assert dispatch(root, "renew", a)? == 2
+        assert dispatch(root, "reserve", b)? == 0
+        assert !std.sys.Fs.exists("$root/jobs/job1")?
+        assert dispatch(root, "cancel", a)? == 2
+        assert dispatch(root, "cancel", b)? == 0
+        assert !std.sys.Fs.exists("$root/jobs/job2")?
+        assert !busy(root)?
+        assert dispatch(root, "reserve", a)? == 0
+        std.sys.write_text("$root/retiring", "1")?
+        assert dispatch(root, "renew", a)? == 0
+        assert dispatch(root, "release", a)? == 0
+        assert dispatch(root, "reserve", b)? == 75
     }
 }

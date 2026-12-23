@@ -7,6 +7,9 @@ priv struct Config {
     priv template: str,
     priv idle: u64,
     priv maximum: u64,
+    priv subnets: str = "",
+    priv group: str = "",
+    priv project: str = "",
 }
 
 priv struct Event {
@@ -26,6 +29,10 @@ priv struct Lease {
     priv activity: u64 = 0,
     priv draining: u64 = 0,
     priv terminating: bool = false,
+    priv subnet: str = "",
+    priv attempting: bool = false,
+    priv observed: u64 = 0,
+    priv overdue: u64 = 0,
 }
 
 @derive(std.Json)
@@ -35,7 +42,7 @@ priv struct Reply {
 }
 
 @derive(Copy)
-priv enum Decision { Reject, Wait, Launch, Serve, Drain, Terminate, Absent }
+priv enum Decision { Reject, Wait, Launch, Serve, Retire, Drain, Terminate, Absent }
 
 /// Worker endpoints are Tailscale IPv4 addresses. A heartbeat must never
 /// redirect an SSH client outside the tailnet or inject an option.
@@ -93,21 +100,37 @@ priv fn advance(mut lease: Lease, event: Event, now: u64, token: str, cfg: Confi
     }
     if lease.host.is_empty() && age >= 900 { return .Terminate }
     if lease.instance.is_empty() {
-        // A crash between persisting the launch token and receiving the EC2
-        // reply is recoverable by replaying the same idempotent launch.
-        if acquire { return .Launch }
+        // An ambiguous launch is reconciled by token in handle(). Retry
+        // only a definitively rejected request on another acquire.
+        if acquire && !lease.attempting { return .Launch }
         return .Wait
     }
     if report {
         if lease.host.is_empty() { lease.activity = now }
         lease.host = event.host.clone()
         lease.heartbeat = now
+        lease.overdue = 0
     }
     if acquire || (report && event.busy) { lease.activity = now }
     if lease.host.is_empty() { return .Wait }
     let silence = elapsed(now, lease.heartbeat)
-    if silence >= 300 { return .Terminate }
+    // A quiet controller is not evidence of a dead worker. Allow two
+    // heartbeats after an outage, without letting polls extend that grace.
+    let last = if lease.observed > lease.heartbeat { lease.observed } else { lease.heartbeat }
+    lease.observed = now
+    if lease.overdue == 0 && elapsed(now, last) > 120 { lease.overdue = now }
+    if silence >= 300 {
+        if lease.overdue != 0 && elapsed(now, lease.overdue) < 75 { return .Wait }
+        return .Terminate
+    }
     if silence >= 90 { return .Wait }
+    // Stop new admissions while existing jobs finish. Only a worker holding
+    // the admission lock can confirm it is safe to take the final snapshot.
+    if cfg.maximum - age <= 600 {
+        if !report || event.busy { return .Retire }
+        lease.draining = now
+        return .Drain
+    }
     // Only a fresh empty worker report holds the admission lock, so a tick
     // cannot race a newly queued job into a premature drain.
     if report && !event.busy && elapsed(now, lease.activity) >= cfg.idle {

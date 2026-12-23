@@ -41,8 +41,46 @@ priv fn take_lock(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.Io
     }
 }
 
-priv fn build(root: str, ws: str, job: str, r: Request, pool: u64) -> u8
+priv struct Job { priv workspace: str, priv id: str }
+
+priv fn manager(program: str) -> std.sys.Command needs { std.sys.Process } fails { std.sys.IoError } {
+    let who = std.sys.argv_command(["id", "-u"])
+    who.stdout = .Capture
+    let id = std.sys.Process.run_status(who)?
+    if !(id.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "builder uid") }
+    let runtime = "/run/user/${id.stdout.trim()}"
+    std.sys.argv_command(["env", "XDG_RUNTIME_DIR=$runtime",
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus", program.clone(), "--user"])
+}
+
+/// PID ownership can change when SSH disappears. Query the named scope and
+/// fail closed if its manager cannot confirm that the cgroup is empty.
+priv fn scope_active(id: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = manager("systemctl")?
+    for arg in ["show", "--property=ActiveState", "--value", "blood-job-$id.scope"] { std.sys.arg(mut cmd, arg) }
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let response = std.sys.Process.run_status(cmd)?
+    if !(response.status is .Code { code: 0 }) || response.stdout.trim().is_empty() {
+        fail std.sys.io(.Invalid, "cannot inspect job scope")
+    }
+    let state = response.stdout.trim()
+    state != "inactive" && state != "failed"
+}
+
+priv fn stop_scope(root: str, id: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$root/use-systemd")? || !scope_active(id)? { return }
+    let cmd = manager("systemctl")?
+    std.sys.arg(mut cmd, "stop")
+    std.sys.arg(mut cmd, "blood-job-$id.scope")
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    let _ = std.sys.Process.run_status(cmd)?
+    if scope_active(id)? { fail std.sys.io(.WouldBlock, "job scope still active") }
+}
+
+priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let job = "$root/jobs/$id"
     let cwd = std.sys.Fs.resolve("$ws/src/${r.cwd}")?
     let src = std.sys.Fs.resolve("$ws/src")?
     if !valid_request(r) || !(cwd == src || cwd.starts_with("$src/")) { return 2 }
@@ -52,15 +90,19 @@ priv fn build(root: str, ws: str, job: str, r: Request, pool: u64) -> u8
         "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool", "TMPDIR=$job/tmp",
         "BLOOD_REMOTE=never", bin.clone()]
     for a in r.args { std.sys.arg(mut cmd, a) }
+    let cache = std.sys.Fs.open("$root/cache.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move cache)
+    std.sys.Fs.lock(cache, .Shared)?
+    if std.sys.Fs.exists("$job/cancel")? { return 130 }
     if std.sys.Fs.exists("$root/use-systemd")? {
-        let who = std.sys.command("id")
-        std.sys.arg(mut who, "-u")
-        let id = std.sys.Process.run_status(who)?
-        if !(id.status is .Code { code: 0 }) { return 1 }
-        let runtime = "/run/user/${id.stdout.trim()}"
-        let scoped = std.sys.argv_command(["env", "XDG_RUNTIME_DIR=$runtime",
-            "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus", "systemd-run", "--user", "--scope", "--quiet",
-            "-p", "CPUQuota=700%", "-p", "MemoryMax=14G", "--", "env"])
+        let scoped = manager("systemd-run")?
+        // Keep cache and job locks in the scope if SSH takes the launcher down.
+        // A delayed spawn after a cancellation cannot open the deleted job path.
+        for a in ["--scope", "--quiet", "--unit=blood-job-$id.scope", "-p", "RuntimeMaxSec=6h",
+            "-p", "TimeoutStopSec=5s", "-p", "CPUQuota=700%", "-p", "MemoryMax=14G",
+            "--", "flock", "-n", "$job/owner", "flock", "-s", "$root/cache.lock", "env"] {
+            std.sys.arg(mut scoped, a)
+        }
         for a in cmd.args { std.sys.arg(mut scoped, a) }
         cmd = scoped
     }
@@ -75,28 +117,49 @@ priv fn build(root: str, ws: str, job: str, r: Request, pool: u64) -> u8
     }
 }
 
-priv fn schedule(root: str, ws: str, job: str) -> u8
+priv fn expired(job: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$job/cancel")? || !std.sys.Fs.exists("$job/live")? { return true }
+    std.sys.Clock.wall().ns - std.sys.Fs.stat("$job/live")?.modified.ns > 90_000_000_000i64
+}
+
+priv fn schedule(root: str, ws: str, id: str) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let job = "$root/jobs/$id"
     let r = std.json.decode<Request>(read("$job/request.json")?) ?? fail std.sys.io(.Invalid, "request.json")
     let slots = if std.sys.Fs.exists("$root/use-systemd")? && read("$root/use-systemd")?.trim() == "8" { 8u64 } else { 4u64 }
     loop {
+        if expired(job)? { return 130 }
         for i in 0..slots {
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
                 std.sys.write_text("$root/dirty", "1")?
-                return build(root, ws, job, r, slots * 7)?
+                return build(root, ws, id, r, slots * 7)?
             }
         }
         std.sys.Clock.sleep(std.time.millis(250))
     }
 }
 
-priv fn expired(path: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Clock.wall().ns - std.sys.Fs.stat(path)?.modified.ns > 900_000_000_000i64
+/// Only reclaim with the workspace lock held and the old scope stopped.
+priv fn clear(root: str, ws: str, id: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !valid_id(id) { fail std.sys.io(.Invalid, "invalid lease") }
+    stop_scope(root, id)?
+    let job = "$root/jobs/$id"
+    if std.sys.Fs.exists(job)? { std.sys.Fs.remove_tree(job)? }
+    std.sys.Fs.remove("$ws/lease")?
 }
 
-priv struct Job { priv workspace: str, priv id: str }
+priv fn occupied(root: str, ws: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$ws/lease")? { return false }
+    let id = read("$ws/lease")?
+    if !valid_id(id) { fail std.sys.io(.Invalid, "invalid lease") }
+    if !expired("$root/jobs/$id")? { return true }
+    clear(root, ws, id)?
+    false
+}
 
 priv fn dispatch(root: str, action: str, job_id: Job) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
@@ -107,45 +170,75 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
     let lease = "$ws/lease"
     let job = "$root/jobs/$id"
     std.sys.Fs.make_dir_all(ws)?
+    // The run process holds the workspace lock throughout execution. Liveness
+    // and cancellation are separate, job-specific files so they do not wait.
+    if action == "cancel" || action == "renew" {
+        if !std.sys.Fs.exists(lease)? || read(lease)? != id { return 2 }
+        if action == "renew" {
+            if expired(job)? { return 2 }
+            std.sys.write_text("$job/live", "1")?
+            return 0
+        }
+        std.sys.write_text("$job/cancel", "1")?
+        stop_scope(root, id)?
+    }
     let lock = std.sys.Fs.open("$ws/lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
-    if !take_lock(lock)? { return 75 }
-    if action == "prepare" {
+    if action == "reserve" {
+        if !take_lock(lock)? { return 75 }
         let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move gate)
-        std.sys.Fs.lock(gate, .Exclusive)?
-        if std.sys.Fs.exists("$root/draining")? { return 75 }
-        if std.sys.Fs.exists(lease)? && !expired(lease)? { return 75 }
+        if !take_lock(gate)? { return 75 }
+        if std.sys.Fs.exists("$root/draining")? || std.sys.Fs.exists("$root/retiring")? { return 75 }
+        if occupied(root, ws)? { return 75 }
         std.sys.Fs.make_dir_all("$ws/src")?
         std.sys.Fs.make_dir_all("$root/jobs")?
         std.sys.Fs.create_dir_mode(job, 448)?
         std.sys.Fs.create_dir_mode("$job/out", 448)?
         std.sys.Fs.create_dir_mode("$job/tmp", 448)?
+        std.sys.write_text("$job/live", "1")?
         std.sys.write_text(lease, id)?
         return 0
     }
+    // A heartbeat can briefly hold this lock. The owner should not see a
+    // synthetic exit 75 or leave a stale lease because of that collision.
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while !take_lock(lock)? {
+        if std.sys.Clock.now() >= deadline { return 75 }
+        if action == "cancel" { stop_scope(root, id)? }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
     if !std.sys.Fs.exists(lease)? || read(lease)? != id { return 2 }
-    if action == "release" {
-        std.sys.Fs.remove_tree(job)?
-        std.sys.Fs.remove(lease)?
+    if action == "release" || action == "cancel" {
+        clear(root, ws, id)?
         return 0
     }
-    if action != "run" || std.sys.Fs.exists("$root/draining")? { return 2 }
-    let code = schedule(root, ws, job)?
-    std.sys.write_text(lease, id)?
-    code
+    if action != "run" || std.sys.Fs.exists("$root/draining")? || expired(job)? { return 2 }
+    if std.sys.Fs.exists("$job/started")? { return 2 }
+    std.sys.write_text("$job/started", "1")?
+    schedule(root, ws, id)?
 }
 
-priv fn busy(root: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn busy(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let active = false
     for dir in std.sys.Fs.list("$root/workspaces")? {
         if !(dir.kind is .Dir) || !valid_id(dir.name) { continue }
         let ws = "$root/workspaces/${dir.name}"
         let lock = std.sys.Fs.open("$ws/lock", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move lock)
-        if !take_lock(lock)? { return true }
-        if std.sys.Fs.exists("$ws/lease")? && !expired("$ws/lease")? { return true }
+        if take_lock(lock)? {
+            if occupied(root, ws)? { active = true }
+        } else {
+            active = true
+            // A disconnected SSH launcher can survive with the scope running.
+            // Reap only the matching expired job, even when other jobs are busy.
+            let id = read("$ws/lease") ?? continue
+            if valid_id(id) && (expired("$root/jobs/$id") ?? false) {
+                stop_scope(root, id)?
+            }
+        }
     }
-    false
+    active
 }
 
 priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
@@ -154,7 +247,15 @@ priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
     let action = std.sys.Env.arg(0) ?? ""
     if action == "serve" { return serve(root)? }
     if action == "checkpoint" { checkpoint(root, false)?; return 0 }
-    dispatch(root, action, Job { workspace: std.sys.Env.arg(1) ?? "", id: std.sys.Env.arg(2) ?? "" })?
+    let rc = dispatch(root, action, Job { workspace: std.sys.Env.arg(1) ?? "", id: std.sys.Env.arg(2) ?? "" })?
+    if rc == 0 && action == "reserve" {
+        let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
+        let cmd = std.sys.argv_command(["sha256sum", "--", bin])
+        cmd.stdout = .Capture
+        let hash = std.sys.Process.run_status(cmd)?
+        if hash.status is .Code { code: 0 } { std.sys.Stdio.write_out(hash.stdout.split(" ")[0])? }
+    }
+    rc
 }
 
 pub fn main() -> u8 {

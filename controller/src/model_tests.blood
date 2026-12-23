@@ -34,7 +34,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
     fn step(m: Self, s: Snapshot, action: str) -> Option<Snapshot> {
         if action == "time" {
             // Finite clock spanning stale, missing, idle, drain and lifetime deadlines.
-            for next: u64 in [91u64, 121, 301, 601, 901, 1501, 7201, 7801, 21601] {
+            for next: u64 in [91u64, 121, 301, 601, 901, 1501, 7201, 7801, 21001, 21601] {
                 if next > s.now { return .Some(Snapshot { saved: s.saved.clone(), now: next }) }
             }
             return .None
@@ -74,7 +74,8 @@ impl verify.Model<Snapshot, str> for LeaseModel {
                 return violation(s, "served an unavailable worker")
             }
         }
-        if !fenced && lease.draining != 0 && (action != "idle" || elapsed(s.now, lease.activity) < cfg.idle) {
+        let retiring = elapsed(s.now, lease.born) >= cfg.maximum - 600
+        if !fenced && lease.draining != 0 && (action != "idle" || (!retiring && elapsed(s.now, lease.activity) < cfg.idle)) {
             return violation(s, "premature idle drain")
         }
         if decision is .Terminate {

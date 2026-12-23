@@ -24,9 +24,19 @@ variable "instance_type" {
 }
 
 variable "availability_zone" {
-  description = "Optional AZ override. Defaults to the first available AZ offering the instance type."
+  description = "Pin launches to one AZ. By default try all available standard AZs offering the instance type."
   type        = string
   default     = null
+}
+
+variable "ami_id" {
+  description = "Optional Canonical Ubuntu 24.04 amd64 AMI pin for this region. Otherwise select the most recent matching image."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.ami_id == null || can(regex("^ami-[0-9a-f]{17}$", var.ami_id))
+    error_message = "Use a valid regional AMI ID."
+  }
 }
 
 variable "controller_image_digest" {

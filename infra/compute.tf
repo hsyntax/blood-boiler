@@ -1,6 +1,13 @@
 data "aws_ami" "ubuntu" {
   most_recent = true
   owners      = ["099720109477"]
+  dynamic "filter" {
+    for_each = var.ami_id == null ? [] : [var.ami_id]
+    content {
+      name   = "image-id"
+      values = [filter.value]
+    }
+  }
   filter {
     name   = "name"
     values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
@@ -19,18 +26,20 @@ locals {
     audience    = tailscale_federated_identity.worker.audience
     client_id   = tailscale_federated_identity.worker.id
     slots       = var.instance_type == "c8id.8xlarge" ? 4 : 8
+    poweroff    = var.max_seconds + 120
     artifacts   = { for key, obj in aws_s3_object.artifact : key => obj.key }
     digests     = local.artifacts
-    cache_scope = sha256("v1:linux-x86_64:${local.artifacts["toolchain.tar.zst"]}:${local.artifacts["cache"]}")
+    cache_scope = sha256("v2:linux-x86_64:${data.aws_ami.ubuntu.id}:${local.artifacts["toolchain.tar.zst"]}:${local.artifacts["cache"]}")
   })
 }
 
 resource "aws_launch_template" "worker" {
-  name_prefix            = "${var.name}-"
-  update_default_version = true
-  image_id               = data.aws_ami.ubuntu.id
-  instance_type          = var.instance_type
-  user_data              = base64encode(local.bootstrap)
+  name_prefix                          = "${var.name}-"
+  update_default_version               = true
+  image_id                             = data.aws_ami.ubuntu.id
+  instance_type                        = var.instance_type
+  user_data                            = base64encode(local.bootstrap)
+  instance_initiated_shutdown_behavior = "terminate"
   iam_instance_profile { arn = aws_iam_instance_profile.worker.arn }
   network_interfaces {
     device_index                = 0

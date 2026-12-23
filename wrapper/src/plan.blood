@@ -1,6 +1,6 @@
 namespace wrapper;
 
-priv struct Problem { priv message: str }
+priv struct Problem { priv message: str, priv code: u8 = 2 }
 
 @derive(std.Json)
 priv struct Request {

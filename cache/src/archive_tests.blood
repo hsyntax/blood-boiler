@@ -17,7 +17,7 @@ test "filter receipts and reject links, aliases and traversal before extraction"
 }
 
 test "round trip only compiler output and sealed packages, reject wrong hash" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
         let t = std.r#test.TempDir.with_prefix("archive")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -27,6 +27,7 @@ test "round trip only compiler output and sealed packages, reject wrong hash" {
         std.sys.write_text("$base/objects/o$HASH.o", "object")?
         std.sys.write_text("$base/objects/object_receipt/$HASH.k2r", "receipt")?
         std.sys.write_text("$base/packages/$HASH/package.blood", "package")?
+        std.sys.write_text("$base/packages/$HASH/café.txt", "ok")?
         std.sys.write_text("$base/packages/.git-$HASH", HASH)?
         std.sys.write_text("$base/objects/plan.key", "private")?
         let sum = pack(base, root)?
@@ -37,6 +38,7 @@ test "round trip only compiler output and sealed packages, reject wrong hash" {
         assert std.sys.Fs.read_text("$root/stage/objects/o$HASH.o")? == "object"
         assert std.sys.Fs.read_text("$root/stage/objects/object_receipt/$HASH.k2r")? == "receipt"
         assert std.sys.Fs.read_text("$root/stage/packages/$HASH/package.blood")? == "package"
+        assert std.sys.Fs.read_text("$root/stage/packages/$HASH/café.txt")? == "ok"
         assert std.sys.Fs.read_text("$root/stage/packages/.git-$HASH")? == HASH
         assert !std.sys.Fs.exists("$root/stage/objects/plan.key")?
     }

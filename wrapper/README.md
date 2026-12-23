@@ -96,9 +96,9 @@ enclosing Blood workspace or package. Each client hostname, user and absolute
 project directory gets a stable workspace ID. The server serializes submissions
 to that workspace across sync, compilation and artifact download.
 
-- `BLOOD_REMOTE=auto` uses a configured controller and falls back locally on
-  setup failures before the worker grants the workspace. An unset controller
-  runs locally.
+- `BLOOD_REMOTE=auto` uses a configured controller and can fall back locally on
+  acquisition failure, tracked exclusions or compiler mismatch. An unset
+  controller runs locally.
 - `BLOOD_REMOTE=always` requires remote execution for supported invocations.
 - `BLOOD_REMOTE=never` passes everything through to `BLOOD_REAL`.
 - `BLOOD_BUILDER_HOST` directly selects a trusted Tailscale peer, bypassing Lambda.
@@ -118,9 +118,18 @@ artifacts, absolute source paths, explicit stores, frozen queries and source edi
 Use `never` for tests needing local credentials, services, machine-specific flags,
 dependencies outside the workspace or fixtures in ignored paths. Executables are
 for the worker target. Compiler streams and exit codes are passed through.
-Absolute diagnostic paths may refer to the remote workspace. An interrupted SSH
-connection can leave a job running until it finishes or the worker is recycled.
+Absolute diagnostic paths may refer to the remote workspace. Before syncing
+ordinary projects, the client compares the worker's compiler digest with
+`sha256sum` of `BLOOD_REAL`. Deploy the current worker and client together.
+The `reserve` operation requires a digest and renewable lease support.
 The client never retries a submitted build locally.
+
+Ctrl-C, TERM and HUP stop the transfer or SSH process group and request
+cancellation of the named systemd scope. The wrapper renews its job directly
+over Tailscale every 20 seconds during sync, build and fetch. After two failed
+renewals it cancels the job. After 90 seconds without a renewal an abandoned
+job is eligible for cleanup on a heartbeat or reservation. The unit has an
+independent six-hour limit. A disconnected client cannot resume an interrupted job.
 
 ## Input boundary
 
@@ -128,8 +137,10 @@ Only use with a trusted builder and other trusted users of that builder.
 `git ls-files` selects tracked files plus non-ignored untracked files, including
 local edits. A temporary rsync mirror reuses local hard links where possible.
 Rsync checksums the remote tree and deletes stale paths. Common credential files,
-Git internals, Blood stores, target and node_modules are excluded. Exclusions are
-a guardrail. Tracked secrets and arbitrary filenames can still reach the worker.
+Git internals and Blood stores are excluded. A tracked exclusion blocks remote
+execution. Use Git ignore rules for untracked output and dependency directories
+such as `target` and `node_modules`. Exclusions are a guardrail. Other tracked
+secrets and arbitrary filenames can still reach the worker.
 Review the tree before enabling automatic uploads. Only a successful build's
 requested executable is copied back. The remote command receives a JSON file so
 compiler arguments are never evaluated by a remote shell.
@@ -188,4 +199,47 @@ BLOOD_STD_STORE=0 wrapper build --dev blood.drive.main -o "$sandbox/compiler"
 set -- "$sandbox"/server/workspaces/*/seed
 test "$#" = 1
 cmp "$BLOOD_REAL" "$1"
+```
+
+## Linux concurrency and cancellation check
+
+Run this from the repository root after packaging, on a test host with a
+working systemd user manager. It starts four short-lived sleep processes in
+separate scopes, queues a fifth and checks that cancellation frees a slot.
+It uses a temporary root and does not make AWS or Tailscale calls.
+
+```sh
+(
+  set -eu
+  export BLOOD_REAL=/bin/sleep BLOOD_WORKER="$PWD/dist/worker"
+  tmp=$(mktemp -d)
+  export BLOOD_BUILDER_ROOT="$tmp"
+  prefix="verify-$$"
+  echo 4 >"$tmp/use-systemd"
+  job() { "$BLOOD_WORKER" "$1" "work-$2" "$prefix-$2"; }
+  active() { systemctl --user is-active --quiet "blood-job-$prefix-$1.scope"; }
+  cleanup() {
+    for n in 1 2 3 4 5; do job cancel "$n" || true; done
+    wait
+    rm -rf -- "$tmp"
+  }
+  trap cleanup EXIT
+  for n in 1 2 3 4 5; do
+    job reserve "$n" >/dev/null
+    echo '{"args":["60"],"cwd":"."}' >"$tmp/jobs/$prefix-$n/request.json"
+    job run "$n" &
+    if [ "$n" != 5 ]; then
+      for t in $(seq 1 50); do active "$n" && break; sleep 0.1; done
+      active "$n"
+    fi
+  done
+  sleep 1
+  for n in 1 2 3 4; do active "$n"; done
+  if active 5; then exit 1; fi
+  test -e "$tmp/jobs/$prefix-5/started"
+  job cancel 1
+  for t in $(seq 1 50); do active 5 && break; sleep 0.1; done
+  active 5
+  echo 'Four worktrees active and fifth admitted after cancellation.'
+)
 ```

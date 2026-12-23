@@ -37,6 +37,7 @@ priv fn heartbeat(root: str, instance: str, host: str) -> bool
     std.sys.Fs.lock(gate, .Exclusive)?
     let active = busy(root)?
     let state = invoke(root, Report { action: "heartbeat", instance: instance.clone(), host: host.clone(), busy: active })?
+    if state == "retiring" { std.sys.write_text("$root/retiring", "1")?; return false }
     if state != "draining" { return false }
     std.sys.write_text("$root/draining", "1")?
     !active
@@ -87,6 +88,13 @@ priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
         std.sys.Clock.sleep(std.time.seconds(30))
     }
     checkpoint(root, true)?
-    let _ = invoke(root, Report { action: "drained", instance: instance.clone(), host: host.clone(), busy: false })?
-    0
+    let report = Report { action: "drained", instance: instance.clone(), host: host.clone(), busy: false }
+    // Throttling can lose the first acknowledgement. Repeat the idempotent
+    // report until Lambda confirms termination or systemd restarts the service.
+    for attempt in 0..12 {
+        if (invoke(root, report) ?? "retry") == "terminated" { return 0 }
+        std.sys.Stdio.eprintln("waiting for drain acknowledgement")
+        std.sys.Clock.sleep(std.time.millis(500 + (std.sys.Clock.now() % 1000).to_i64() + attempt.to_i64() * 200))
+    }
+    1
 }

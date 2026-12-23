@@ -68,35 +68,100 @@ priv struct Session {
     priv dir: str,
 }
 
-priv fn call(s: Session, action: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
-    stream(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()])?
+priv fn action_command(s: Session, action: str) -> std.sys.Command {
+    std.sys.argv_command(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()])
 }
 
-priv fn prepare(s: Session) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+priv fn call(s: Session, action: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = action_command(s, action)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    status(std.sys.Process.run_status(cmd)?.status)
+}
+
+priv fn release(s: Session, action: str) needs { std.sys.Process, std.sys.Stdio } {
+    let rc = call(s, action) ?? 1u8
+    if rc != 0 && !(action == "cancel" && rc == 2) {
+        std.sys.Stdio.eprintln("blood-builder: could not $action ${s.job}")
+    }
+}
+
+priv fn interrupted(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError, Problem } {
+    if std.sys.Signals.try_recv(watch)? is .Some(signal) {
+        fail Problem { message: "interrupted", code: (128 + std.sys.Signal.number(signal)).to_u8() }
+    }
+}
+
+@derive(Copy)
+priv struct Pulse { priv next: u64 = 0, priv missed: bool = false }
+
+/// Watch the entire rsync/SSH process group. A client killed without a chance
+/// to send cancel also stops renewing, so its remote job will be reaped.
+priv fn supervised(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse,
+    cmd: std.sys.Command, capture: bool) -> std.sys.Output
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    interrupted(watch)?
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: if capture { .Capture } else { .Inherit }, stderr: .Inherit,
+        own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    monitor(s, watch, mut pulse, mut child) catch {
+        e => { std.sys.IoChild.abort(move child); fail e },
+    }
+    std.sys.IoChild.close(move child)?
+}
+
+priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut child: std.sys.IoChild)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    loop {
+        interrupted(watch)?
+        if std.sys.IoChild.wait_within(mut child, 100_000_000)? is .Some { break }
+        if pulse.next != 0 && std.sys.Clock.now() >= pulse.next {
+            let renewed = (call(s, "renew") ?? 1u8) == 0
+            if !renewed && pulse.missed { fail Problem { message: "lost remote lease" } }
+            pulse.missed = !renewed
+            pulse.next = std.sys.Clock.now() + if renewed { 20_000_000_000u64 } else { 2_000_000_000u64 }
+        }
+    }
+}
+
+priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse) -> str
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError, Problem } {
     let deadline = std.sys.Clock.now() + 600_000_000_000
     let waiting = false
     loop {
-        let result = call(s, "prepare")?
-        if result == 0 { return }
-        if result != 75 { fail Problem { message: "cannot prepare remote workspace ($result)" } }
+        let cmd = action_command(s, "reserve")
+        std.sys.timeout(mut cmd, 40_000_000_000)
+        let reply = supervised(s, watch, mut pulse, cmd, true)?
+        let result = status(reply.status)
+        if result == 0 {
+            pulse.next = std.sys.Clock.now() + 20_000_000_000
+            return reply.stdout.trim()
+        }
+        if result != 75 { fail Problem { message: "cannot prepare remote workspace ($result)", code: 75 } }
         if !waiting {
             std.sys.Stdio.eprintln("blood-builder: waiting for the remote workspace to become available")
             waiting = true
         }
-        if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy" } }
+        if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy", code: 75 } }
         std.sys.Clock.sleep(std.time.millis(2000))
     }
 }
 
-priv fn release(s: Session) needs { std.sys.Process, std.sys.Stdio } {
-    if (call(s, "release") ?? 1u8) != 0 {
-        std.sys.Stdio.eprintln("blood-builder: could not release ${s.job}")
-    }
+priv fn upload(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, args: Vec<str>)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.argv_command(args)
+    let result = status(supervised(s, watch, mut pulse, cmd, false)?.status)
+    if result != 0 { fail Problem { message: "rsync failed ($result)" } }
+}
+
+priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Git supplies the tracked and non-ignored untracked file names. A local
 /// hard-link mirror lets rsync delete previously uploaded files that disappeared
-/// or became ignored. --files-from disables recursion for listed directories.
+/// or became ignored. Refuse tracked exclusions before paying to boot a worker.
 priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
     fails { std.sys.IoError, Problem }
 {
@@ -106,13 +171,23 @@ priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
     if status(std.sys.Process.run_status(git)?.status) != 0 {
         fail Problem { message: "remote builds require a Git working tree" }
     }
+    let tracked: Vec<str> = ["git", "-C", root.clone(), "ls-files", "--cached", "-z", "--"]
     let cmd: Vec<str> = ["rsync", "-ltp", "--from0", "--files-from=$manifest", "--safe-links",
         "--ignore-missing-args", "--link-dest=$root"]
     for pattern in [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
         "*.key", "*.p12", "*.pfx", "*.tfstate*", ".netrc", ".npmrc", "id_rsa*", "id_ed25519*",
-        "credentials", "credentials.json", "node_modules", "target"] {
+        "credentials", "credentials.json"] {
         cmd.push("--exclude=$pattern")
         cmd.push("--exclude=**/$pattern/***")
+        tracked.push(":(glob)**/$pattern")
+        tracked.push(":(glob)**/$pattern/**")
+    }
+    let check = std.sys.argv_command(tracked)
+    check.stdout = .Capture
+    let excluded = std.sys.Process.run_status(check)?
+    if status(excluded.status) != 0 { fail Problem { message: "cannot check tracked exclusions" } }
+    if !excluded.stdout.is_empty() {
+        fail Problem { message: "tracked files match credential or store exclusions, refusing an incomplete remote build" }
     }
     cmd.push("--")
     cmd.push("$root/")
@@ -120,39 +195,55 @@ priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
     transfer(cmd)?
 }
 
-priv fn execute(s: Session, tmp: str, request: Request, output: str, run_local: bool, seed: str) -> u8
-    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem }
+priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_local: bool, seed: str) -> u8
+    needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, Problem }
 {
-    defer release(s)
+    let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    defer close_watcher(move watch)
+    let pulse = Pulse {}
+    errdefer release(s, "cancel")
+    let remote_hash = prepare(s, watch, mut pulse)?
+    if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } }
+    if seed.is_empty() {
+        if std.sys.Env.var("BLOOD_REAL") is .None { fail Problem { message: "set BLOOD_REAL to compare the worker compiler" } }
+        let hash_cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
+        hash_cmd.stdout = .Capture
+        let hash = std.sys.Process.run_status(hash_cmd) ?? fail Problem { message: "sha256sum unavailable", code: 75 }
+        if !(hash.status is .Code { code: 0 }) || hash.stdout.split(" ")[0] != remote_hash {
+            fail Problem { message: "worker compiler differs from BLOOD_REAL, update the deployed toolchain", code: 75 }
+        }
+    }
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
-    transfer(["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete", "--", "$tmp/src/", "${s.host}:${s.source}/"])?
-    transfer(["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
-    // A source build uses this checkout's std/ and the client's current seed.
-    // The worktree lease covers the checksum, atomic rsync update and execution.
+    upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete", "--", "$tmp/src/", "${s.host}:${s.source}/"])?
+    upload(s, watch, mut pulse, ["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
     let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
     if !seed.is_empty() {
         let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
         let binary = "$ws/seed"
         if !safe_path(binary) { fail Problem { message: "invalid seed path" } }
-        transfer(["rsync", "-e", RSH, "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
+        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
         command.push("env")
         command.push("BLOOD_REAL=$binary")
         command.push("BLOOD_STD_STORE=0")
         command.push("BLOOD_TOOLCHAIN_ACTIVE=1")
     }
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
-    let code = if run_local {
-        // Keep the build success line out of the local program's stdout.
-        let cmd = std.sys.argv_command(command)
-        cmd.stderr = .Inherit
-        cmd.stdout = .Capture
-        let result = std.sys.Process.run_status(cmd)?
-        let rc = status(result.status)
-        if rc != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
-        rc
-    } else { stream(command)? }
+    let result = supervised(s, watch, mut pulse, std.sys.argv_command(command), run_local)?
+    let code = status(result.status)
+    if code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
     if code == 0 && output != "" {
-        transfer(["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
+        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
+    interrupted(watch)?
+    release(s, "release")
     code
+}
+
+priv fn valid_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for c in value.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
 }

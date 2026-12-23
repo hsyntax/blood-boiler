@@ -37,21 +37,6 @@ priv fn allowed(path: str) -> bool {
     digest(p[1])
 }
 
-priv fn collect(base: str, dir: str, mut names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let here = "$base/$dir"
-    if !std.sys.Fs.exists(here)? { return }
-    if !(std.sys.Fs.stat(here)?.kind is .Dir) { fail std.sys.io(.Invalid, here) }
-    for e in std.sys.Fs.list(here)? {
-        let path = "$dir/${e.name}"
-        if e.kind is .File && allowed(path) {
-            names.push(path.clone())
-        } else if e.kind is .Dir && (path == "objects/object_receipt" ||
-            dir == "packages" && digest(e.name) || dir.starts_with("packages/") && e.name != ".git") {
-            collect(base, path, mut names)?
-        }
-    }
-}
-
 priv fn run(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(args)
     cmd.stdout = .Capture
@@ -68,15 +53,13 @@ priv fn checksum(path: str) -> str needs { std.sys.Process } fails { std.sys.IoE
     sum
 }
 
-priv fn pack(base: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let names: Vec<str> = []
-    collect(base, "objects", mut names)?
-    collect(base, "packages", mut names)?
+priv fn pack(base: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let names = select_files(base, scratch, std.sys.Clock.wall().ns - MAX_AGE_NS, MAX_BYTES)?
     if names.is_empty() { return "" }
-    names.sort()
     std.sys.write_text("$scratch/list", std.text.join(names, "\n"))?
-    let _ = run(["tar", "--zstd", "--create", "--hard-dereference", "--no-recursion", "--verbatim-files-from",
+    let _ = run(["env", "LC_ALL=C.UTF-8", "tar", "--zstd", "--create", "--hard-dereference", "--no-recursion", "--verbatim-files-from",
         "--file=$scratch/data", "--directory=$base", "--files-from=$scratch/list"])?
+    validate_archive(scratch)?
     checksum("$scratch/data")?
 }
 
@@ -92,10 +75,9 @@ priv fn regular_member(line: str) -> bool {
     allowed(line[pos..line.len()])
 }
 
-priv fn unpack(scratch: str, sum: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn validate_archive(scratch: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let data = "$scratch/data"
-    if checksum(data)? != sum { fail std.sys.io(.Invalid, "cache checksum mismatch") }
-    let listing = std.sys.argv_command(["tar", "--list", "--verbose", "--numeric-owner", "--quoting-style=escape", "--zstd", "--file=$data"])
+    let listing = std.sys.argv_command(["env", "LC_ALL=C.UTF-8", "tar", "--list", "--verbose", "--numeric-owner", "--quoting-style=escape", "--zstd", "--file=$data"])
     listing.stdout = .File { path: "$scratch/members" }
     let result = std.sys.Process.run_status(listing)?
     if !(result.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "cache index") }
@@ -104,7 +86,13 @@ priv fn unpack(scratch: str, sum: str) needs { std.sys.Fs, std.sys.Process } fai
     for line in index.lines() {
         if !line.is_empty() && !regular_member(line) { fail std.sys.io(.Invalid, "unexpected cache member") }
     }
+}
+
+priv fn unpack(scratch: str, sum: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let data = "$scratch/data"
+    if checksum(data)? != sum { fail std.sys.io(.Invalid, "cache checksum mismatch") }
+    validate_archive(scratch)?
     std.sys.Fs.create_dir_mode("$scratch/stage", 448)?
-    let _ = run(["tar", "--extract", "--zstd", "--no-same-owner", "--no-same-permissions",
+    let _ = run(["env", "LC_ALL=C.UTF-8", "tar", "--extract", "--zstd", "--no-same-owner", "--no-same-permissions",
         "--keep-old-files", "--file=$data", "--directory=$scratch/stage"])?
 }

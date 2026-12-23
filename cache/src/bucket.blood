@@ -1,0 +1,22 @@
+namespace cache;
+
+priv service Bucket {
+    fn has_manifest(prefix: str) -> bool fails { std.sys.IoError };
+    fn copy(from: str, to: str) fails { std.sys.IoError };
+    fn remove(path: str) fails { std.sys.IoError };
+}
+
+priv layer S3: Bucket needs { std.sys.Process } {
+    fn has_manifest(prefix: str) -> bool fails { std.sys.IoError } {
+        let parts = prefix.split("/")
+        let count = run(["aws", "s3api", "list-objects-v2", "--bucket", parts[2].clone(),
+            "--prefix", "cache/${parts[4]}/latest.json", "--no-paginate", "--query", "KeyCount", "--output", "text"])?
+        count.trim() != "0"
+    }
+    fn copy(from: str, to: str) fails { std.sys.IoError } {
+        let _ = run(["aws", "s3", "cp", "--only-show-errors", from.clone(), to.clone()])?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let _ = run(["aws", "s3", "rm", "--only-show-errors", path.clone()])?
+    }
+}

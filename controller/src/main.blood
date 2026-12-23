@@ -23,6 +23,9 @@ priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Std
         template: setting("BLOOD_TEMPLATE")?,
         idle: seconds("BLOOD_IDLE_SECONDS", 600)?,
         maximum: seconds("BLOOD_MAX_SECONDS", 21600)?,
+        project: setting("BLOOD_PROJECT")?,
+        subnets: setting("BLOOD_SUBNETS")?,
+        group: setting("BLOOD_SECURITY_GROUP")?,
     }
     while true {
         // Curl appends the request ID outside the JSON. A literal control
@@ -32,16 +35,21 @@ priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Std
         if pair.len() != 2 || pair[1].is_empty() { fail Problem { message: "missing Runtime API request id" } }
         let id = pair[1].clone()
         let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+        let route = "response"
         let reply = if parse_event(pair[0]) is .Some(event) {
             handle(cfg, event, now, id) catch {
                 Problem { message } => {
                     std.sys.Stdio.eprintln(message)
+                    if event.action == "tick" { route = "error" }
                     Reply { state: "error" }
                 },
             }
         } else { Reply { state: "error" } }
+        let payload = if route == "error" {
+            "{\"errorMessage\":\"worker reconciliation failed\",\"errorType\":\"WatchdogError\"}"
+        } else { std.json.encode(reply) }
         let _ = execute("curl", ["-fsS", "--noproxy", "*", "-H", "Content-Type: application/json",
-            "--data-binary", std.json.encode(reply), "$base/$id/response"])?
+            "--data-binary", payload, "$base/$id/$route"])?
     }
 }
 

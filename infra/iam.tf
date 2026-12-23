@@ -97,8 +97,12 @@ resource "aws_iam_role_policy" "controller" {
       },
       {
         Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:UpdateItem"]
+        Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
         Resource = aws_dynamodb_table.controller.arn
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["builder"] }
+          Null                        = { "dynamodb:LeadingKeys" = "false" }
+        }
       },
       {
         Effect    = "Allow"
@@ -107,19 +111,20 @@ resource "aws_iam_role_policy" "controller" {
         Condition = { StringEquals = { "iam:PassedToService" = "ec2.amazonaws.com" } }
       },
       {
-        Effect   = "Allow"
-        Action   = ["ec2:DescribeInstances", "ec2:DescribeLaunchTemplateVersions"]
-        Resource = "*"
+        Effect    = "Allow"
+        Action    = "ec2:DescribeInstances"
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
       },
       {
         Effect = "Allow"
         Action = "ec2:RunInstances"
-        Resource = [
+        Resource = concat([
           aws_launch_template.worker.arn, aws_subnet.builder.arn, aws_security_group.worker.arn,
           "arn:aws:ec2:${var.region}::image/${data.aws_ami.ubuntu.id}",
           "arn:aws:ec2:${var.region}:${local.account}:network-interface/*",
           "arn:aws:ec2:${var.region}:${local.account}:volume/*"
-        ]
+        ], [for subnet in aws_subnet.fallback : subnet.arn])
       },
       {
         Effect   = "Allow"
@@ -129,6 +134,7 @@ resource "aws_iam_role_policy" "controller" {
           ArnEquals = { "ec2:LaunchTemplate" = aws_launch_template.worker.arn }
           StringEquals = {
             "aws:RequestTag/Project" = var.name
+            "aws:RequestTag/Role"    = "worker"
             "ec2:InstanceType"       = var.instance_type
           }
         }
@@ -137,7 +143,7 @@ resource "aws_iam_role_policy" "controller" {
         Effect    = "Allow"
         Action    = "ec2:CreateTags"
         Resource  = local.worker_arn
-        Condition = { StringEquals = { "ec2:CreateAction" = "RunInstances", "aws:RequestTag/Project" = var.name } }
+        Condition = { StringEquals = { "ec2:CreateAction" = "RunInstances", "aws:RequestTag/Project" = var.name, "aws:RequestTag/Role" = "worker" } }
       },
       {
         Effect    = "Allow"

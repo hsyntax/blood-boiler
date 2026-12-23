@@ -45,7 +45,9 @@ test "snapshot stages tracked and untracked files but excludes credentials and i
         std.sys.Fs.make_dir_all("$root/sub/.ssh")?
         std.sys.write_text("$root/.aws/config", "private")?
         std.sys.write_text("$root/sub/.ssh/config", "private")?
-        assert stream(["git", "-C", root.clone(), "add", "package.blood", ".env", ".aws/config"])? == 0
+        std.sys.Fs.make_dir_all("$root/sub/target")?
+        std.sys.write_text("$root/sub/target/main.blood", "tracked")?
+        assert stream(["git", "-C", root.clone(), "add", "package.blood", "sub/target/main.blood"])? == 0
         std.sys.write_text("$root/package.blood", "edited")?
         std.sys.write_text("$root/sub/include me", "untracked")?
         snapshot(root, path)?
@@ -55,6 +57,10 @@ test "snapshot stages tracked and untracked files but excludes credentials and i
         assert !std.sys.Fs.exists("$path/src/sub/.ssh/config")?
         assert !std.sys.Fs.exists("$path/src/.env")?
         assert !std.sys.Fs.exists("$path/src/ignore-me")?
+        assert std.sys.Fs.read_text("$path/src/sub/target/main.blood")? == "tracked"
+        assert stream(["git", "-C", root.clone(), "add", ".env", ".aws/config"])? == 0
+        let refused = try { snapshot(root, path)?; false } catch { Problem { .. } => true, e => fail e }
+        assert refused
     }
 }
 
@@ -67,4 +73,11 @@ test "named runs build dev by default and never send user arguments" {
     assert run_plan(["run", "--target", "arm64", "probe.main"], "x") is .None
     assert run_plan(["run", "probe.main", "script.blood"], "x") is .None
     assert run_plan(["run"], "x") is .None
+}
+
+test "require the worker compiler identity before any upload" {
+    assert !valid_digest("")
+    assert !valid_digest("invalid")
+    assert !valid_digest("x000000000000000000000000000000000000000000000000000000000000000")
+    assert valid_digest("8ac215ec4c1ce4a9c23a10cd3e5898d60419bdfab1ac7444d6bdd1690701de24")
 }

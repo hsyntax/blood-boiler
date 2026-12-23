@@ -1,0 +1,81 @@
+namespace cache;
+
+// Keep the newest complete entries. Bound both payload and tar index size,
+// including zero-byte files. S3 expiry alone only ages the surrounding object.
+priv const MAX_BYTES: u64 = 4_294_967_296
+priv const MAX_FILES: u64 = 65_536
+priv const MAX_AGE_NS: i64 = 2_592_000_000_000_000
+
+priv struct Entry {
+    priv path: str,
+    priv bytes: u64 = 0,
+    priv modified: i64,
+    priv files: Vec<str> = [],
+}
+
+priv fn inventory(base: str, dir: str, mut entries: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = "$base/$dir"
+    if !std.sys.Fs.exists(here)? { return }
+    if !(std.sys.Fs.stat(here)?.kind is .Dir) { fail std.sys.io(.Invalid, here) }
+    for e in std.sys.Fs.list(here)? {
+        let path = "$dir/${e.name}"
+        if e.kind is .File && allowed(path) {
+            let info = std.sys.Fs.stat("$base/$path")?
+            entries.push(Entry { path: path.clone(), bytes: info.len, modified: info.modified.ns, files: [path.clone()] })
+        } else if e.kind is .Dir && dir == "packages" && digest(e.name) {
+            // A sealed package is addressed by its whole-tree hash. Never
+            // budget its source files independently or resurrect partial trees.
+            // Directory timestamps are recreated on every extraction.
+            let item = Entry { path: path.clone(), modified: 0 }
+            if !package_files(base, path, mut item)? { continue }
+            entries.push(move item)
+        } else if e.kind is .Dir && path == "objects/object_receipt" {
+            inventory(base, path, mut entries)?
+        }
+    }
+}
+
+priv fn package_files(base: str, dir: str, mut item: Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("$base/$dir")? {
+        let path = "$dir/${e.name}"
+        if !allowed(path) { return false }
+        if e.kind is .Dir {
+            if !package_files(base, path, mut item)? { return false }
+        } else if e.kind is .File {
+            let info = std.sys.Fs.stat("$base/$path")?
+            if info.modified.ns > item.modified { item.modified = info.modified.ns }
+            item.bytes += info.len
+            item.files.push(path.clone())
+        } else { return false }
+    }
+    true
+}
+
+priv fn select_files(base: str, scratch: str, cutoff: i64, budget: u64) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if !(std.sys.Fs.stat(base)?.kind is .Dir) { fail std.sys.io(.Invalid, base) }
+    let entries: Vec<Entry> = []
+    inventory(base, "objects", mut entries)?
+    inventory(base, "packages", mut entries)?
+    entries.sort_by(|a: Entry, b: Entry| -> std.Ordering {
+        if a.modified == b.modified { a.path.cmp(b.path) } else { b.modified.cmp(a.modified) }
+    })
+    let names: Vec<str> = []
+    let left = budget
+    for i in 0..entries.len() {
+        let item = entries[i]
+        if item.modified < cutoff || item.bytes > left || item.files.len() > MAX_FILES - names.len() {
+            // Provenance receipts can be needed by mounted packages. Drop
+            // expired receipts from S3 only. Never prune git mirrors or locks.
+            if !item.path.starts_with("packages/.git-") {
+                std.sys.Fs.rename("$base/${item.path}", "$scratch/evicted-$i")?
+            }
+            continue
+        }
+        left -= item.bytes
+        for file in item.files { names.push(file.clone()) }
+    }
+    names.sort()
+    names
+}
