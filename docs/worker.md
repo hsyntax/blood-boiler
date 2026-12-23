@@ -1,0 +1,37 @@
+# Worker lifecycle
+
+1. **Acquire.** The client invokes Lambda with an acquire request. The [controller](../controller/src/lifecycle.blood) serializes transitions and records the selected subnet and EC2 client token in DynamoDB before launching. A definite capacity rejection lets the same invocation immediately try the next availability zone. A lost response triggers lookup by client token. Concurrent callers poll for the same worker.
+2. **Boot.** [Cloud-init](../infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/blood`, installs the checksum-pinned deployment artifacts, joins Tailscale with the EC2 role, and starts the [worker](../worker/src/service.blood). The worker attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
+3. **Sync.** Git selects tracked and non-ignored untracked files, including local edits. The client turns that list into rsync include rules and sends changes directly from the checkout over Tailscale SSH. Rsync deletes stale remote files. Review the inputs for secrets. Exclusions do not provide secret detection. Source and compiler output bypass Lambda.
+4. **Execute.** A lease spans upload, execution and fetch. Different worktrees can use different slots concurrently. The worker streams the compiler's output, and the client downloads successful executable builds. Qualified `blood run` entries on Linux x86-64 build remotely and run on the client.
+5. **Drain.** The worker reports every 30 seconds. After a failed heartbeat, the first retry waits 500–999 ms. Subsequent delays double with random jitter up to 30 seconds. After 10 idle minutes, it closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration also handles an abrupt loss of the host.
+
+The controller calls DynamoDB and EC2 directly over HTTPS. Its [libcurl binding](../controller/transport.c) signs requests with the Lambda role's temporary credentials and reuses connections. The runtime also uses libcurl for Lambda events and replies. The client and worker still use AWS CLI v2 for Lambda invocation and the worker uses it for S3 transfers.
+
+## Shutdown and recovery
+
+The [scheduled watchdog](../infra/controller.tf) runs every minute. Defaults allow 15 minutes to bootstrap. After 90 seconds without a heartbeat, the controller withholds the worker from clients. Five minutes of silence triggers termination, with a 75-second grace period on recovery from a controller outage. The watchdog checks for orphaned workers with the project, role and launch template tags. It allows three minutes for new instances and enforces the hard age limit even if it cannot read the lease. Watchdog failures trigger a CloudWatch alarm. The alarm has no notification destination by default.
+
+Ten minutes before the maximum lifetime, the worker stops admitting jobs and waits for active jobs to finish before checkpointing. A stalled drain gets up to ten minutes. **The six-hour hard lifetime can interrupt running builds or a snapshot.** Cloud-init arms a separate systemd poweroff timer at boot for `max_seconds + 120`. Guest shutdown terminates the instance. Monitor costs and verify termination after deployment.
+
+## Concurrency and storage
+
+| Path on the NVMe mount | Lifetime and ownership |
+| --- | --- |
+| `workspaces/<id>/src` | Incremental mirror for one client, user and project path |
+| `workspaces/<id>/store` | Private Blood database for that mirror |
+| `jobs/<id>/` | Request, temporary files and requested output, cleaned on release |
+| `cache/objects` | Shared Blood objects and compiler receipts |
+| `cache/packages` | Shared sealed packages and provenance |
+
+Deploy the worker and wrapper together. The wrapper renews its reservation every 20 seconds directly over Tailscale. After 90 seconds without renewal the worker can stop the named systemd scope and reclaim the workspace on the next heartbeat or reservation. Interrupting a job requests cancellation immediately. One worktree runs one command at a time. The default `c8id.8xlarge` has four concurrent slots. The larger `c8id.16xlarge` has eight. Each uses seven Blood workers with a systemd scope limited to seven CPUs worth of time, 14 GiB of memory and six hours. Competing jobs wait for a free slot.
+
+## S3 snapshots
+
+The [cache helper](../cache/src/main.blood) uploads a compressed archive and publishes its SHA-256 digest in a manifest only after the transfer completes. A systemd timer checks every ten minutes for dirty caches during a quiet interval. The final drain retries pending work. The worker verifies the archive digest, validates member types and names, and extracts into a private staging directory before renaming it into place. It tries the previous generation on a damaged snapshot, then starts cold if necessary. The hash checks detect corruption. Only trusted writers should be able to publish cache data.
+
+The S3 prefix includes the platform, AMI, installed packages, clang and linker, toolchain bundle and cache helper fingerprint. A snapshot selects up to 4 GiB and 65,536 files, keeping complete packages and excluding entries older than 30 days. A failed restore cannot displace an existing snapshot. Up to two published generations per prefix are referenced. Lifecycle rules expire caches after 30 days and abort incomplete uploads after one day. Project mirrors, workspace databases, bare Git mirrors, private keys, job logs and final executables are outside the cache selection. Cached packages contain dependency source, and compiled objects can embed application data. Treat the bucket as sensitive.
+
+## Operating limits
+
+The worker and client share a live SSH session. A disconnection can leave a build running and there is no automatic artifact recovery. Remote absolute paths may appear in diagnostics. There is no persistence for local NVMe data after termination beyond the caches described above. S3, ECR, logs and controller activity can incur charges even with no running EC2 worker. See [operations and cleanup](../infra/README.md#operation-and-cleanup) before destroying the stack.
