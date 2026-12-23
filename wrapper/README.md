@@ -52,8 +52,10 @@ deployment and caches alone.
 From the Blood Git checkout with the function enabled, use the normal entry point.
 
 ```sh
-BLOOD_REMOTE=always blood build --dev blood.drive.main -o /tmp/blood-dev
-/tmp/blood-dev --version
+stage="$(mktemp -d)"
+BLOOD_REMOTE=always blood build --dev blood.drive.main -o "$stage/blood"
+"$stage/blood" --version
+BLOOD_STD_STORE=0 "$stage/blood" build --std-store "$stage/std-store"
 ```
 
 For this entry in a Blood source tree on Linux x86-64, the wrapper resolves
@@ -62,8 +64,11 @@ seed on NVMe under the workspace lease. It transfers a changed seed and runs it
 with the checkout's `std/` and `BLOOD_STD_STORE=0`. Switching the local default
 therefore switches the next self-build. The returned compiler is a separate
 output. A remote self-build refuses to overwrite the current seed or wrapper.
-Run subsequent stages using that executable directly, including
-`BLOOD_STD_STORE=0 /tmp/blood-dev build --std-store /tmp/std-store` if needed.
+Run subsequent stages using that executable directly. For projects outside
+the Blood checkout, build the adjacent sealed store with the new compiler as
+shown above. An older compiler's store can be incompatible even when the two
+compilers report the same release version. Keep the original installation
+until the staged pair passes a smoke test.
 
 For a rebuild helper that extracts `git archive` into a **fresh temporary
 directory**, create an index there before invoking the wrapper. This keeps
