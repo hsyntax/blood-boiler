@@ -1,0 +1,135 @@
+namespace wrapper;
+
+priv fn local(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Problem }
+{
+    let real = std.sys.Env.var("BLOOD_REAL") ?? fail Problem { message: "set BLOOD_REAL to the absolute compiler path" }
+    if !real.starts_with("/") { fail Problem { message: "BLOOD_REAL must be absolute" } }
+    if std.path.resolve(std.sys.Process.self_path()?)? == std.path.resolve(real)? {
+        fail Problem { message: "BLOOD_REAL points back to this wrapper" }
+    }
+    inherited(real, args)?
+}
+
+priv fn inherited(real: str, args: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<std.bytes.Bytes> = []
+    let exe = std.bytes.Bytes.new()
+    exe.push_str(real)
+    words.push(move exe)
+    for arg in args {
+        let b = std.bytes.Bytes.new()
+        b.push_str(arg)
+        words.push(move b)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    status(std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), opts)?)
+}
+
+priv fn workspace_id(root: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let hostname = std.sys.Process.run_status(std.sys.command("hostname"))?
+    if status(hostname.status) != 0 { fail Problem { message: "unable to identify this client" } }
+    let identity: Vec<str> = [hostname.stdout.trim(), std.sys.Env.var("USER") ?? "", root.clone()]
+    let bytes = std.bytes.of_str(std.json.encode(identity))
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv struct Remote { priv base: str, priv job: str }
+
+priv fn connect(root: str, tmp: str, remote: Remote) -> Session
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Problem }
+{
+    let base = remote.base
+    let job = remote.job
+    let worker = std.sys.Env.var("BLOOD_WORKER") ?? "/usr/local/bin/blood-worker"
+    if !safe_path(worker) || !safe_path(base) { fail Problem { message: "invalid remote path" } }
+    let work = workspace_id(root)?
+    if std.path.is_under_in(std.path.host_flavor(), tmp, root) {
+        fail Problem { message: "choose TMPDIR outside the source tree" }
+    }
+    snapshot(root, tmp)?
+    let host = acquire(tmp)?
+    if !safe_host(host) { fail Problem { message: "invalid builder host" } }
+    let s = Session { host, worker, work: work.clone(), job: job.clone(),
+        source: "$base/workspaces/$work/src", dir: "$base/jobs/$job" }
+    prepare(s)?
+    s
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, Problem }
+{
+    let mode = std.sys.Env.var("BLOOD_REMOTE") ?? "auto"
+    if mode != "always" && mode != "never" && mode != "auto" {
+        fail Problem { message: "BLOOD_REMOTE must be auto, always or never" }
+    }
+    if mode == "never" || (mode == "auto" && std.sys.Env.var("BLOOD_CONTROLLER") is .None &&
+            std.sys.Env.var("BLOOD_BUILDER_HOST") is .None) { return local(args)? }
+
+    let base = std.sys.Env.var("BLOOD_BUILDER_ROOT") ?? "/srv/blood"
+    let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
+    let job = std.enc.hex_str(nonce.view_of())
+    let .Some(p) = plan(args, "$base/jobs/$job/out/artifact") else { return local(args)? }
+    if std.sys.Env.var("BLOOD_DB") is .Some { return local(args)? }
+
+    let cwd = std.path.resolve(".")?
+    let root = project_root(cwd) catch {
+        Problem { message } => {
+            if mode == "auto" { return local(args)? }
+            fail Problem { message: message.clone() }
+        },
+        e => fail e,
+    }
+    let tmp = std.r#test.TempDir.with_prefix("blood-builder")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let path = tmp.path()
+    let output = if p.program is .Some { "$path/program" }
+        else if p.output == "" { "" } else { std.path.join(cwd, p.output) }
+    if output != "" && std.sys.Fs.exists(output)? && !(std.sys.Fs.stat(output)?.kind is .File) {
+        fail Problem { message: "output must be a regular file" }
+    }
+    let s = connect(root, path, Remote { base, job }) catch {
+        Problem { message } => {
+            if mode == "auto" {
+                std.sys.Stdio.eprintln("blood-builder: $message, using local compiler")
+                return local(args)?
+            }
+            fail Problem { message: message.clone() }
+        },
+        std.sys.IoError { kind, path: problem } => {
+            if mode == "auto" {
+                std.sys.Stdio.eprintln("blood-builder: $problem: ${kind.message()}, using local compiler")
+                return local(args)?
+            }
+            fail std.sys.io(kind, problem)
+        },
+    }
+    // From this point a connection failure could mask an executed build.
+    // Never replay it on this machine.
+    let request = Request { args: p.args, cwd: std.path.relative(root, cwd) }
+    let result = execute(s, path, request, output, p.program is .Some)?
+    if result == 0 && p.program is .Some(tail) {
+        return inherited(output, tail) catch {
+            std.sys.IoError { kind, path: file } => {
+                std.sys.Stdio.eprintln("blood-builder: $file: ${kind.message()}")
+                if kind is .NotFound { 127u8 } else { 126u8 }
+            },
+        }
+    }
+    result
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            Problem { message } => { std.sys.Stdio.eprintln("blood-builder: $message"); 2u8 },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-builder: $path: ${kind.message()}")
+                2u8
+            },
+        }
+    }
+}

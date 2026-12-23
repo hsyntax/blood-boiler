@@ -1,0 +1,5 @@
+Package {
+    name: "packaging"
+    src: "src"
+    entry: "packaging.main"
+}

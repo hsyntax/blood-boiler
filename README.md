@@ -1,0 +1,74 @@
+# blood-builder
+
+Use the normal `blood` command from a trusted development machine to build on a shared, on-demand Linux x86-64 EC2 worker. The client keeps the source of record. The worker keeps each project's Blood store on local NVMe while it runs. Lambda manages the worker even when every client goes offline.
+
+**Trust boundary.** This is for one person or a team whose members can run code on one another's machines. Tailscale SSH users share a Unix account, writable compiler caches and the worker IAM role. A remote build can return code that runs locally. Only connect trusted clients and build trusted code. Do not use this for public CI or unreviewed pull requests.
+
+## Try it locally
+
+Use Linux x86-64, Blood 0.0.19 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git, and rsync 3.1+. Keep the original Blood compiler installed. The [offline integration test](wrapper/README.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
+
+Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler.
+
+```sh
+export BLOOD_REMOTE=never
+for component in controller worker cache wrapper; do
+  (cd "$component" && blood test src/ && blood check src/ && blood lint src/) || exit 1
+done
+```
+
+## Build and deploy
+
+Build on Linux x86-64 with glibc 2.39 or earlier, such as Ubuntu 24.04. The packaging command uses the installed compiler and its adjacent `std-store`. If your installation separates these, set `BLOOD_REAL` to the original compiler executable and `BLOOD_STD_STORE` to the corresponding sealed store directory. Use the same compiler on clients and workers.
+
+```sh
+export BLOOD_REAL="$(command -v blood)"
+(cd packaging && BLOOD_REMOTE=never "$BLOOD_REAL" run packaging.main)
+```
+
+This produces `dist/blood` (the client), `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and `controller/bootstrap`. Build the client separately on other supported client platforms as described in the [wrapper guide](wrapper/README.md).
+
+Follow the [Terraform deployment instructions](infra/README.md) to configure IAM outbound federation and the tailnet, push the controller image and deploy the stack. Terraform creates the launch template. The controller launches the EC2 worker only on demand. Keep the Terraform state and controller image digest for updates.
+
+Once the client role can invoke the Lambda function and your Tailscale device can SSH to the worker as `builder`, try a single shell session. The first remote command incurs AWS charges.
+
+```sh
+export BLOOD_CONTROLLER="$(terraform -chdir=infra output -raw controller_name)"
+export AWS_REGION=us-east-1
+export PATH="$PWD/dist:$PATH"
+export BLOOD_REMOTE=always
+cd /path/to/your/blood/project
+blood check
+blood test
+blood build --dev myapp.main -o /tmp/myapp
+```
+
+Use `BLOOD_REMOTE=auto` for local fallback on acquisition failure. Set `BLOOD_REMOTE=never` for local-only work. Unrecognized commands and flags, source edits, and builds without explicit output stay local in all modes. The [client guide](wrapper/README.md) details supported invocations and file selection. The wrapper never automatically replays a submitted job on the client.
+
+## Lifecycle
+
+1. **Acquire.** The client invokes Lambda with an acquire request. The [controller](controller/src/lifecycle.blood) serializes transitions, persists the lease in DynamoDB and uses one EC2 client token per generation. Concurrent callers poll for the same worker.
+2. **Boot.** [Cloud-init](infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/blood`, installs the checksum-pinned deployment artifacts, joins Tailscale with the EC2 role, and starts the [worker](worker/src/service.blood). The worker attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
+3. **Sync.** Git selects tracked and non-ignored untracked files, including local edits. The client stages a local mirror and sends changes over rsync and Tailscale SSH. Stale remote files are deleted. Review the inputs for secrets. Exclusions do not provide secret detection. Source and compiler output bypass Lambda.
+4. **Execute.** A lease spans upload, execution and fetch. Different worktrees can use different slots concurrently. The worker streams the compiler's output, and the client downloads successful executable builds. Qualified `blood run` entries on Linux x86-64 build remotely and run on the client.
+5. **Drain.** The worker reports every 30 seconds. After 15 idle minutes, it closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration also handles an abrupt loss of the host.
+
+The [scheduled watchdog](infra/controller.tf) runs every minute. Defaults allow 15 minutes to bootstrap. A worker with no heartbeat for 90 seconds is withheld from clients. Five minutes of silence triggers termination. A stalled drain gets ten minutes. **The six-hour hard lifetime can interrupt running builds.** Set `max_seconds` to suit the workload. Deadlines depend on functioning AWS control services and IAM policies. Monitor costs and verify instance termination after deploying.
+
+## Concurrency and storage
+
+| Path on the NVMe mount | Lifetime and ownership |
+| --- | --- |
+| `workspaces/<id>/src` | Incremental mirror for one client, user and project path |
+| `workspaces/<id>/store` | Private Blood database for that mirror |
+| `jobs/<id>/` | Request, temporary files and requested output, cleaned on release |
+| `cache/objects` | Shared Blood objects and compiler receipts |
+| `cache/packages` | Shared sealed packages and provenance |
+
+A nonblocking file lock protects each running or queued command. A separate persistent reservation spans the gaps between SSH calls. An abandoned reservation becomes reclaimable after 15 minutes without a running process. One worktree runs one command at a time. The default `c8id.8xlarge` has four concurrent slots. The larger `c8id.16xlarge` has eight. Each uses seven Blood workers with a systemd scope limited to seven CPUs worth of time and 14 GiB of memory. Competing jobs wait for a free slot. There is no preemption or durable queue.
+
+The [cache helper](cache/src/main.blood) uploads a compressed archive and publishes its SHA-256 digest in a manifest only after the transfer completes. A systemd timer checks every ten minutes for dirty caches during a quiet interval. The final drain retries pending work. The worker verifies the archive digest, validates member types and names, and extracts into a private staging directory before renaming it into place. It tries the previous generation on a damaged snapshot, then starts cold if necessary. The hash checks detect corruption. Only trusted writers should be able to publish cache data.
+
+The S3 prefix includes the platform, toolchain bundle and cache helper fingerprint. Up to two published generations per prefix are referenced. Lifecycle rules expire caches after 30 days and abort incomplete uploads after one day. Project mirrors, workspace databases, bare Git mirrors, private keys, job logs and final executables are outside the cache selection. Cached packages contain dependency source, and compiled objects can embed application data. Treat the bucket as sensitive.
+
+**Operating limits.** The worker and client share a live SSH session. A disconnection can leave a build running and there is no automatic artifact recovery. Remote absolute paths may appear in diagnostics. There is no persistence for local NVMe data after termination beyond the caches described above. S3, ECR, logs and controller activity can incur charges even with no running EC2 worker. See [operations and cleanup](infra/README.md#operation-and-cleanup) before destroying the stack.

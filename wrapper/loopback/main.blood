@@ -1,0 +1,30 @@
+/// Local transport fixture. Install as "tailscale" in a private test PATH
+/// only. Forwards inherited streams including rsync's bidirectional protocol.
+namespace loopback;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+        let args = std.os.args()
+        if args.len() == 10 && args[0] == "lambda" && args[1] == "invoke" && args[3] == "local-test" &&
+                args[7] == "{\"action\":\"acquire\"}" && args[9].ends_with("/reply.json") {
+            let _ = std.sys.write_text(args[9], "{\"state\":\"ready\",\"host\":\"loopback\"}") ?? return 125u8
+            return 0
+        }
+        let worker = std.sys.Env.var("BLOOD_WORKER") ?? ""
+        if args.len() < 4 || args[0] != "ssh" || args[1] != "builder@loopback" ||
+                worker.is_empty() || !(args[2] == worker || args[2] == "rsync" && args[3] == "--server") {
+            return 125
+        }
+        let words: Vec<std.bytes.Bytes> = []
+        for i in 2..args.len() {
+            let b = std.bytes.Bytes.new()
+            b.push_str(args[i])
+            words.push(move b)
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        }
+        let result = std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), opts) ?? return 126u8
+        match result { .Code { code } => code, _ => 1u8 }
+    }
+}

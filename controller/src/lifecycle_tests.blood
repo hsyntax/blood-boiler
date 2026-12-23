@@ -1,0 +1,58 @@
+namespace controller;
+
+priv fn config() -> Config {
+    Config { table: "state", template: "lt-abc", idle: 900, maximum: 21600 }
+}
+
+priv fn pulse(busy: bool) -> Event {
+    Event { action: "heartbeat", instance: "i-123", host: "100.100.0.1", busy }
+}
+
+test "single worker lifecycle and drain fencing" {
+    let lease = Lease {}
+    let acquire = Event { action: "acquire" }
+    let tick = Event { action: "tick" }
+    assert advance(mut lease, tick, 1, "a", config()) is .Absent
+    assert advance(mut lease, acquire, 10, "b", config()) is .Launch
+    assert advance(mut lease, acquire, 15, "c", config()) is .Launch
+    assert lease.token == "b" && lease.born == 10
+    lease.instance = "i-123"
+    assert advance(mut lease, acquire, 16, "d", config()) is .Wait
+    assert advance(mut lease, pulse(false), 20, "e", config()) is .Serve
+    assert advance(mut lease, acquire, 21, "f", config()) is .Serve
+    assert advance(mut lease, pulse(true), 950, "g", config()) is .Serve
+    assert advance(mut lease, pulse(false), 1849, "h", config()) is .Serve
+    assert advance(mut lease, tick, 1850, "i", config()) is .Serve
+    assert advance(mut lease, pulse(false), 1850, "i", config()) is .Drain
+    assert advance(mut lease, acquire, 1851, "j", config()) is .Drain
+    assert advance(mut lease, Event { action: "drained", instance: "i-old" }, 1852, "k", config()) is .Reject
+    assert advance(mut lease, Event { action: "drained", instance: "i-123" }, 1852, "l", config()) is .Terminate
+    assert advance(mut lease, tick, 2450, "m", config()) is .Terminate
+}
+
+test "watches launch, missing heartbeats and hard lifetime" {
+    let lease = Lease { token: "1", born: 5, instance: "i-123" }
+    let tick = Event { action: "tick" }
+    assert advance(mut lease, tick, 905, "a", config()) is .Terminate
+    assert advance(mut lease, pulse(true), 50, "b", config()) is .Serve
+    assert advance(mut lease, tick, 140, "c", config()) is .Wait
+    assert advance(mut lease, tick, 350, "d", config()) is .Terminate
+    assert advance(mut lease, pulse(true), 21605, "e", config()) is .Terminate
+}
+
+test "validate worker endpoints and require explicit busy flag" {
+    assert parse_event("{\"action\":\"tick\"}") is .Some(_)
+    assert parse_event("{\"action\":\"heartbeat\",\"instance\":\"i-1\",\"host\":\"100.100.100.100\"}") is .None
+    assert parse_event("{\"action\":\"heartbeat\",\"instance\":\"i-1\",\"host\":\"100.100.100.100\",\"busy\":true}") is .Some(_)
+    assert !valid_host("127.0.0.1") && !valid_host("100.63.0.1") && !valid_host("100.128.0.1")
+    assert !valid_host("100.64.0.1 -oProxyCommand=bad") && !valid_host("100.064.0.1")
+}
+
+test "time spent bootstrapping does not consume idle grace" {
+    let lease = Lease { token: "request", born: 1, activity: 1, instance: "i-123" }
+    let cfg = Config { table: "state", template: "lt-abc", idle: 120, maximum: 21600 }
+    assert advance(mut lease, pulse(false), 500, "ready", cfg) is .Serve
+    assert lease.activity == 500
+    assert advance(mut lease, pulse(false), 619, "retry", cfg) is .Serve
+    assert advance(mut lease, pulse(false), 620, "drain", cfg) is .Drain
+}

@@ -1,0 +1,53 @@
+/// Custom Lambda runtime for the builder lifecycle. The worker handles all
+/// source and artifact traffic directly with the client.
+namespace controller;
+
+priv fn setting(name: str) -> str needs { std.sys.Env } fails { Problem } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { fail Problem { message: "missing $name" } }
+    value
+}
+
+priv fn seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { Problem } {
+    let value = std.sys.Env.var(name) ?? return fallback
+    let n = std.num.parse_u64(value) ?? 0u64
+    if n == 0 { fail Problem { message: "expected positive seconds for $name" } }
+    n
+}
+
+priv fn serve() needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let endpoint = setting("AWS_LAMBDA_RUNTIME_API")?
+    let base = "http://$endpoint/2018-06-01/runtime/invocation"
+    let cfg = Config {
+        table: setting("BLOOD_TABLE")?,
+        template: setting("BLOOD_TEMPLATE")?,
+        idle: seconds("BLOOD_IDLE_SECONDS", 900)?,
+        maximum: seconds("BLOOD_MAX_SECONDS", 21600)?,
+    }
+    while true {
+        // Curl appends the request ID outside the JSON. A literal control
+        // byte cannot occur inside a JSON payload.
+        let raw = execute("curl", ["-fsS", "--noproxy", "*", "-w", "\u{001e}%header{lambda-runtime-aws-request-id}", "$base/next"])?
+        let pair = raw.split("\u{001e}")
+        if pair.len() != 2 || pair[1].is_empty() { fail Problem { message: "missing Runtime API request id" } }
+        let id = pair[1].clone()
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+        let reply = if parse_event(pair[0]) is .Some(event) {
+            handle(cfg, event, now, id) catch {
+                Problem { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    Reply { state: "error" }
+                },
+            }
+        } else { Reply { state: "error" } }
+        let _ = execute("curl", ["-fsS", "--noproxy", "*", "-H", "Content-Type: application/json",
+            "--data-binary", std.json.encode(reply), "$base/$id/response"])?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
+        serve() catch { Problem { message } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+        0u8
+    }
+}

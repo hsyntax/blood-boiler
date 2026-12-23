@@ -1,0 +1,129 @@
+#cloud-config
+users:
+  - default
+  - name: builder
+    lock_passwd: true
+    shell: /bin/bash
+write_files:
+  - path: /etc/systemd/system/blood-checkpoint.timer
+    content: |
+      [Unit]
+      Description=Check for a quiet Blood cache every ten minutes
+      [Timer]
+      OnActiveSec=10min
+      OnUnitInactiveSec=10min
+      [Install]
+      WantedBy=timers.target
+  - path: /etc/systemd/system/blood-checkpoint.service
+    content: |
+      [Unit]
+      Description=Checkpoint Blood caches to S3
+      After=blood-worker.service
+      ConditionPathIsMountPoint=/srv/blood
+      [Service]
+      Type=oneshot
+      User=builder
+      WorkingDirectory=/srv/blood
+      Environment=AWS_REGION=${region}
+      Environment=AWS_PAGER=
+      Environment=BLOOD_CACHE_BUCKET=${bucket}
+      Environment=BLOOD_CACHE_SCOPE=${cache_scope}
+      ExecStart=/usr/local/bin/blood-worker checkpoint
+      TimeoutStartSec=5min
+      UMask=0077
+  - path: /etc/systemd/system/user@.service.d/blood.conf
+    content: |
+      [Service]
+      Delegate=cpu memory pids
+  - path: /etc/systemd/system/blood-worker.service
+    content: |
+      [Unit]
+      Description=Blood build worker
+      After=network-online.target tailscaled.service
+      Wants=network-online.target
+      Requires=blood-tailnet.service
+      RequiresMountsFor=/srv/blood
+      ConditionPathIsMountPoint=/srv/blood
+
+      [Service]
+      User=builder
+      WorkingDirectory=/srv/blood
+      Environment=AWS_REGION=${region}
+      Environment=AWS_PAGER=
+      Environment=BLOOD_CONTROLLER=${controller}
+      Environment=BLOOD_CACHE_BUCKET=${bucket}
+      Environment=BLOOD_CACHE_SCOPE=${cache_scope}
+      EnvironmentFile=/etc/blood-worker.env
+      ExecStart=/usr/local/bin/blood-worker serve
+      Restart=on-failure
+      RestartSec=10
+      UMask=0077
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/blood-tailnet.service
+    content: |
+      [Unit]
+      Description=Join the ephemeral Blood builder to the tailnet
+      Wants=network-online.target
+      After=network-online.target tailscaled.service
+      Requires=tailscaled.service
+      Before=blood-worker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      Environment=AWS_REGION=${region}
+      ExecStart=/usr/bin/tailscale up --ssh --auth-exchange-attempts=4 --hostname=${controller} --advertise-tags=tag:blood-builder --client-id=${client_id}?ephemeral=true&preauthorized=true --audience=${audience}
+      ExecStop=/usr/bin/tailscale logout
+      TimeoutStopSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - |
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive AWS_REGION=${region}
+    cd /root
+    # Only the single EC2 instance-store disk on supported C8id sizes is eligible.
+    disk=$(lsblk -dnpo NAME,MODEL | awk '$2=="Amazon" && $3=="EC2" && $4=="NVMe" && $5=="Instance" && $6=="Storage" {print $1}')
+    test -b "$disk"
+    mkfs.ext4 -q -m 0 "$disk"
+    mkdir -p /srv/blood
+    echo "UUID=$(blkid -s UUID -o value "$disk") /srv/blood ext4 defaults,nosuid,nodev 0 2" >> /etc/fstab
+    systemctl daemon-reload
+    mount /srv/blood
+    mountpoint -q /srv/blood
+    chown builder:builder /srv/blood
+    chmod 0700 /srv/blood
+
+    curl -fsSL --retry 4 https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o tailscale.gpg
+    echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
+    install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
+    echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
+    apt-get -o Acquire::Retries=4 update
+    apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip clang lld build-essential git
+    curl -fsSL --retry 4 https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.38.0.zip -o aws.zip
+    echo 'cb037d35cca5cefc3eb89ebabc471a0b4e4fe44135b72228c7eb0da2d2fae9f6  aws.zip' | sha256sum -c -
+    unzip -q aws.zip
+    ./aws/install
+
+%{ for file, key in artifacts }
+    aws s3 cp --only-show-errors s3://${bucket}/${key} ${file}
+    echo '${digests[file]}  ${file}' | sha256sum -c -
+%{ endfor }
+    install -m 0755 worker /usr/local/bin/blood-worker
+    install -m 0755 cache /usr/local/bin/blood-cache
+    mkdir -p /opt/blood
+    tar --zstd --no-same-owner -xf toolchain.tar.zst -C /opt/blood
+    runuser -u builder -- /opt/blood/bin/blood --version
+    ln -s /opt/blood/bin/blood /usr/local/bin/blood
+    echo "BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)" > /etc/blood-worker.env
+    systemctl daemon-reload
+    loginctl enable-linger builder
+    systemctl start "user@$(id -u builder).service"
+    echo ${slots} > /srv/blood/use-systemd
+    systemctl enable --now tailscaled.service
+    systemctl enable --now blood-tailnet.service
+    systemctl enable --now blood-worker.service
+    systemctl enable --now blood-checkpoint.timer

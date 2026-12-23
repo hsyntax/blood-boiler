@@ -1,0 +1,75 @@
+namespace worker;
+
+test "reject paths that leave the worktree and database overrides" {
+    assert !valid_id("../x") && !valid_id("") && !valid_id("foo.bar")
+    assert valid_id("ABC-99_1")
+    assert !valid_request(Request { args: ["check"], cwd: "a/../b" })
+    assert !valid_request(Request { args: ["--db=/tmp/db", "build"], cwd: "." })
+    assert valid_request(Request { args: ["test", "src/"], cwd: "pkg" })
+}
+
+test "exclusive lease spans sync, run and fetch without blocking unrelated worktrees" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.with_prefix("worker-test")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        assert dispatch(root, "prepare", Job { workspace: "ws", id: "job1" })? == 0
+        assert dispatch(root, "prepare", Job { workspace: "ws", id: "job2" })? == 75
+        assert dispatch(root, "prepare", Job { workspace: "other", id: "job2" })? == 0
+        assert busy(root)?
+        assert dispatch(root, "release", Job { workspace: "ws", id: "job2" })? == 2
+        assert dispatch(root, "release", Job { workspace: "ws", id: "job1" })? == 0
+        assert dispatch(root, "release", Job { workspace: "other", id: "job2" })? == 0
+        assert !busy(root)?
+        std.sys.write_text("$root/draining", "1")?
+        assert dispatch(root, "prepare", Job { workspace: "ws", id: "job3" })? == 75
+    }
+}
+
+/// Exercise the shutdown protocol without invoking AWS or touching the tailnet.
+priv layer TestCommands: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let root = if cmd.program == "aws" { std.path.parent(cmd.args[8]) ?? fail std.sys.io(.Invalid, "test root") } else { cmd.cwd.clone() }
+        let ok = std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        if cmd.program == "tailscale" {
+            ok.stdout = "100.64.0.3\n"
+            return ok
+        }
+        if cmd.program == "/usr/local/bin/blood-cache" {
+            std.sys.write_text("$root/${cmd.args[0]}", "called")?
+            return ok
+        }
+        if cmd.program != "aws" { fail std.sys.io(.Invalid, cmd.program) }
+        let report = std.json.decode<Report>(cmd.args[7]) ?? fail std.sys.io(.Invalid, "payload")
+        if report.instance != "i-test" || report.host != "100.64.0.3" || report.busy { fail std.sys.io(.Invalid, "report") }
+        if report.action == "drained" && std.sys.Fs.exists("$root/save")? {
+            std.sys.write_text("$root/done", "1")?
+        }
+        std.sys.write_text(cmd.args[8], std.json.encode(Reply { state: "draining", host: "" }))?
+        ok
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "worker restores before heartbeat and checkpoints before acknowledging a drain" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.with_prefix("worker-drain")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.write_text("$root/dirty", "1")?
+        provide { std.sys.Env.Test, TestCommands } {
+            std.sys.Env.Test.set("BLOOD_BUILDER_ROOT", root)
+            std.sys.Env.Test.set("BLOOD_INSTANCE_ID", "i-test")
+            std.sys.Env.Test.set("BLOOD_CONTROLLER", "test")
+            assert serve(root)? == 0
+        }
+        assert std.sys.Fs.exists("$root/restore")?
+        assert std.sys.Fs.exists("$root/draining")?
+        assert std.sys.Fs.exists("$root/done")?
+        assert !std.sys.Fs.exists("$root/saving")?
+    }
+}

@@ -1,0 +1,110 @@
+/// A snapshot is a zstd-compressed GNU tar of regular files from two specific
+/// Blood caches. Directories, links, git mirrors, stores and locks are excluded.
+namespace cache;
+
+priv fn digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for c in s.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn object(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() != 2 { return false }
+    let key = parts[0]
+    if !key.starts_with("o") && !key.starts_with("c") { return false }
+    if parts[1] != "o" && !(parts[1] == "pgo" && key.starts_with("o")) { return false }
+    digest(key[1u64..key.len()])
+}
+
+priv fn allowed(path: str) -> bool {
+    if path.contains("\\") || path.contains("\n") || path.contains("\r") { return false }
+    let p = path.split("/")
+    if p.len() < 2 { return false }
+    for part in p {
+        if part.is_empty() || part == ".." || part == "." || part == ".git" { return false }
+    }
+    if p[0] == "objects" {
+        if p.len() == 2 { return object(p[1]) }
+        if p.len() != 3 || p[1] != "object_receipt" { return false }
+        let pair = p[2].split(".")
+        return pair.len() == 2 && digest(pair[0]) && (pair[1] == "k2r" || pair[1] == "k2g")
+    }
+    if p[0] != "packages" { return false }
+    if p.len() == 2 { return p[1].starts_with(".git-") && digest(p[1][5u64..p[1].len()]) }
+    digest(p[1])
+}
+
+priv fn collect(base: str, dir: str, mut names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = "$base/$dir"
+    if !std.sys.Fs.exists(here)? { return }
+    if !(std.sys.Fs.stat(here)?.kind is .Dir) { fail std.sys.io(.Invalid, here) }
+    for e in std.sys.Fs.list(here)? {
+        let path = "$dir/${e.name}"
+        if e.kind is .File && allowed(path) {
+            names.push(path.clone())
+        } else if e.kind is .Dir && (path == "objects/object_receipt" ||
+            dir == "packages" && digest(e.name) || dir.starts_with("packages/") && e.name != ".git") {
+            collect(base, path, mut names)?
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, args[0]) }
+    result.stdout
+}
+
+priv fn checksum(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = run(["sha256sum", "--", path.clone()])?
+    let sum = out.split(" ")[0].clone()
+    if !digest(sum) { fail std.sys.io(.Invalid, "sha256sum") }
+    sum
+}
+
+priv fn pack(base: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    collect(base, "objects", mut names)?
+    collect(base, "packages", mut names)?
+    if names.is_empty() { return "" }
+    names.sort()
+    std.sys.write_text("$scratch/list", std.text.join(names, "\n"))?
+    let _ = run(["tar", "--zstd", "--create", "--hard-dereference", "--no-recursion", "--verbatim-files-from",
+        "--file=$scratch/data", "--directory=$base", "--files-from=$scratch/list"])?
+    checksum("$scratch/data")?
+}
+
+/// GNU tar verbose numeric listings have five metadata columns, then the name.
+/// Reject nonregular entries and unsafe paths before creating any files.
+priv fn regular_member(line: str) -> bool {
+    if !line.starts_with("-") { return false }
+    let pos = 0u64
+    for _i in 0..5 {
+        pos = line.find_from(" ", pos) ?? return false
+        while pos < line.len() && line.byte(pos) == ' ' { pos += 1 }
+    }
+    allowed(line[pos..line.len()])
+}
+
+priv fn unpack(scratch: str, sum: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let data = "$scratch/data"
+    if checksum(data)? != sum { fail std.sys.io(.Invalid, "cache checksum mismatch") }
+    let listing = std.sys.argv_command(["tar", "--list", "--verbose", "--numeric-owner", "--quoting-style=escape", "--zstd", "--file=$data"])
+    listing.stdout = .File { path: "$scratch/members" }
+    let result = std.sys.Process.run_status(listing)?
+    if !(result.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "cache index") }
+    let index = std.sys.Fs.read_text("$scratch/members") ?? fail std.sys.io(.Invalid, "cache index")
+    if index.is_empty() { fail std.sys.io(.Invalid, "empty snapshot") }
+    for line in index.lines() {
+        if !line.is_empty() && !regular_member(line) { fail std.sys.io(.Invalid, "unexpected cache member") }
+    }
+    std.sys.Fs.create_dir_mode("$scratch/stage", 448)?
+    let _ = run(["tar", "--extract", "--zstd", "--no-same-owner", "--no-same-permissions",
+        "--keep-old-files", "--file=$data", "--directory=$scratch/stage"])?
+}

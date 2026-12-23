@@ -1,0 +1,5 @@
+Package {
+    name: "controller"
+    src: "src"
+    entry: "controller.main"
+}

@@ -1,0 +1,9 @@
+.blood/
+dist/
+controller/bootstrap
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfplan
+.env
+crash.log

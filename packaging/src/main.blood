@@ -1,0 +1,45 @@
+/// Build all native entry points and stage a portable, sealed Linux toolchain.
+/// Run from packaging/ using the real compiler, before installing the wrapper.
+namespace packaging;
+
+priv fn execute(dir: str, argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, dir)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if !(std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }) {
+        fail std.sys.io(.Invalid, "${argv[0]} in $dir")
+    }
+}
+
+priv fn stage() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let real = std.sys.Env.var("BLOOD_REAL") ?? (std.sys.which("blood", .BinaryOnly) ?? fail std.sys.io(.NotFound, "blood"))
+    let compiler = std.sys.Fs.resolve(real)?
+    let dir = std.path.parent(compiler) ?? fail std.sys.io(.Invalid, compiler)
+    let store = std.sys.Env.var("BLOOD_STD_STORE") ?? "$dir/std-store"
+    if !std.sys.Fs.exists("$store/sysroot.k2")? { fail std.sys.io(.NotFound, "$store/sysroot.k2") }
+    let root = std.sys.Fs.resolve("..")?
+    let dist = "$root/dist"
+    std.sys.Fs.make_dir_all(dist)?
+    for component in ["worker", "cache", "controller", "wrapper"] {
+        let output = if component == "controller" { "$root/controller/bootstrap" }
+            else if component == "wrapper" { "$dist/blood" } else { "$dist/$component" }
+        execute("$root/$component", [compiler.clone(), "build", "--release", "$component.main", "-o", output])?
+    }
+    let tmp = std.r#test.TempDir.with_prefix("toolchain")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let stage = tmp.path()
+    std.sys.Fs.make_dir_all("$stage/bin")?
+    execute(stage, ["install", "-m", "0755", compiler.clone(), "bin/blood"])?
+    execute(stage, ["cp", "-R", "--", std.sys.Fs.resolve(store)?, "bin/std-store"])?
+    execute(stage, ["tar", "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--mode=u+rwX,go+rX,go-w",
+        "--zstd", "-cf", "$dist/toolchain.tar.zst", "bin"])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        try { stage()?; 0u8 } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("packaging: $path: ${kind.message()}"); 1u8 },
+        }
+    }
+}

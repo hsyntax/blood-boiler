@@ -1,0 +1,105 @@
+namespace controller;
+
+priv struct Problem { priv message: str }
+
+/// Neither events nor shell text become commands. CLI arguments are passed
+/// directly, and only the launch template + Runtime API provide EC2 inputs.
+priv fn execute(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd) ?? fail Problem { message: "cannot execute $program" }
+    if out.status is .Code { code: 0u8 } { return out.stdout }
+    fail Problem { message: "$program failed: ${out.stderr}" }
+}
+
+priv fn aws(args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    execute("aws", args)?.trim()
+}
+
+priv fn decode_item(item: str) -> str fails { Problem } {
+    if item == "null" { return "" }
+    let payload = std.json.Cursor.new(item).field("payload") ?? fail Problem { message: "missing lease payload" }
+    let value = payload.field("S") ?? fail Problem { message: "invalid lease type" }
+    let saved = value.as_str() ?? fail Problem { message: "invalid lease value" }
+    if saved.is_empty() { fail Problem { message: "empty lease" } }
+    saved
+}
+
+priv fn read_state(cfg: Config) -> str needs { std.sys.Process } fails { Problem } {
+    let item = aws(["dynamodb", "get-item", "--table-name", cfg.table.clone(),
+        "--key", "{\"id\":{\"S\":\"builder\"}}", "--consistent-read", "--query", "Item", "--output", "json"])?
+    decode_item(item)?
+}
+
+/// Compare-and-set on the exact previously read item, including when absent.
+/// Retried calls see whichever generation won the previous launch.
+priv fn commit(cfg: Config, previous: str, lease: Lease) -> str needs { std.sys.Process } fails { Problem } {
+    let next = std.json.encode(lease)
+    if next == previous { return next }
+    let payload = std.json.encode(next)
+    let item = "{\"id\":{\"S\":\"builder\"},\"payload\":{\"S\":$payload}}"
+    let args: Vec<str> = ["dynamodb", "put-item", "--table-name", cfg.table.clone(), "--item", item, "--condition-expression"]
+    if previous.is_empty() {
+        args.push("attribute_not_exists(id)")
+    } else {
+        args.push("payload = :old")
+        args.push("--expression-attribute-values")
+        args.push("{\":old\":{\"S\":${std.json.encode(previous)}}}")
+    }
+    let _ = aws(args)?
+    next
+}
+
+priv fn launch(cfg: Config, token: str) -> str needs { std.sys.Process } fails { Problem } {
+    let id = aws(["ec2", "run-instances", "--launch-template", "LaunchTemplateId=${cfg.template}",
+        "--client-token", token.clone(), "--count", "1", "--query", "Instances[0].InstanceId", "--output", "text"])?
+    if !id.starts_with("i-") { fail Problem { message: "missing RunInstances id" } }
+    id
+}
+
+/// Resolve an uncertain launch on the next invocation. Avoid retrying a launch
+/// from a scheduled tick. Only a client can request additional capacity.
+priv fn recover(token: str) -> str needs { std.sys.Process } fails { Problem } {
+    let id = aws(["ec2", "describe-instances", "--filters", "Name=client-token,Values=$token",
+        "Name=instance-state-name,Values=pending,running,stopping,stopped",
+        "--query", "Reservations[].Instances[].InstanceId | [0]", "--output", "text"])?
+    if id.is_empty() || id == "None" { return "" }
+    if !id.starts_with("i-") { fail Problem { message: "unexpected DescribeInstances response" } }
+    id
+}
+
+priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs { std.sys.Process } fails { Problem } {
+    let previous = read_state(cfg)?
+    let lease = if previous.is_empty() { Lease {} } else {
+        std.json.decode<Lease>(previous) ?? fail Problem { message: "invalid stored lease" }
+    }
+    if !lease.token.is_empty() && lease.instance.is_empty() {
+        lease.instance = recover(lease.token)?
+    }
+    let decision = advance(mut lease, event, now, token, cfg)
+    if decision is .Reject { return Reply { state: "error" } }
+    if decision is .Absent { return Reply { state: "terminated" } }
+    if decision is .Terminate {
+        // Fence out new jobs even if termination succeeds but the final
+        // DynamoDB write fails. A later invocation finishes the cleanup.
+        lease.terminating = true
+        let fenced = commit(cfg, previous, lease)?
+        if !lease.instance.is_empty() {
+            let id = recover(lease.token)?
+            if !id.is_empty() {
+                if id != lease.instance { fail Problem { message: "lease instance mismatch" } }
+                let _ = aws(["ec2", "terminate-instances", "--instance-ids", id])?
+            }
+        }
+        let _ = commit(cfg, fenced, Lease {})?
+        return Reply { state: "terminated" }
+    }
+    let saved = commit(cfg, previous, lease)?
+    if decision is .Launch {
+        lease.instance = launch(cfg, lease.token)?
+        let _ = commit(cfg, saved, lease)?
+    }
+    if decision is .Serve { return Reply { state: "ready", host: lease.host } }
+    if decision is .Drain { return Reply { state: "draining" } }
+    Reply { state: "starting" }
+}

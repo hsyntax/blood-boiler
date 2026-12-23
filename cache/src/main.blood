@@ -1,0 +1,94 @@
+namespace cache;
+
+@derive(std.Json)
+priv struct Manifest {
+    priv current: str,
+    priv previous: str,
+}
+
+priv fn copy(from: str, to: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = run(["aws", "s3", "cp", "--only-show-errors", from.clone(), to.clone()])?
+}
+
+priv fn load_manifest(prefix: str, scratch: str) -> Manifest needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$scratch/latest.json"
+    // An empty prefix is the only case where publishing without a prior generation
+    // is safe. A permissions or transport failure must leave the manifest alone.
+    let parts = prefix.split("/")
+    let count = run(["aws", "s3api", "list-objects-v2", "--bucket", parts[2].clone(),
+        "--prefix", "cache/${parts[4]}/latest.json", "--no-paginate", "--query", "KeyCount", "--output", "text"])?
+    if count.trim() == "0" { return Manifest { current: "", previous: "" } }
+    copy("$prefix/latest.json", path)?
+    let json = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid, "cache manifest")
+    let m = std.json.decode<Manifest>(json) ?? fail std.sys.io(.Invalid, "cache manifest")
+    if !digest(m.current) || (!m.previous.is_empty() && !digest(m.previous)) { fail std.sys.io(.Invalid, "cache manifest") }
+    m
+}
+
+priv fn restore(prefix: str, root: str, scratch: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$root/cache")? { fail std.sys.io(.Exists, "$root/cache") }
+    let m = load_manifest(prefix, scratch)?
+    for sum in [m.current.clone(), m.previous.clone()] {
+        if sum.is_empty() { continue }
+        try {
+            copy("$prefix/$sum.tar.zst", "$scratch/data")?
+            unpack(scratch, sum)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("unusable snapshot $sum")
+                std.sys.Fs.remove_tree("$scratch/stage")?
+                continue
+            },
+        }
+        std.sys.Fs.rename("$scratch/stage", "$root/cache")?
+        std.sys.write_text("$root/restored", sum)?
+        return
+    }
+    fail std.sys.io(.Invalid, "no usable cache")
+}
+
+priv fn save(prefix: str, root: str, scratch: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let sum = pack("$root/cache", scratch)?
+    if sum.is_empty() { return }
+    let old = load_manifest(prefix, scratch)?
+    let good = std.sys.Fs.read_text("$root/restored") ?? ""
+    let previous = if old.current == sum { old.previous.clone() }
+        else if good == old.previous && !good.is_empty() && good != sum { good.clone() }
+        else { old.current.clone() }
+    // Re-upload even identical bytes to renew the lifecycle expiry of the blob.
+    copy("$scratch/data", "$prefix/$sum.tar.zst")?
+    let m = Manifest { current: sum.clone(), previous }
+    std.sys.write_text("$scratch/latest.json", std.json.encode(m))?
+    copy("$scratch/latest.json", "$prefix/latest.json")?
+    std.sys.write_text("$root/restored", sum)?
+    for prior in [old.current.clone(), old.previous.clone()] {
+        if !prior.is_empty() && prior != sum && prior != m.previous {
+            let _ = run(["aws", "s3", "rm", "--only-show-errors", "$prefix/$prior.tar.zst"])?
+        }
+    }
+}
+
+priv fn start() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("BLOOD_BUILDER_ROOT") ?? "/srv/blood"
+    let bucket = std.sys.Env.var("BLOOD_CACHE_BUCKET") ?? ""
+    let scope = std.sys.Env.var("BLOOD_CACHE_SCOPE") ?? ""
+    if !root.starts_with("/") || root == "/" || bucket.is_empty() || bucket.contains("/") || !digest(scope) {
+        fail std.sys.io(.Invalid, "cache configuration")
+    }
+    let action = std.sys.Env.arg(0) ?? ""
+    let prefix = "s3://$bucket/cache/$scope"
+    let scratch = "$root/.snapshot-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(scratch, 448)?
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    if action == "save" { save(prefix, root, scratch)? }
+    else if action == "restore" { restore(prefix, root, scratch)? }
+    else { fail std.sys.io(.Invalid, "expected save or restore") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        try { start()?; 0u8 } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("cache: $path: ${kind.message()}"); 1u8 },
+        }
+    }
+}

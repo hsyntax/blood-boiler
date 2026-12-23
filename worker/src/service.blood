@@ -1,0 +1,92 @@
+namespace worker;
+
+@derive(std.Json)
+priv struct Report {
+    priv action: str,
+    priv instance: str,
+    priv host: str,
+    priv busy: bool,
+}
+
+@derive(std.Json)
+priv struct Reply {
+    priv state: str,
+    priv host: str,
+}
+
+priv fn invoke(root: str, report: Report) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let name = std.sys.Env.var("BLOOD_CONTROLLER") ?? fail std.sys.io(.Invalid, "BLOOD_CONTROLLER")
+    let path = "$root/reply.json"
+    let cmd = std.sys.argv_command(["aws", "lambda", "invoke", "--function-name", name.clone(),
+        "--cli-binary-format", "raw-in-base64-out", "--payload", std.json.encode(report), path.clone()])
+    cmd.stderr = .Inherit
+    std.sys.timeout(mut cmd, 25_000_000_000)
+    let res = std.sys.Process.run_status(cmd)?
+    if !(res.status is .Code { code: 0 }) { return "retry" }
+    let reply = std.json.decode<Reply>(read(path)?) ?? return "retry"
+    reply.state
+}
+
+/// Serialize the idle report with admission. Once a drain is acknowledged no new
+/// upload may change the snapshot while the cache process is publishing it.
+priv fn heartbeat(root: str, instance: str, host: str) -> bool
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move gate)
+    std.sys.Fs.lock(gate, .Exclusive)?
+    let active = busy(root)?
+    let state = invoke(root, Report { action: "heartbeat", instance: instance.clone(), host: host.clone(), busy: active })?
+    if state != "draining" { return false }
+    std.sys.write_text("$root/draining", "1")?
+    !active
+}
+
+priv fn snapshot(root: str, action: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.argv_command(["/usr/local/bin/blood-cache", action.clone()])
+    std.sys.in_dir(mut cmd, root)
+    cmd.stderr = .Inherit
+    std.sys.timeout(mut cmd, 240_000_000_000)
+    let ok = try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+    if !ok { std.sys.Stdio.eprintln("cache $action unavailable, continuing") }
+    ok
+}
+
+/// A timer and the final drain can race. Only one writer publishes to S3.
+/// Rotate the dirty marker before saving so a later build can mark fresh work.
+priv fn checkpoint(root: str, final_save: bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$root/checkpoint", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    if !final_save && (std.sys.Fs.exists("$root/draining")? || busy(root)?) { return }
+    if std.sys.Fs.exists("$root/dirty")? {
+        std.sys.Fs.rename("$root/dirty", "$root/saving")?
+    }
+    if std.sys.Fs.exists("$root/saving")? && snapshot(root, "save") {
+        std.sys.Fs.remove("$root/saving")?
+    }
+}
+
+priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let instance = std.sys.Env.var("BLOOD_INSTANCE_ID") ?? fail std.sys.io(.Invalid, "BLOOD_INSTANCE_ID")
+    let cmd = std.sys.command("tailscale")
+    cmd.args = ["ip", "-4"]
+    let ip = std.sys.Process.run_status(cmd)?
+    if !(ip.status is .Code { code: 0 }) || ip.stdout.trim().is_empty() { return 1 }
+    let host = ip.stdout.trim()
+    std.sys.Fs.make_dir_all("$root/workspaces")?
+    if !std.sys.Fs.exists("$root/cache")? { let _ = snapshot(root, "restore") }
+    std.sys.Fs.make_dir_all("$root/cache/objects")?
+    std.sys.Fs.make_dir_all("$root/cache/packages")?
+    loop {
+        let ready = heartbeat(root, instance, host) catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("heartbeat: $path: ${kind.message()}"); false },
+        }
+        if ready { break }
+        std.sys.Clock.sleep(std.time.seconds(30))
+    }
+    checkpoint(root, true)?
+    let _ = invoke(root, Report { action: "drained", instance: instance.clone(), host: host.clone(), busy: false })?
+    0
+}

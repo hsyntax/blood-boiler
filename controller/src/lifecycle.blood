@@ -1,0 +1,118 @@
+/// One durable lease per deployment. The Lambda serializes decisions about the
+/// instance. Build jobs themselves run concurrently on the worker.
+namespace controller;
+
+priv struct Config {
+    priv table: str,
+    priv template: str,
+    priv idle: u64,
+    priv maximum: u64,
+}
+
+priv struct Event {
+    priv action: str,
+    priv instance: str = "",
+    priv host: str = "",
+    priv busy: bool = false,
+}
+
+@derive(std.Json)
+priv struct Lease {
+    priv token: str = "",
+    priv born: u64 = 0,
+    priv instance: str = "",
+    priv host: str = "",
+    priv heartbeat: u64 = 0,
+    priv activity: u64 = 0,
+    priv draining: u64 = 0,
+    priv terminating: bool = false,
+}
+
+@derive(std.Json)
+priv struct Reply {
+    priv state: str,
+    priv host: str = "",
+}
+
+@derive(Copy)
+priv enum Decision { Reject, Wait, Launch, Serve, Drain, Terminate, Absent }
+
+/// Worker endpoints are Tailscale IPv4 addresses. A heartbeat must never
+/// redirect an SSH client outside the tailnet or inject an option.
+priv fn valid_host(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "100" { return false }
+    for i in 1..4 {
+        let n = std.num.parse_u64(parts[i]) ?? return false
+        if n > 255 || "$n" != parts[i] || (i == 1 && (n < 64 || n > 127)) { return false }
+    }
+    true
+}
+
+priv fn parse_event(raw: str) -> Option<Event> {
+    let root = std.json.Cursor.new(raw)
+    let action = (root.field("action") ?? return .None).as_str() ?? return .None
+    if action == "acquire" || action == "tick" { return .Some(Event { action }) }
+    let instance = (root.field("instance") ?? return .None).as_str() ?? return .None
+    if instance.is_empty() { return .None }
+    if action == "drained" { return .Some(Event { action, instance }) }
+    if action != "heartbeat" { return .None }
+    let host = (root.field("host") ?? return .None).as_str() ?? return .None
+    if !valid_host(host) { return .None }
+    .Some(Event { action, instance, host, busy: (root.field("busy") ?? return .None).as_bool() ?? return .None })
+}
+
+priv fn elapsed(now: u64, start: u64) -> u64 {
+    if now > start { now - start } else { 0 }
+}
+
+/// A drain cannot be canceled. New requests wait for another generation.
+/// The caller commits any mutations before acting on Launch or Drain.
+priv fn advance(mut lease: Lease, event: Event, now: u64, token: str, cfg: Config) -> Decision {
+    let acquire = event.action == "acquire"
+    let report = event.action == "heartbeat"
+    if report || event.action == "drained" {
+        if lease.instance.is_empty() || event.instance != lease.instance { return .Reject }
+        if !report {
+            if lease.draining == 0 { return .Reject }
+            return .Terminate
+        }
+    }
+    if lease.token.is_empty() {
+        if !acquire { return .Absent }
+        lease.token = token.clone()
+        lease.born = now
+        lease.activity = now
+        return .Launch
+    }
+    let age = elapsed(now, lease.born)
+    if lease.terminating || age >= cfg.maximum { return .Terminate }
+    if lease.draining != 0 {
+        if elapsed(now, lease.draining) >= 600 { return .Terminate }
+        return .Drain
+    }
+    if lease.host.is_empty() && age >= 900 { return .Terminate }
+    if lease.instance.is_empty() {
+        // A crash between persisting the launch token and receiving the EC2
+        // reply is recoverable by replaying the same idempotent launch.
+        if acquire { return .Launch }
+        return .Wait
+    }
+    if report {
+        if lease.host.is_empty() { lease.activity = now }
+        lease.host = event.host.clone()
+        lease.heartbeat = now
+    }
+    if acquire || (report && event.busy) { lease.activity = now }
+    if lease.host.is_empty() { return .Wait }
+    let silence = elapsed(now, lease.heartbeat)
+    if silence >= 300 { return .Terminate }
+    if silence >= 90 { return .Wait }
+    // Only a fresh empty worker report holds the admission lock, so a tick
+    // cannot race a newly queued job into a premature drain.
+    if report && !event.busy && elapsed(now, lease.activity) >= cfg.idle {
+        lease.draining = now
+        return .Drain
+    }
+    .Serve
+}

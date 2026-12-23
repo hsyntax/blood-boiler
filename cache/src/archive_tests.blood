@@ -1,0 +1,43 @@
+namespace cache;
+
+priv const HASH: str = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+
+test "filter receipts and reject links, aliases and traversal before extraction" {
+    let line = "-rw------- 0/0   1434 2026-01-03 00:00 "
+    assert regular_member("${line}objects/o$HASH.o")
+    assert regular_member("${line}objects/object_receipt/$HASH.k2g")
+    assert regular_member("${line}packages/$HASH/docs/hello world")
+    assert !regular_member("${line}packages/$HASH/../../data")
+    assert !regular_member("${line}packages/$HASH/../escape")
+    assert !regular_member("${line}objects/plan.key")
+    assert !regular_member("lrwx------ 0/0 0 2026-01-03 00:00 packages/$HASH/link -> /tmp")
+    assert !allowed("packages/git/$HASH")
+    assert !allowed("objects/object_receipt/$HASH.lock")
+    assert !allowed("objects/c$HASH.pgo")
+}
+
+test "round trip only compiler output and sealed packages, reject wrong hash" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let t = std.r#test.TempDir.with_prefix("archive")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let base = "$root/cache"
+        std.sys.Fs.make_dir_all("$base/objects/object_receipt")?
+        std.sys.Fs.make_dir_all("$base/packages/$HASH")?
+        std.sys.write_text("$base/objects/o$HASH.o", "object")?
+        std.sys.write_text("$base/objects/object_receipt/$HASH.k2r", "receipt")?
+        std.sys.write_text("$base/packages/$HASH/package.blood", "package")?
+        std.sys.write_text("$base/packages/.git-$HASH", HASH)?
+        std.sys.write_text("$base/objects/plan.key", "private")?
+        let sum = pack(base, root)?
+        assert digest(sum)
+        assert (try unpack(root, HASH)).is_err()
+        assert !std.sys.Fs.exists("$root/stage")?
+        unpack(root, sum)?
+        assert std.sys.Fs.read_text("$root/stage/objects/o$HASH.o")? == "object"
+        assert std.sys.Fs.read_text("$root/stage/objects/object_receipt/$HASH.k2r")? == "receipt"
+        assert std.sys.Fs.read_text("$root/stage/packages/$HASH/package.blood")? == "package"
+        assert std.sys.Fs.read_text("$root/stage/packages/.git-$HASH")? == HASH
+        assert !std.sys.Fs.exists("$root/stage/objects/plan.key")?
+    }
+}

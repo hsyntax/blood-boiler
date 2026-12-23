@@ -1,0 +1,5 @@
+Package {
+    name: "worker"
+    src: "src"
+    entry: "worker.main"
+}

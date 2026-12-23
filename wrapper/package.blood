@@ -1,0 +1,5 @@
+Package {
+    name: "wrapper"
+    src: "src"
+    entry: "wrapper.main"
+}

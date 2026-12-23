@@ -1,0 +1,140 @@
+namespace wrapper;
+
+priv fn status(s: std.sys.Exit) -> u8 {
+    match s {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}
+
+priv fn stream(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    status(std.sys.Process.run_status(cmd)?.status)
+}
+
+priv fn transfer(argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let result = stream(argv)?
+    if result != 0 { fail Problem { message: "rsync failed ($result)" } }
+}
+
+// rsync's '-l builder' form is unsupported by tailscale ssh. This fixed
+// adapter prepends the user to argv[1]. It never evaluates input as code.
+priv const RSH: str = "sh -c 'exec tailscale ssh \"builder@$$@\"' rsh"
+
+@derive(std.Json)
+priv struct Reply { priv state: str, priv host: str }
+
+priv fn acquire(tmp: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+    fails { std.sys.IoError, Problem }
+{
+    if std.sys.Env.var("BLOOD_BUILDER_HOST") is .Some(host) { return host }
+    let controller = std.sys.Env.var("BLOOD_CONTROLLER") ?? fail Problem { message: "set BLOOD_CONTROLLER" }
+    let file = "$tmp/reply.json"
+    let cmd = std.sys.argv_command(["aws", "lambda", "invoke", "--function-name", controller,
+        "--cli-binary-format", "raw-in-base64-out", "--payload", "{\"action\":\"acquire\"}",
+        "--no-cli-pager", file.clone()])
+    cmd.timeout_ns = 60_000_000_000
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let result = std.sys.Process.run_status(cmd)?
+        if status(result.status) != 0 && (result.stderr.contains("TooManyRequestsException") || result.stderr.contains("ThrottlingException")) {
+            std.sys.Clock.sleep(std.time.millis(1000 + (std.sys.Clock.now() % 1500).to_i64()))
+            continue
+        }
+        if status(result.status) != 0 { fail Problem { message: "Lambda invocation failed: ${result.stderr}" } }
+        let value = std.sys.Fs.read_text(file) catch {
+            std.Malformed { .. } => fail Problem { message: "invalid Lambda response" },
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        }
+        let r = std.json.decode<Reply>(value) ?? fail Problem { message: "unexpected Lambda response" }
+        if r.state == "ready" { return r.host }
+        if r.state != "starting" && r.state != "draining" {
+            fail Problem { message: "builder unavailable (${r.state})" }
+        }
+        std.sys.Clock.sleep(std.time.millis(3000))
+    }
+    fail Problem { message: "timed out acquiring a builder" }
+}
+
+priv struct Session {
+    priv host: str,
+    priv worker: str,
+    priv work: str,
+    priv job: str,
+    priv source: str,
+    priv dir: str,
+}
+
+priv fn call(s: Session, action: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    stream(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()])?
+}
+
+priv fn prepare(s: Session) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    loop {
+        let result = call(s, "prepare")?
+        if result == 0 { return }
+        if result != 75 { fail Problem { message: "cannot prepare remote workspace ($result)" } }
+        if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy" } }
+        std.sys.Clock.sleep(std.time.millis(2000))
+    }
+}
+
+priv fn release(s: Session) needs { std.sys.Process, std.sys.Stdio } {
+    if (call(s, "release") ?? 1u8) != 0 {
+        std.sys.Stdio.eprintln("blood-builder: could not release ${s.job}")
+    }
+}
+
+/// Git supplies the tracked and non-ignored untracked file names. A local
+/// hard-link mirror lets rsync delete previously uploaded files that disappeared
+/// or became ignored. --files-from disables recursion for listed directories.
+priv fn snapshot(root: str, tmp: str) needs { std.sys.Process }
+    fails { std.sys.IoError, Problem }
+{
+    let manifest = "$tmp/files"
+    let git = std.sys.argv_command(["git", "-C", root.clone(), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])
+    git.stdout = .File { path: manifest.clone() }
+    if status(std.sys.Process.run_status(git)?.status) != 0 {
+        fail Problem { message: "remote builds require a Git working tree" }
+    }
+    let cmd: Vec<str> = ["rsync", "-ltp", "--from0", "--files-from=$manifest", "--safe-links",
+        "--ignore-missing-args", "--link-dest=$root"]
+    for pattern in [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
+        "*.key", "*.p12", "*.pfx", "*.tfstate*", ".netrc", ".npmrc", "id_rsa*", "id_ed25519*",
+        "credentials", "credentials.json", "node_modules", "target"] {
+        cmd.push("--exclude=$pattern")
+        cmd.push("--exclude=**/$pattern/***")
+    }
+    cmd.push("--")
+    cmd.push("$root/")
+    cmd.push("$tmp/src/")
+    transfer(cmd)?
+}
+
+priv fn execute(s: Session, tmp: str, request: Request, output: str, run_local: bool) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem }
+{
+    defer release(s)
+    std.sys.write_text("$tmp/request.json", std.json.encode(request))?
+    transfer(["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete", "--", "$tmp/src/", "${s.host}:${s.source}/"])?
+    transfer(["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
+    let code = if run_local {
+        // Keep the build success line out of the local program's stdout.
+        let cmd = std.sys.argv_command(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(),
+            "run", s.work.clone(), s.job.clone()])
+        cmd.stderr = .Inherit
+        cmd.stdout = .Capture
+        let result = std.sys.Process.run_status(cmd)?
+        let rc = status(result.status)
+        if rc != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
+        rc
+    } else { call(s, "run")? }
+    if code == 0 && output != "" {
+        transfer(["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
+    }
+    code
+}

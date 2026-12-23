@@ -1,0 +1,62 @@
+namespace wrapper;
+
+test "preserve compiler arguments but isolate the output" {
+    let .Some(p) = plan(["--json", "build", "--dev", "a.main", "-o", "/tmp/x y"], "/artifact") else { assert false; return }
+    assert p.output == "/tmp/x y"
+    assert p.args == ["--json", "build", "--dev", "a.main", "-o", "/artifact"]
+    assert plan(["test", "-k", "name; with spaces"], "") is .Some
+    assert plan(["build", "-o=out"], "/artifact") is .Some
+    assert plan(["lint", "--fix"], "") is .None
+    assert plan(["test", "--update"], "") is .None
+    assert plan(["check", "../outside"], "") is .None
+    assert plan(["bench", "--save=x"], "") is .None
+    assert plan(["build", "a.main"], "") is .None
+    assert plan(["--db", "store", "check"], "") is .None
+    assert plan(["--version"], "") is .None
+}
+
+test "transport only accepts shell safe paths and hostnames" {
+    assert safe_host("100.95.42.1") && safe_host("builder-1.ts.net")
+    assert !safe_host("-oProxyCommand") && !safe_host("invalid;date") && !safe_host("a@b")
+    assert safe_path("/tmp/test-1/root")
+    assert !safe_path("/tmp/../root") && !safe_path("/x;id") && !safe_path(".")
+}
+
+test "snapshot stages tracked and untracked files but excludes credentials and ignored inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wrapper-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let root = "$path/project"
+        assert stream(["git", "init", "--quiet", root.clone()])? == 0
+        std.sys.write_text("$root/package.blood", "package")?
+        std.sys.write_text("$root/.gitignore", "ignore-me\n")?
+        std.sys.write_text("$root/ignore-me", "ignored")?
+        std.sys.write_text("$root/.env", "private")?
+        std.sys.Fs.make_dir_all("$root/.aws")?
+        std.sys.Fs.make_dir_all("$root/sub/.ssh")?
+        std.sys.write_text("$root/.aws/config", "private")?
+        std.sys.write_text("$root/sub/.ssh/config", "private")?
+        assert stream(["git", "-C", root.clone(), "add", "package.blood", ".env", ".aws/config"])? == 0
+        std.sys.write_text("$root/package.blood", "edited")?
+        std.sys.write_text("$root/sub/include me", "untracked")?
+        snapshot(root, path)?
+        assert std.sys.Fs.read_text("$path/src/package.blood")? == "edited"
+        assert std.sys.Fs.read_text("$path/src/sub/include me")? == "untracked"
+        assert !std.sys.Fs.exists("$path/src/.aws/config")?
+        assert !std.sys.Fs.exists("$path/src/sub/.ssh/config")?
+        assert !std.sys.Fs.exists("$path/src/.env")?
+        assert !std.sys.Fs.exists("$path/src/ignore-me")?
+    }
+}
+
+test "named runs build dev by default and never send user arguments" {
+    let .Some(p) = run_plan(["run", "probe.main", "--", "A B", "-o", "local"], "/remote/result") else { assert false; return }
+    assert p.args == ["build", "--dev", "probe.main", "-o", "/remote/result"]
+    assert p.program is .Some(tail) && tail == ["A B", "-o", "local"]
+    assert run_plan(["run", "--release", "probe.main"], "x") is .Some(rel) && rel.args[1] == "--release"
+    assert run_plan(["run", "script.blood"], "x") is .None
+    assert run_plan(["run", "--target", "arm64", "probe.main"], "x") is .None
+    assert run_plan(["run", "probe.main", "script.blood"], "x") is .None
+    assert run_plan(["run"], "x") is .None
+}
