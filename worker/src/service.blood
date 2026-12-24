@@ -93,6 +93,7 @@ priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     if !std.sys.Fs.exists("$root/cache")? { let _ = snapshot(root, "restore") }
     std.sys.Fs.make_dir_all("$root/cache/objects")?
     std.sys.Fs.make_dir_all("$root/cache/packages")?
+    std.sys.Fs.make_dir_all("$root/cache/registry")?
     let failures = 0u64
     let jitter = std.rand.seeded(std.sys.Clock.now())
     loop {

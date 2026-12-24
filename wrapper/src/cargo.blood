@@ -20,11 +20,69 @@ priv fn cargo_settings() -> bool needs { std.sys.Env } {
         "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR",
         "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
-        "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "CARGO_NET_OFFLINE", "CARGO_REGISTRY_TOKEN",
+        "CARGO_NET_OFFLINE", "CARGO_REGISTRY_TOKEN",
         "CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "SOURCE_DATE_EPOCH", "PKG_CONFIG_PATH"] {
         if std.sys.Env.var(name) is .Some { return true }
     }
     false
+}
+
+priv fn cargo_environment() -> Vec<str> needs { std.sys.Env } fails { Problem } {
+    let settings: Vec<str> = []
+    for name in ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUST_BACKTRACE", "RUST_TEST_THREADS",
+            "CARGO_TERM_COLOR", "BOILER_CACHE_STATS"] {
+        let .Some(value) = std.sys.Env.var(name) else { continue }
+        let setting = "$name=$value"
+        if !valid_setting(setting) { fail Problem { message: "unsupported value for $name" } }
+        settings.push(setting)
+    }
+    settings
+}
+
+priv fn cargo_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 || name.starts_with("-") { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn clean_plan(mut p: Plan, args: Vec<str>) -> bool {
+    let value = false
+    for a in args {
+        if !value && (a.starts_with("--profile=") || a.starts_with("--package=")) {
+            let parts = a.split("=")
+            if parts.len() != 2 || !cargo_name(parts[1]) { return false }
+            p.args.push(parts[0].clone())
+            p.args.push(parts[1].clone())
+            continue
+        }
+        p.args.push(a.clone())
+        if value {
+            if !cargo_name(a) { return false }
+            value = false
+        } else if a == "-p" || a == "--package" || a == "--profile" { value = true }
+        else if a != "--release" && a != "-r" && a != "--dry-run" && a != "-n" && a != "--locked" &&
+            a != "--workspace" && a != "--doc" && a != "-v" && a != "--verbose" && a != "-q" && a != "--quiet" {
+            return false
+        }
+    }
+    !value
+}
+
+/// Only lint levels and names may follow Clippy's delimiter.
+priv fn lint_args(args: Vec<str>) -> bool {
+    let flags: Vec<str> = ["-D", "-W", "-A", "-F", "--deny", "--warn", "--allow", "--forbid"]
+    let value = false
+    for a in args {
+        if !value && flags.contains(a) { value = true; continue }
+        let joined = !value && a.len() > 2 && (a.starts_with("-D") || a.starts_with("-W") || a.starts_with("-A") || a.starts_with("-F"))
+        if !value && !joined { return false }
+        let name = if joined { a[2u64..a.len()].clone() } else { a.clone() }
+        if !cargo_name(name.replace("::", "_")) { return false }
+        value = false
+    }
+    !value
 }
 
 priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
@@ -37,40 +95,62 @@ priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
     if i == args.len() { return .None }
     let verb = args[i]
     let run = verb == "run"
-    if !run && verb != "build" && verb != "test" && verb != "check" { return .None }
+    let lint = verb == "clippy"
+    let inspect = lint || verb == "check" || verb == "test"
+    if !run && verb != "build" && !inspect && verb != "clean" { return .None }
     if run { p.program = .Some([]) }
     p.args.push(if run { "build" } else { verb.clone() })
     i += 1
+    if verb == "clean" {
+        if !clean_plan(mut p, args.slice(i, args.len())) { return .None }
+        return .Some(p)
+    }
     let flags: Vec<str> = ["--release", "-r", "--locked", "--all-features", "--no-default-features",
-        "-v", "-vv", "--verbose", "-q", "--quiet"]
-    let values: Vec<str> = ["-p", "--package", "-F", "--features", "--bin", "--color"]
-    let test_flags: Vec<str> = ["--all-targets", "--doc", "--no-fail-fast", "--tests", "--benches", "--examples"]
+        "-v", "-vv", "--verbose", "-q", "--quiet", "--keep-going"]
+    let values: Vec<str> = ["-p", "--package", "-F", "--features", "--bin", "--color", "--profile",
+        "--manifest-path", "--jobs", "-j"]
+    let targets: Vec<str> = ["--all-targets", "--tests", "--benches", "--examples"]
     let filter = false
     while i < args.len() {
         let a = args[i]
-        if a == "--" && run {
-            p.program = .Some(args.slice(i + 1, args.len()))
-            break
-        }
-        if a == "--" && verb == "test" {
-            for j in i..args.len() { p.args.push(args[j].clone()) }
-            break
-        }
-        if run && !a.starts_with("-") {
+        if run && (a == "--" || !a.starts_with("-")) {
+            if a == "--" { i += 1 }
             p.program = .Some(args.slice(i, args.len()))
+            break
+        }
+        if a == "--" && (verb == "test" || lint) {
+            if lint && !lint_args(args.slice(i + 1, args.len())) { return .None }
+            for j in i..args.len() { p.args.push(args[j].clone()) }
             break
         }
         p.args.push(a.clone())
         let key = a.split("=")[0].clone()
-        if values.contains(key) || (!run && key == "--exclude") || (verb == "test" && key == "--test") {
+        if a.len() == 3 && a.starts_with("-j") && a.byte(2) >= '1' && a.byte(2) <= '7' {
+            i += 1
+            continue
+        }
+        if values.contains(key) || (!run && key == "--exclude") ||
+                (inspect && (key == "--test" || key == "--example" || key == "--bench")) {
             if key == a {
                 i += 1
                 if i == args.len() || args[i].starts_with("-") { return .None }
                 p.args.push(args[i].clone())
             }
-        } else if flags.contains(a) || (!run && (a == "--workspace" || a == "--lib" || a == "--bins")) ||
-                (verb == "test" && test_flags.contains(a)) || (verb == "check" && a == "--all-targets") {
-            // These switches do not redirect outputs or change the target.
+            let value = if key == a { args[i].clone() } else { a[key.len() + 1..a.len()].clone() }
+            if key == "--jobs" || key == "-j" {
+                if !valid_setting("CARGO_BUILD_JOBS=$value") { return .None }
+            } else if key == "--profile" {
+                if !cargo_name(value) { return .None }
+                p.profile = value.clone()
+            } else if key == "--manifest-path" {
+                if !p.manifest.is_empty() || value.starts_with("/") || value.split("/").contains("..") ||
+                        !(value == "Cargo.toml" || value.ends_with("/Cargo.toml")) { return .None }
+                p.manifest = value.clone()
+            }
+        } else if flags.contains(a) || (!run && (a == "--workspace" || a == "--lib" || a == "--bins" || a == "--all")) ||
+                (inspect && targets.contains(a)) || (lint && a == "--no-deps") ||
+                (verb == "test" && (a == "--doc" || a == "--no-fail-fast")) {
+            if a == "--release" || a == "-r" { p.profile = "release" }
         } else if verb == "test" && !filter && !a.starts_with("-") {
             filter = true
         } else { return .None }
@@ -148,8 +228,26 @@ priv fn rust_release(identity: str) -> Option<str> {
     .Some(release)
 }
 
+/// Use rustup's installed channel name, since a nightly's commit date need
+/// not equal the distribution date. Validate every byte before using SSH.
+priv fn rust_channel(sysroot: str) -> Option<str> {
+    let name = std.path.file_name(sysroot) ?? return .None
+    let suffix = "-x86_64-unknown-linux-gnu"
+    if !name.ends_with(suffix) { return .None }
+    let channel = name[0..name.len() - suffix.len()].clone()
+    if channel == "nightly" || channel == "beta" { return .Some(channel) }
+    let parts = channel.split("-")
+    if parts.len() != 4 || (parts[0] != "nightly" && parts[0] != "beta") { return .None }
+    if parts[1].len() != 4 || parts[2].len() != 2 || parts[3].len() != 2 { return .None }
+    for i in 1..4 {
+        for c in parts[i].chars() { if c < '0' || c > '9' { return .None } }
+    }
+    .Some(channel)
+}
+
 priv fn cargo_project(cwd: str, mut p: Plan) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    p.cargo_env = cargo_environment()?
     let cargo = real_cargo()?
     let dir = std.path.parent(cargo) ?? fail Problem { message: "missing cargo directory" }
     let compiler = std.sys.command("$dir/rustc")
@@ -162,8 +260,24 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
     let result = std.sys.Process.run_status(compiler) ?? fail Problem { message: "expected rustc next to CARGO_REAL" }
     if status(result.status) != 0 { fail Problem { message: "cannot identify rustc" } }
     p.identity = result.stdout.trim()
-    p.rust = rust_release(p.identity) ?? fail Problem { message: "requires stable x86_64-unknown-linux-gnu Rust" }
+    p.rust = rust_release(p.identity) ?? {
+        if !p.identity.lines().contains("host: x86_64-unknown-linux-gnu") {
+            fail Problem { message: "requires x86_64-unknown-linux-gnu Rust" }
+        }
+        let _ = compiler.args.pop() ?? ""
+        compiler.args.push("--print=sysroot")
+        let sysroot = std.sys.Process.run_status(compiler)?
+        if status(sysroot.status) != 0 { fail Problem { message: "cannot identify rustup channel" } }
+        rust_channel(sysroot.stdout.trim()) ?? fail Problem { message: "expected a rustup stable, beta or nightly toolchain" }
+    }
     for a in ["metadata", "--no-deps", "--format-version=1"] { metadata.args.push(a.clone()) }
+    let selected = cwd.clone()
+    if !p.manifest.is_empty() {
+        metadata.args.push("--manifest-path")
+        metadata.args.push(p.manifest.clone())
+        let manifest = std.sys.Fs.resolve("$cwd/${p.manifest}") ?? fail Problem { message: "missing Cargo manifest" }
+        selected = std.path.parent(manifest) ?? fail Problem { message: "invalid Cargo manifest" }
+    }
     let info = std.sys.Process.run_status(metadata)?
     if status(info.status) != 0 { fail Problem { message: "cannot inspect Cargo workspace: ${info.stderr}" } }
     let m = std.json.decode<Metadata>(info.stdout) ?? fail Problem { message: "unsupported Cargo metadata" }
@@ -192,7 +306,7 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
         }
     }
     if p.program is .Some {
-        let name = select_bin(m, cwd, p.args)?
+        let name = select_bin(m, selected, p.args)?
         if option_value(p.args, "--bin") is .None {
             p.args.push("--bin")
             p.args.push(name)
@@ -206,7 +320,8 @@ priv fn verify_rust(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, 
     notice("Checking worker Rust ${p.rust}")
     let cmd = action_command(s, "rust")
     cmd.args.push(p.rust.clone())
-    std.sys.timeout(mut cmd, 300_000_000_000)
+    if p.args[0] == "clippy" { cmd.args.push("clippy") }
+    std.sys.timeout(mut cmd, 420_000_000_000)
     let result = supervised(s, watch, mut pulse, cmd, true)?
     if status(result.status) != 0 || result.stdout.trim() != p.identity {
         fail Problem { message: "worker cannot provide matching Rust ${p.rust}", code: 75 }
@@ -246,7 +361,11 @@ priv fn binary_names(messages: str, remote_dir: str) -> Vec<str> fails { Problem
 
 priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, messages: str, p: Plan) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Problem } {
-    let profile = if p.args.contains("--release") || p.args.contains("-r") { "release" } else { "debug" }
+    let profile = match p.profile {
+        "dev" | "test" => "debug",
+        "release" | "bench" => "release",
+        _ => p.profile.clone(),
+    }
     let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
     let remote = "$ws/target/$profile"
     let names = binary_names(messages, remote)?
@@ -271,4 +390,18 @@ priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Puls
         std.sys.Fs.rename(stage, out)?
     }
     "$dir/${names[0]}"
+}
+
+priv fn valid_setting(setting: str) -> bool {
+    let pair = setting.split("=")
+    if pair.len() != 2 { return false }
+    let value = pair[1]
+    match pair[0] {
+        "CARGO_BUILD_JOBS" => value.len() == 1 && value.byte(0) >= '1' && value.byte(0) <= '7',
+        "CARGO_INCREMENTAL" | "BOILER_CACHE_STATS" => value == "0" || value == "1",
+        "RUST_BACKTRACE" => value == "0" || value == "1" || value == "full",
+        "CARGO_TERM_COLOR" => value == "auto" || value == "always" || value == "never",
+        "RUST_TEST_THREADS" => value.len() == 1 && value.byte(0) >= '1' && value.byte(0) <= '7',
+        _ => false,
+    }
 }

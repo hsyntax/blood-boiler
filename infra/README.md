@@ -29,7 +29,7 @@ Merge the following example into the existing policy after replacing the example
 
 For clients with device tags, explicitly allow the corresponding tags in both source lists. The worker authenticates through an ephemeral preauthorized node scoped to the EC2 role and this one builder tag. Its security group accepts no inbound connections. It uses an automatic public address for outbound package downloads and Tailscale connectivity. The S3 gateway endpoint handles regional S3 traffic.
 
-Builds and Tailscale SSH users share a Unix account, caches, and access to the instance profile via IMDSv2. Treat everyone with access as a trusted operator. The profile can write and delete cache objects, read the bootstrap artifacts, invoke the controller and request tokens for the scoped federation audience. The client policy grants invocation of the entire Lambda function, including its lifecycle actions. Only grant it to trusted principals. Do not run untrusted pull requests on this worker.
+Builds and Tailscale SSH users share a Unix account, caches, and access to the instance profile via IMDSv2. Treat everyone with access as a trusted operator. The profile can list the dedicated builder bucket, write and delete cache objects, read the bootstrap artifacts, invoke the controller and request tokens for the scoped federation audience. Bucket listing allows [sccache to distinguish missing objects from authorization failures](https://github.com/mozilla/sccache/blob/v0.23.0/docs/S3.md#permissions). The Terraform state bucket is separate. The client policy grants invocation of the entire Lambda function, including its lifecycle actions. Only grant it to trusted principals. Do not run untrusted pull requests on this worker.
 
 ## Terraform state
 

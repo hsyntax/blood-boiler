@@ -12,13 +12,13 @@ mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin" "$sandbox/client/app/src/bin
 (cd worker && "$BLOOD_REAL" build --dev worker.main -o "$BLOOD_WORKER")
 (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/cargo")
 (cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$sandbox/bin/tailscale")
-for proxy in cargo rustup rustc rustdoc; do
+for proxy in cargo rustup rustc rustdoc cargo-clippy clippy-driver; do
     ln -s "$(dirname "$CARGO_REAL")/$proxy" "$sandbox/server/cargo/bin/$proxy"
 done
 export PATH="$sandbox/bin:$PATH"
 cd "$sandbox/client"
 git init -q
-printf '[workspace]\nmembers = ["app"]\nresolver = "2"\n' > Cargo.toml
+printf '[workspace]\nmembers = ["app"]\nresolver = "2"\n[profile.quick]\ninherits = "dev"\n' > Cargo.toml
 cat > app/Cargo.toml <<'EOF'
 [package]
 name = "probe"
@@ -46,6 +46,8 @@ mv "$sandbox/server/cargo/bin/rustup" "$sandbox/server/cargo/bin/real"
 printf '%s\n' '#!/bin/sh' 'echo mismatch' > "$sandbox/server/cargo/bin/rustup"
 chmod +x "$sandbox/server/cargo/bin/rustup"
 if cargo check --locked; then exit 1; fi
+if BOILER_REMOTE=auto cargo clean; then exit 1; fi
+test -f target/private
 BOILER_REMOTE=auto cargo check --locked
 test -z "$(find "$sandbox/server/workspaces" -name Cargo.toml)"
 rm "$sandbox/server/cargo/bin/rustup"
@@ -63,7 +65,16 @@ test -f "$1/src/app/src/main.rs"
 test ! -e "$1/src/.cargo/credentials.toml"
 test ! -e "$1/src/target"
 test -d "$1/target/debug"
-cargo test -p probe -- on_worker --nocapture
+CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test -p probe -- on_worker --nocapture
+cargo clippy --workspace --all-targets --no-deps -- -D warnings
+cargo build --manifest-path app/Cargo.toml --profile quick -j 2
+test -x target/quick/probe
+test -x "$1/target/quick/probe"
+cargo clean --profile quick --dry-run
+test -x "$1/target/quick/probe"
+cargo clean --profile quick
+test ! -e "$1/target/quick"
+test -x target/quick/probe
 cargo build --workspace --release --features extra
 test "$(target/release/other)" = true
 test -x target/release/probe
@@ -82,5 +93,8 @@ test "$code" = 101
 grep -q 'failure probe' "$sandbox/errors"
 test "$(../target/debug/probe ok)" = "after ok $PWD"
 test -z "$(ls -A "$sandbox/server/jobs")"
-test ! -e "$sandbox/server/dirty"
+test -f "$sandbox/server/dirty"
+cargo clean
+test ! -e "$1/target"
+test -x ../target/debug/probe
 echo 'Cargo loopback passed'

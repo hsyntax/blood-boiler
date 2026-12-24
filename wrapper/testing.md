@@ -5,7 +5,13 @@ The fixtures override the worker executable with `BLOOD_WORKER` and the storage 
 
 ## Cargo loopback test
 
-Run `./wrapper/test-cargo.sh` from the repository root on Linux x86-64 with a stable, numbered Rust toolchain installed via rustup. It builds both ends and tests a temporary dependency-free workspace using the local rustup proxies. It covers workspace and package selection, features, filtered tests, multiple executables, local program arguments, incremental rebuilds with old timestamps, and failure handling. No AWS credentials or deployed worker are required.
+Run `./wrapper/test-cargo.sh` from the repository root on Linux x86-64 with a stable, numbered Rust toolchain and Clippy installed via rustup. It builds both ends and tests a temporary dependency-free workspace using the local rustup proxies. It covers workspace and package selection, features, filtered tests, Clippy, remote clean, custom profiles, multiple executables, local program arguments, incremental rebuilds with old timestamps, and failure handling. No AWS credentials or deployed worker are required.
+
+## Rust cache benchmark
+
+After [packaging](../packaging/README.md#build-and-deploy), run `./wrapper/benchmark-cargo.sh` on Linux with the build tools, rustup, Python 3, curl, AWS CLI v2, `moto_server` (from `moto[server]`) and sccache 0.23.0 on PATH. The script starts a temporary loopback S3 emulator, uses dummy credentials, and downloads a public regex dependency from crates.io. It creates no cloud resources.
+
+The script times a cold release build, a no-change build on the same worker and a build after deleting the worker and restoring its snapshot. It checks for restored crate archives, executes the binary and requires a Rust compiler cache hit after restoration. The times include client sync and artifact transfer. The cache helper reports save and restore times separately. These measurements exclude EC2 startup and real S3 network latency.
 
 ## Offline integration test
 

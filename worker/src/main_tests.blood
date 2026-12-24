@@ -122,7 +122,7 @@ test "expired and canceled jobs are reaped and stale commands cannot touch a new
     }
 }
 
-test "only prepared stable Cargo builds and read-only verbs are dispatched" {
+test "only prepared Cargo builds and supported verbs are dispatched" {
     assert stable_version("1.95.0")
     for name in ["", "stable", "nightly", "1.2", "1.2.", "../rust", "1.2.3+custom"] {
         assert !stable_version(name)
@@ -135,12 +135,24 @@ test "only prepared stable Cargo builds and read-only verbs are dispatched" {
         let tmp = std.r#test.TempDir.with_prefix("cargo-worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
-        assert (try cargo_command(root, "/workspace", root, ["build"])).is_err()
+        assert (try cargo_command(root, "/workspace", root, ["build"], [])).is_err()
         std.sys.write_text("$root/rust", "1.95.0")?
-        let cmd = cargo_command(root, "/workspace", root, ["build", "--release"])?
+        let cmd = cargo_command(root, "/workspace", root, ["build", "--release"], [])?
         assert cmd.args.contains("CARGO_TARGET_DIR=/workspace/target")
         assert cmd.args.contains("CARGO_HOME=$root/cargo")
         assert cmd.args.contains("--message-format=json-render-diagnostics")
         assert cmd.args.contains("--release")
     }
+}
+
+test "Rust channels, Cargo clean and environment overrides stay bounded" {
+    assert rust_toolchain("nightly") && rust_toolchain("beta-2026-02-01")
+    assert !rust_toolchain("nightly-26-1-1") && !rust_toolchain("nightly-2026-01-0;")
+    assert valid_request(Request { toolchain: "cargo", args: ["clippy"], cwd: "." })
+    assert clean_args(["clean", "-p", "my-app", "--release", "--dry-run"])
+    assert !clean_args(["clean", "--target-dir=/tmp"])
+    assert !clean_args(["clean", "--profile", "../outside"])
+    assert !clean_args(["clean", "--config", "build.target-dir=tmp"])
+    assert valid_setting("CARGO_BUILD_JOBS=3") && valid_setting("RUST_BACKTRACE=full")
+    assert !valid_setting("CARGO_BUILD_JOBS=8") && !valid_setting("RUSTC_WRAPPER=evil")
 }

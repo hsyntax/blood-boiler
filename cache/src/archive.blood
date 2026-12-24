@@ -1,5 +1,5 @@
-/// A snapshot is a zstd-compressed GNU tar of regular files from two specific
-/// Blood caches. Directories, links, git mirrors, stores and locks are excluded.
+/// A snapshot is a zstd-compressed GNU tar of regular files from Blood
+/// caches and the crates.io sparse registry. Directories, links, git mirrors, stores and locks are excluded.
 namespace cache;
 
 priv fn digest(s: str) -> bool {
@@ -26,6 +26,33 @@ priv fn package_receipt(name: str) -> bool {
     false
 }
 
+// Only public registry downloads and sparse metadata are portable. Never
+// archive extracted sources, registry tokens, Git checkouts or Cargo home.
+priv fn registry_id(name: str) -> bool {
+    let prefix = "index.crates.io-"
+    if !name.starts_with(prefix) || name.len() != prefix.len() + 16 { return false }
+    for c in name[prefix.len()..name.len()].chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn registry_file(p: Vec<str>) -> bool {
+    if p.len() < 4 || !registry_id(p[2]) { return false }
+    if p[1] == "cache" {
+        return p.len() == 4 && !p[3].starts_with(".") && p[3].ends_with(".crate")
+    }
+    if p[1] != "index" { return false }
+    if p.len() == 4 { return p[3] == "config.json" }
+    if p[3] != ".cache" || (p.len() != 6 && p.len() != 7) { return false }
+    for i in 4..p.len() {
+        for c in p[i].chars() {
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+        }
+    }
+    true
+}
+
 priv fn allowed(path: str) -> bool {
     if path.contains("\\") || path.contains("\n") || path.contains("\r") { return false }
     let p = path.split("/")
@@ -33,6 +60,7 @@ priv fn allowed(path: str) -> bool {
     for part in p {
         if part.is_empty() || part == ".." || part == "." || part == ".git" { return false }
     }
+    if p[0] == "registry" { return registry_file(p) }
     if p[0] == "objects" {
         if p.len() == 2 { return object(p[1]) }
         if p.len() != 3 || p[1] != "object_receipt" { return false }

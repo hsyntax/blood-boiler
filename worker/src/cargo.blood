@@ -12,11 +12,39 @@ priv fn stable_version(version: str) -> bool {
     true
 }
 
-/// Resolve only a stable release. The client compares the complete rustc
+priv fn rust_toolchain(name: str) -> bool {
+    if stable_version(name) || name == "nightly" || name == "beta" { return true }
+    let parts = name.split("-")
+    if parts.len() != 4 || (parts[0] != "nightly" && parts[0] != "beta") { return false }
+    if parts[1].len() != 4 || parts[2].len() != 2 || parts[3].len() != 2 { return false }
+    for i in 1..4 {
+        for c in parts[i].chars() { if c < '0' || c > '9' { return false } }
+    }
+    true
+}
+
+/// A clean request must never redirect deletion outside this workspace.
+priv fn clean_args(args: Vec<str>) -> bool {
+    let value = false
+    for i in 1..args.len() {
+        let a = args[i]
+        if value {
+            if !valid_id(a) || a.starts_with("-") { return false }
+            value = false
+        } else if a == "-p" || a == "--package" || a == "--profile" { value = true }
+        else if a != "--release" && a != "-r" && a != "--dry-run" && a != "-n" && a != "--locked" &&
+            a != "--workspace" && a != "--doc" && a != "-v" && a != "--verbose" && a != "-q" && a != "--quiet" {
+            return false
+        }
+    }
+    !value
+}
+
+/// Resolve a stable release or a rustup channel. The client compares the complete rustc
 /// identity before uploading the checkout. Serialize first-use downloads.
-priv fn prepare_rust(root: str, job: str, version: str) -> u8
+priv fn prepare_rust(root: str, job: str, version: str, clippy: bool) -> u8
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if !stable_version(version) { return 2 }
+    if !rust_toolchain(version) { return 2 }
     let tool = "$root/cargo/bin/rustup"
     let home = "CARGO_HOME=$root/cargo"
     let guard = std.sys.Fs.open("$root/rustup.lock", .ReadWriteCreate)?
@@ -27,7 +55,7 @@ priv fn prepare_rust(root: str, job: str, version: str) -> u8
     std.sys.timeout(mut probe, 15_000_000_000)
     let result = std.sys.Process.run_status(probe)?
     if !(result.status is .Code { code: 0 }) {
-        let install = std.sys.argv_command(["env", home, tool, "toolchain", "install", version.clone(),
+        let install = std.sys.argv_command(["env", home.clone(), tool.clone(), "toolchain", "install", version.clone(),
             "--profile", "minimal", "--no-self-update"])
         install.stderr = .Inherit
         std.sys.timeout(mut install, 240_000_000_000)
@@ -35,23 +63,57 @@ priv fn prepare_rust(root: str, job: str, version: str) -> u8
         result = std.sys.Process.run_status(probe)?
     }
     if !(result.status is .Code { code: 0 }) { return 1 }
+    if clippy {
+        let which = std.sys.argv_command(["env", home.clone(), tool.clone(), "which", "--toolchain", version.clone(), "clippy-driver"])
+        if !(std.sys.Process.run_status(which)?.status is .Code { code: 0 }) {
+            let add = std.sys.argv_command(["env", home, tool, "component", "add", "--toolchain", version.clone(), "clippy"])
+            add.stderr = .Inherit
+            std.sys.timeout(mut add, 120_000_000_000)
+            if !(std.sys.Process.run_status(add)?.status is .Code { code: 0 }) { return 1 }
+        }
+    }
     std.sys.write_text("$job/rust", version)?
     std.sys.Stdio.write_out(result.stdout)?
     0
 }
 
-priv fn cargo_command(root: str, ws: str, job: str, args: Vec<str>) -> std.sys.Command
+priv fn cargo_command(root: str, ws: str, job: str, args: Vec<str>, settings: Vec<str>) -> std.sys.Command
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let version = read("$job/rust")?
-    if !stable_version(version) { fail std.sys.io(.Invalid, "Rust release") }
+    if !rust_toolchain(version) { fail std.sys.io(.Invalid, "Rust release") }
     let cmd = std.sys.command("env")
-    cmd.args = ["CARGO_HOME=$root/cargo", "CARGO_TARGET_DIR=$ws/target", "CARGO_BUILD_JOBS=7",
-        "TMPDIR=$job/tmp", "BOILER_REMOTE=never", "BLOOD_REMOTE=never",
-        "$root/cargo/bin/rustup", "run", version, "cargo"]
+    cmd.args = ["CARGO_HOME=$root/cargo", "CARGO_TARGET_DIR=$ws/target",
+        "TMPDIR=$job/tmp", "BOILER_REMOTE=never", "BLOOD_REMOTE=never"]
+    let jobs = "CARGO_BUILD_JOBS=7"
+    for setting in settings {
+        if !valid_setting(setting) { fail std.sys.io(.Invalid, "unsupported Cargo environment") }
+        if setting.starts_with("CARGO_BUILD_JOBS=") { jobs = setting.clone() }
+        else { cmd.args.push(setting.clone()) }
+    }
+    cmd.args.push(jobs)
+    let launcher = "$root/cargo/bin/boiler-sccache"
+    if args[0] != "clean" && args[0] != "clippy" && std.sys.Fs.exists(launcher)? {
+        cmd.args.push(launcher)
+    }
+    for word in ["$root/cargo/bin/rustup", "run", version, "cargo"] { cmd.args.push(word.clone()) }
     if args[0] == "build" {
         cmd.args.push("build")
         cmd.args.push("--message-format=json-render-diagnostics")
     } else { cmd.args.push(args[0].clone()) }
     for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
     cmd
+}
+
+priv fn valid_setting(setting: str) -> bool {
+    let pair = setting.split("=")
+    if pair.len() != 2 { return false }
+    let value = pair[1]
+    match pair[0] {
+        "CARGO_BUILD_JOBS" => value.len() == 1 && value.byte(0) >= '1' && value.byte(0) <= '7',
+        "CARGO_INCREMENTAL" | "BOILER_CACHE_STATS" => value == "0" || value == "1",
+        "RUST_BACKTRACE" => value == "0" || value == "1" || value == "full",
+        "CARGO_TERM_COLOR" => value == "auto" || value == "always" || value == "never",
+        "RUST_TEST_THREADS" => value.len() == 1 && value.byte(0) >= '1' && value.byte(0) <= '7',
+        _ => false,
+    }
 }

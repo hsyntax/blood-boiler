@@ -20,6 +20,7 @@ data "aws_ami" "ubuntu" {
 
 locals {
   bootstrap = templatefile("${path.module}/cloud-init.tftpl", {
+    launcher    = file("${path.module}/../worker/sccache.sh")
     region      = var.region
     bucket      = aws_s3_bucket.builder.id
     controller  = var.name

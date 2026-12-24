@@ -5,6 +5,7 @@ namespace worker;
 @derive(std.Json)
 priv struct Request {
     priv toolchain: str = "blood",
+    priv cargo_env: Vec<str> = [],
     priv args: Vec<str>,
     priv cwd: str,
 }
@@ -20,7 +21,8 @@ priv fn valid_id(s: str) -> bool {
 priv fn valid_request(r: Request) -> bool {
     if r.args.is_empty() || r.cwd.is_empty() || r.cwd.starts_with("/") || r.cwd.split("/").contains("..") { return false }
     if r.toolchain == "cargo" {
-        return r.args[0] == "check" || r.args[0] == "test" || r.args[0] == "build"
+        if r.args[0] == "clean" { return clean_args(r.args) }
+        return r.args[0] == "check" || r.args[0] == "test" || r.args[0] == "build" || r.args[0] == "clippy"
     }
     if r.toolchain != "blood" { return false }
     for arg in r.args {
@@ -90,7 +92,7 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
     let src = std.sys.Fs.resolve("$ws/src")?
     if !valid_request(r) || !(cwd == src || cwd.starts_with("$src/")) { return 2 }
     let cmd = if r.toolchain == "cargo" {
-        cargo_command(root, ws, job, r.args)?
+        cargo_command(root, ws, job, r.args, r.cargo_env)?
     } else {
         let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
         let cmd = std.sys.command("env")
@@ -143,7 +145,9 @@ priv fn schedule(root: str, ws: str, id: str) -> u8
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
-                if r.toolchain == "blood" { std.sys.write_text("$root/dirty", "1")? }
+                if r.toolchain == "blood" || r.toolchain == "cargo" && !r.args.is_empty() && r.args[0] != "clean" {
+                    std.sys.write_text("$root/dirty", "1")?
+                }
                 return build(root, ws, id, r, slots * 7)?
             }
         }
@@ -225,7 +229,7 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
     }
     if std.sys.Fs.exists("$root/draining")? || expired(job)? { return 2 }
     if std.sys.Fs.exists("$job/started")? { return 2 }
-    if action == "rust" { return prepare_rust(root, job, std.sys.Env.arg(3) ?? "")? }
+    if action == "rust" { return prepare_rust(root, job, std.sys.Env.arg(3) ?? "", std.sys.Env.arg(4) == .Some("clippy"))? }
     if action != "run" { return 2 }
     std.sys.write_text("$job/started", "1")?
     schedule(root, ws, id)?

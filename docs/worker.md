@@ -21,18 +21,27 @@ Ten minutes before the maximum lifetime, the worker stops admitting jobs and wai
 | `workspaces/<id>/src` | Incremental mirror for one client, user and project path |
 | `workspaces/<id>/store` | Private Blood database for that mirror |
 | `workspaces/<id>/target` | Cargo artifacts and incremental state, isolated from source deletion |
-| `cargo/` and `rustup/` | Shared Cargo downloads, proxies and stable toolchains on NVMe |
+| `cargo/` and `rustup/` | Shared Cargo home, proxies and Rust toolchains on NVMe |
 | `jobs/<id>/` | Request, temporary files and requested output, cleaned on release |
+| `cache/registry` | Cargo registry, linked from `cargo/registry` |
 | `cache/objects` | Shared Blood objects and compiler receipts |
 | `cache/packages` | Shared sealed packages and provenance |
 
-Cargo and Blood have separate workspace IDs even at the same path. Cargo uses seven build jobs per slot. The worker serializes first-use toolchain installation under a lock and keeps Cargo state outside the Blood snapshot. For Cargo, rsync stamps changed files on arrival so restored or backdated edits invalidate local build fingerprints.
+Cargo and Blood have separate workspace IDs even at the same path. Cargo defaults to seven build jobs per slot. The worker serializes first-use toolchain and Clippy installation under a lock. For Cargo, rsync stamps changed files on arrival so restored or backdated edits invalidate local build fingerprints.
 
 Deploy the worker and wrapper together. The wrapper renews its reservation every 20 seconds directly over Tailscale. After 90 seconds without renewal the worker can stop the named systemd scope and reclaim the workspace on the next heartbeat or reservation. Interrupting a job requests cancellation immediately. One worktree runs one command at a time. The default `c8id.8xlarge` has four concurrent slots. The larger `c8id.16xlarge` has eight. Each uses seven Blood workers with a systemd scope limited to seven CPUs worth of time, 14 GiB of memory and six hours. Competing jobs wait for a free slot.
+
+## Rust compilation cache
+
+Each Cargo build, check or test starts a [private sccache server](../worker/sccache.sh) inside its job scope. It listens on a job-specific Unix socket and stops when Cargo exits. Concurrent builds share S3 objects while each job retains its own cancellation and CPU and memory limits. The launcher uses the instance role and the deployment bucket. If the server fails to start, the worker runs Cargo without the wrapper.
+
+Eligible non-incremental compilations use `cache/sccache/<scope>/`. The scope fingerprints the host packages, linker, compiler tools and sccache binary. The existing 30-day lifecycle covers this prefix. These objects are written directly, outside the snapshot budget. Cache reads, writes and storage incur S3 charges. Incremental state and linked executables remain per-workspace on NVMe. Clippy and clean run without sccache.
 
 ## S3 snapshots
 
 The [cache helper](../cache/src/main.blood) uploads a compressed archive and publishes its SHA-256 digest in a manifest only after the transfer completes. A systemd timer checks every ten minutes for dirty caches during a quiet interval. The final drain retries pending work. The worker verifies the archive digest, validates member types and names, and extracts into a private staging directory before renaming it into place. It tries the previous generation on a damaged snapshot, then starts cold if necessary. The hash checks detect corruption. Only trusted writers should be able to publish cache data.
+
+The snapshot includes public crates.io `.crate` downloads and sparse index metadata alongside Blood caches. It excludes extracted crate trees, Cargo credentials, private registries, Git mirrors, toolchains, and workspace targets. Git dependencies can be reused during the worker lifetime. Cargo can still contact crates.io to refresh the index or fetch missing entries.
 
 The S3 prefix includes the platform, AMI, installed packages, clang and linker, toolchain bundle and cache helper fingerprint. A snapshot selects up to 4 GiB and 65,536 files, keeping complete packages and excluding entries older than 30 days. A failed restore cannot displace an existing snapshot. Up to two published generations per prefix are referenced. Lifecycle rules expire caches after 30 days and abort incomplete uploads after one day. Project mirrors, workspace databases, bare Git mirrors, private keys, job logs and final executables are outside the cache selection. Cached packages contain dependency source, and compiled objects can embed application data. Treat the bucket as sensitive.
 

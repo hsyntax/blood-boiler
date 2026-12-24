@@ -143,9 +143,10 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     let job = std.enc.hex_str(nonce.view_of())
     let candidate = if cargo { cargo_plan(args) } else { plan(args, "$base/jobs/$job/out/artifact") }
     let .Some(p) = candidate else { return local(cargo, args, "local command or flags")? }
+    let clean = cargo && p.args[0] == "clean"
     let custom = if cargo { cargo_settings() } else { local_settings() }
     if custom {
-        if cargo && mode == "always" { fail Problem { message: "client-specific Cargo settings" } }
+        if cargo && (mode == "always" || clean) { fail Problem { message: "client-specific Cargo settings" } }
         return local(cargo, args, "client-specific build settings")?
     }
     let .Some(destination) = target()? else {
@@ -153,10 +154,12 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
         fail Problem { message: "set BLOOD_CONTROLLER or configure a remote worker" }
     }
 
+    // A failed remote clean must never delete local artifacts as a fallback.
+    let fallback = mode == "auto" && !clean
     let cwd = std.path.resolve(".")?
     let root = try { if cargo { cargo_project(cwd, mut p)? } else { project_root(cwd)? } } catch {
         Problem { message, .. } => {
-            if mode == "auto" { return local(cargo, args, message)? }
+            if fallback { return local(cargo, args, message)? }
             fail Problem { message: message.clone() }
         },
         e => fail e,
@@ -184,13 +187,13 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     }
     let s = connect(root, path, Remote { cargo, base, job, target: destination }) catch {
         Problem { message, .. } => {
-            if mode == "auto" {
+            if fallback {
                 return local(cargo, args, message)?
             }
             fail Problem { message: message.clone() }
         },
         std.sys.IoError { kind, path: problem } => {
-            if mode == "auto" {
+            if fallback {
                 return local(cargo, args, "$problem: ${kind.message()}")?
             }
             fail std.sys.io(kind, problem)
@@ -198,10 +201,10 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     }
     // From this point a connection failure could mask an executed build.
     // Never replay it on this machine.
-    let request = Request { toolchain: if cargo { "cargo" } else { "blood" }, args: p.args.clone(), cwd: std.path.relative(root, cwd) }
+    let request = Request { toolchain: if cargo { "cargo" } else { "blood" }, cargo_env: p.cargo_env.clone(), args: p.args.clone(), cwd: std.path.relative(root, cwd) }
     let result = run_session(s, path, request, mut output, p, seed) catch {
         Problem { message, code } => {
-            if mode == "auto" && code == 75 {
+            if fallback && code == 75 {
                 return local(cargo, args, message)?
             }
             fail Problem { message, code }
