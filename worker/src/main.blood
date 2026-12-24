@@ -4,6 +4,8 @@ namespace worker;
 
 @derive(std.Json)
 priv struct Request {
+    priv toolchain: str = "blood",
+    priv cargo_env: Vec<str> = [],
     priv args: Vec<str>,
     priv cwd: str,
 }
@@ -18,6 +20,11 @@ priv fn valid_id(s: str) -> bool {
 
 priv fn valid_request(r: Request) -> bool {
     if r.args.is_empty() || r.cwd.is_empty() || r.cwd.starts_with("/") || r.cwd.split("/").contains("..") { return false }
+    if r.toolchain == "cargo" {
+        if r.args[0] == "clean" { return clean_args(r.args) }
+        return r.args[0] == "check" || r.args[0] == "test" || r.args[0] == "build" || r.args[0] == "clippy"
+    }
+    if r.toolchain != "blood" { return false }
     for arg in r.args {
         if arg == "--db" || arg.starts_with("--db=") { return false }
     }
@@ -78,22 +85,32 @@ priv fn stop_scope(root: str, id: str) needs { std.sys.Process, std.sys.Fs } fai
     if scope_active(id)? { fail std.sys.io(.WouldBlock, "job scope still active") }
 }
 
-priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn build(root: str, ws: str, id: str, r: Request, pool: u64, slot: std.os.Fd) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let job = "$root/jobs/$id"
     let cwd = std.sys.Fs.resolve("$ws/src/${r.cwd}")?
     let src = std.sys.Fs.resolve("$ws/src")?
     if !valid_request(r) || !(cwd == src || cwd.starts_with("$src/")) { return 2 }
-    let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
-    let cmd = std.sys.command("env")
-    cmd.args = ["BLOOD_DB=$ws/store", "BLOOD_OBJ_CACHE=$root/cache/objects",
-        "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool", "TMPDIR=$job/tmp",
-        "BLOOD_REMOTE=never", bin.clone()]
-    for a in r.args { std.sys.arg(mut cmd, a) }
+    let cmd = if r.toolchain == "cargo" {
+        cargo_command(root, ws, job, r.args, r.cargo_env)?
+    } else {
+        let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
+        let cmd = std.sys.command("env")
+        cmd.args = ["BLOOD_DB=$ws/store", "BLOOD_OBJ_CACHE=$root/cache/objects",
+            "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool", "TMPDIR=$job/tmp",
+            "BLOOD_REMOTE=never", bin.clone()]
+        for a in r.args { std.sys.arg(mut cmd, a) }
+        cmd
+    }
     let cache = std.sys.Fs.open("$root/cache.lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move cache)
     std.sys.Fs.lock(cache, .Shared)?
     if std.sys.Fs.exists("$job/cancel")? { return 130 }
+    // A checkpoint can pass its idle check before admission. Mark under the
+    // shared lock so it cannot rotate, pack and clear before this build writes.
+    if r.toolchain != "cargo" || r.args[0] != "clean" {
+        std.sys.write_text("$root/dirty", "1")?
+    }
     if std.sys.Fs.exists("$root/use-systemd")? {
         let scoped = manager("systemd-run")?
         // Keep cache and job locks in the scope if SSH takes the launcher down.
@@ -104,6 +121,13 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
             std.sys.arg(mut scoped, a)
         }
         for a in cmd.args { std.sys.arg(mut scoped, a) }
+        // systemd-run --scope executes in the caller's process tree. Pass the
+        // locked file description through exec so launcher death cannot free a
+        // running job's slot. Only this spawn inherits it. schedule closes the
+        // launcher's copy immediately after build returns, including on error.
+        let _ = std.os.Libc.fcntl(slot.borrow().raw_fd(), std.os.F_SETFD, 0) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "inherit build slot"),
+        }
         cmd = scoped
     }
     std.sys.in_dir(mut cmd, cwd)
@@ -123,7 +147,7 @@ priv fn expired(job: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { st
 }
 
 priv fn schedule(root: str, ws: str, id: str) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let job = "$root/jobs/$id"
     let r = std.json.decode<Request>(read("$job/request.json")?) ?? fail std.sys.io(.Invalid, "request.json")
     let slots = if std.sys.Fs.exists("$root/use-systemd")? && read("$root/use-systemd")?.trim() == "8" { 8u64 } else { 4u64 }
@@ -133,8 +157,7 @@ priv fn schedule(root: str, ws: str, id: str) -> u8
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
-                std.sys.write_text("$root/dirty", "1")?
-                return build(root, ws, id, r, slots * 7)?
+                return build(root, ws, id, r, slots * 7, slot)?
             }
         }
         std.sys.Clock.sleep(std.time.millis(250))
@@ -161,8 +184,16 @@ priv fn occupied(root: str, ws: str) -> bool
     false
 }
 
+priv fn accepting(draining: bool, retiring: bool) -> bool {
+    !draining && !retiring
+}
+
+priv fn can_start(draining: bool, stale: bool, started: bool) -> bool {
+    !draining && !stale && !started
+}
+
 priv fn dispatch(root: str, action: str, job_id: Job) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let key = job_id.workspace
     let id = job_id.id
     if !valid_id(key) || !valid_id(id) { return 2 }
@@ -189,7 +220,7 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move gate)
         if !take_lock(gate)? { return 75 }
-        if std.sys.Fs.exists("$root/draining")? || std.sys.Fs.exists("$root/retiring")? { return 75 }
+        if !accepting(std.sys.Fs.exists("$root/draining")?, std.sys.Fs.exists("$root/retiring")?) { return 75 }
         if occupied(root, ws)? { return 75 }
         std.sys.Fs.make_dir_all("$ws/src")?
         std.sys.Fs.make_dir_all("$root/jobs")?
@@ -213,8 +244,9 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         clear(root, ws, id)?
         return 0
     }
-    if action != "run" || std.sys.Fs.exists("$root/draining")? || expired(job)? { return 2 }
-    if std.sys.Fs.exists("$job/started")? { return 2 }
+    if !can_start(std.sys.Fs.exists("$root/draining")?, expired(job)?, std.sys.Fs.exists("$job/started")?) { return 2 }
+    if action == "rust" { return prepare_rust(root, job, std.sys.Env.arg(3) ?? "", std.sys.Env.arg(4) == .Some("clippy"))? }
+    if action != "run" { return 2 }
     std.sys.write_text("$job/started", "1")?
     schedule(root, ws, id)?
 }
@@ -241,14 +273,14 @@ priv fn busy(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
     active
 }
 
-priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn start() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let root = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
     if !root.starts_with("/") || root == "/" { return 2 }
     let action = std.sys.Env.arg(0) ?? ""
     if action == "serve" { return serve(root)? }
     if action == "checkpoint" { checkpoint(root, false)?; return 0 }
     let rc = dispatch(root, action, Job { workspace: std.sys.Env.arg(1) ?? "", id: std.sys.Env.arg(2) ?? "" })?
-    if rc == 0 && action == "reserve" {
+    if rc == 0 && action == "reserve" && std.sys.Env.arg(3) != .Some("cargo") {
         let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
         let cmd = std.sys.argv_command(["sha256sum", "--", bin])
         cmd.stdout = .Capture
@@ -259,7 +291,7 @@ priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
         start() catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("worker: $path: ${kind.message()}"); 1u8 },
         }

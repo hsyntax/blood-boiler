@@ -1,0 +1,84 @@
+namespace wrapper;
+
+test "Cargo routes explicit toolchains, workspace packages and features" {
+    let .Some(p) = cargo_plan(["+1.95.0", "build", "--workspace", "--exclude", "tools", "--release",
+        "--features=foo,bar", "--locked"]) else { assert false; return }
+    assert p.selector == "+1.95.0"
+    assert p.args == ["build", "--workspace", "--exclude", "tools", "--release", "--features=foo,bar", "--locked"]
+    assert cargo_plan(["test", "-p", "app", "filter", "--", "--nocapture"]) is .Some(t) &&
+        t.args == ["test", "-p", "app", "filter", "--", "--nocapture"]
+    assert cargo_plan(["check", "--all-targets", "--all-features"]) is .Some
+    for verb in ["install", "publish", "update", "add", "fmt", "rustc", "metadata"] {
+        assert cargo_plan([verb.clone()]) is .None
+    }
+    for flag in ["--target-dir", "--message-format=json", "--config", "--target", "--jobs", "--offline", "-Z"] {
+        assert cargo_plan(["build", flag.clone()]) is .None
+    }
+    assert cargo_plan(["run", "--bin"]) is .None
+}
+
+test "Cargo run arguments never cross the transport" {
+    let .Some(p) = cargo_plan(["run", "-p", "app", "--bin=cli", "-F", "fast", "--", "x y", "--release"]) else {
+        assert false
+        return
+    }
+    assert p.args == ["build", "-p", "app", "--bin=cli", "-F", "fast"]
+    assert p.program is .Some(args) && args == ["x y", "--release"]
+    assert option_value(p.args, "--bin") == .Some("cli")
+    assert cargo_plan(["run", "first", "--second"]) is .Some(q) && q.args == ["build"] && q.program is .Some(t) && t == ["first", "--second"]
+}
+
+test "Rust release must be a stable Linux x86-64 compiler" {
+    assert rust_release("rustc 1.95.0 (abcdef)\nhost: x86_64-unknown-linux-gnu") == .Some("1.95.0")
+    assert rust_release("rustc 1.95.0-nightly (abcdef)\nhost: x86_64-unknown-linux-gnu") is .None
+    assert rust_release("rustc 1.95.0 (abcdef)\nhost: aarch64-apple-darwin") is .None
+    assert rust_release("rustc 1.95.0;echo (abcdef)\nhost: x86_64-unknown-linux-gnu") is .None
+}
+
+test "Cargo binary selection requires a successful build and validated paths" {
+    let item = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"my-tool"},"executable":"/target/debug/my-tool","fresh":true}"#
+    let done = r#"{"reason":"build-finished","success":true}"#
+    let log = "$item\n$done\n"
+    assert binary_names(log, "/target/debug")? == ["my-tool"]
+    assert binary_names(log.replace("\"bin\"", "\"example\""), "/target/debug")?.is_empty()
+    assert (try binary_names(log, "/target/release")).is_err()
+    assert (try binary_names(log.replace("my-tool", "../escape"), "/target/debug")).is_err()
+    assert (try binary_names(log.replace("my-tool", "tool;date"), "/target/debug")).is_err()
+    assert (try binary_names(item, "/target/debug")).is_err()
+    assert (try binary_names("$item\n$log", "/target/debug")).is_err()
+}
+
+test "Clippy accepts lint switches and keeps source edits and arbitrary compiler arguments local" {
+    assert cargo_plan(["clippy", "--workspace", "--all-targets", "--no-deps", "--", "-D", "warnings", "-Aclippy::style"]) is .Some
+    assert cargo_plan(["clippy", "--fix"]) is .None
+    assert cargo_plan(["clippy", "--", "--emit", "asm"]) is .None
+    assert cargo_plan(["clippy", "--", "-D"]) is .None
+    assert cargo_plan(["clean", "-p", "app", "--release", "--dry-run"]) is .Some
+    assert cargo_plan(["clean", "--profile=fast"]) is .Some(p) && p.args == ["clean", "--profile", "fast"]
+    assert cargo_plan(["build", "-j3"]) is .Some
+    assert cargo_plan(["clean", "--target-dir", "/tmp"]) is .None
+    assert cargo_plan(["clean", "--profile", "../../"]) is .None
+}
+
+test "Cargo profiles and relative manifests stay inside the workspace" {
+    assert cargo_plan(["build", "--profile=fast", "--manifest-path", "app/Cargo.toml", "-j", "3"]) is .Some(p) &&
+        p.profile == "fast" && p.manifest == "app/Cargo.toml"
+    assert cargo_plan(["check", "--manifest-path=../Cargo.toml"]) is .None
+    assert cargo_plan(["build", "--profile=../outside"]) is .None
+    assert cargo_plan(["build", "--jobs", "8"]) is .None
+    assert cargo_plan(["test", "--", "--profile", "fast"]) is .Some(t) && t.profile == "dev"
+}
+
+test "validate rustup channels before SSH and limit forwarded environment" {
+    assert rust_channel("/toolchains/nightly-2026-04-15-x86_64-unknown-linux-gnu") == .Some("nightly-2026-04-15")
+    assert rust_channel("/toolchains/beta-x86_64-unknown-linux-gnu") == .Some("beta")
+    assert rust_channel("/toolchains/nightly-2026-04-1;-x86_64-unknown-linux-gnu") is .None
+    assert rust_channel("/toolchains/custom-x86_64-unknown-linux-gnu") is .None
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CARGO_BUILD_JOBS", "4")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "example")
+        assert cargo_environment()? == ["CARGO_BUILD_JOBS=4"]
+        std.sys.Env.Test.set("CARGO_INCREMENTAL", "bogus")
+        assert (try cargo_environment()).is_err()
+    }
+}

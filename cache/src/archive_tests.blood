@@ -51,3 +51,30 @@ test "round trip only compiler output and sealed packages, reject wrong hash" {
         assert !std.sys.Fs.exists("$root/stage/objects/plan.key")?
     }
 }
+
+test "restore only public crate archives and sparse index metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cargo-archive")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let base = "$root/cache"
+        let id = "index.crates.io-1949cf8c6b5b557f"
+        let crate = "registry/cache/$id/serde-1.0.0.crate"
+        let index = "registry/index/$id/.cache/se/rd/serde"
+        let config = "registry/index/$id/config.json"
+        let files = [crate.clone(), index.clone(), config.clone(), "registry/credentials.toml",
+            "registry/src/$id/serde/lib.rs", "registry/cache/private/a.crate", "registry/index/$id/.git/config",
+            "registry/cache/$id/download.tmp", "target/release/tool", "registry/index/$id/.cache/ab/cd/.env"]
+        for name in files {
+            std.sys.Fs.make_dir_all(std.path.parent("$base/$name")?)?
+            std.sys.write_text("$base/$name", "data")?
+        }
+        std.sys.Fs.symlink("download.tmp", "$base/registry/cache/$id/secret.crate")?
+        let sum = pack(base, root)?
+        unpack(root, sum)?
+        for name in files {
+            assert std.sys.Fs.exists("$root/stage/$name")? == (name == crate || name == index || name == config)
+        }
+        assert !std.sys.Fs.exists("$root/stage/registry/cache/$id/secret.crate")?
+    }
+}

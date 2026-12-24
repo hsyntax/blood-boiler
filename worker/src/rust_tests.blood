@@ -1,0 +1,91 @@
+namespace worker;
+
+// A plain request and a Clippy request each try once. Either may acquire
+// rustup.lock first. Every subprocess can fail, including a post-install probe.
+@derive(Copy, Eq, Hash)
+priv struct Setup {
+    priv step: Option<RustStep> = .None,
+    priv probed: bool = false,
+    priv component: bool = false,
+}
+
+priv fn preparing(s: Setup) -> bool {
+    s.step is .Some(step) && !(step is .Ready || step is .Failed)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Pair { priv plain: Setup = Setup {}, priv lint: Setup = Setup {} }
+
+@derive(Copy)
+priv struct Provisioning { priv skip_probe: bool }
+
+impl verify.Named<str> for Provisioning {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Pair, str> for Provisioning {
+    fn init(_m: Self, mut out: Vec<Pair>) { out.push(Pair {}) }
+    fn actions(_m: Self, s: Pair, mut out: Vec<str>) {
+        if preparing(s.plain) || preparing(s.lint) {
+            out.push("success")
+            out.push("failure")
+        } else {
+            if s.plain.step is .None { out.push("start plain") }
+            if s.lint.step is .None { out.push("start clippy") }
+        }
+    }
+    fn step(m: Self, s: Pair, a: str) -> Option<Pair> {
+        let n = s
+        if a == "start plain" { n.plain.step = .Some(.Probe) }
+        else if a == "start clippy" { n.lint.step = .Some(.Probe) }
+        else {
+            let lint = preparing(s.lint)
+            let job = if lint { s.lint } else { s.plain }
+            let step = job.step ?? return .None
+            let ok = a == "success"
+            if step is .Probe || step is .Recheck { job.probed = ok }
+            if step is .Which || step is .Add { job.component = ok }
+            job.step = if m.skip_probe && step is .Install && ok { .Some(.Ready) }
+                else { .Some(rust_next(step, ok, lint)) }
+            if lint { n.lint = job } else { n.plain = job }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Pair, mut broken: Vec<verify.FailureId>) {
+        if preparing(s.plain) && preparing(s.lint) {
+            broken.push(verify.FailureId.invariant("rustup", .Custom("overlapping preparation")))
+        }
+        if s.plain.step is .Some(.Ready) && !s.plain.probed ||
+            s.lint.step is .Some(.Ready) && (!s.lint.probed || !s.lint.component) {
+            broken.push(verify.FailureId.invariant("rustup", .Custom("unverified toolchain")))
+        }
+    }
+}
+
+test "rustup releases the lock after failure and publishes only verified toolchains" {
+    let spec = verify.spec<Provisioning, Pair, str>(Provisioning { skip_probe: false })
+    let graph = spec.explore(.{ name: "rustup", deadlock: false })
+    let recovered = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.plain.step is .Some(.Failed) && s.lint.step is .Some(.Ready) {
+            recovered = true
+        }
+    }
+    assert recovered
+    let broken = verify.spec<Provisioning, Pair, str>(Provisioning { skip_probe: true })
+    verify.assert_all_break([
+        verify.breaks("trust install", broken.try_explore(.{ name: "unchecked install", deadlock: false }).verdict,
+            op: .Some("rustup"), kind: .Some(.Custom("unverified toolchain"))),
+    ])
+}
+
+test "untrusted Cargo settings and clean paths cannot redirect the worker" {
+    verify.property(seed: 520, trials: 256) { mut t =>
+        let text = t.ascii(40)
+        let count = t.pick(16)
+        !clean_args(["clean", "--profile", "../$text"]) &&
+            !clean_args(["clean", "--target-dir", text.clone()]) &&
+            !valid_setting("CARGO_HOME=$text") && !valid_setting("RUSTC_WRAPPER=$text") &&
+            valid_setting("RUST_TEST_THREADS=$count") == (count >= 1 && count <= 7)
+    }
+}

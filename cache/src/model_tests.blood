@@ -1,0 +1,97 @@
+namespace cache;
+
+// Three content addresses suffice for current, previous and a replacement.
+// Only one checkpoint publishes at a time. A failed request can take effect
+// remotely even if the process dies before it receives the acknowledgement.
+@derive(Eq, Hash)
+priv struct Store {
+    priv manifest: Manifest,
+    priv objects: u64 = 0,
+    priv good: str = "",
+    priv upload: str = "",
+    priv published: bool = false,
+    priv garbage: u64 = 0,
+    priv fault: str = "",
+}
+
+priv fn bit(name: str) -> u64 {
+    match name { "a" => 1, "b" => 2, "c" => 4, _ => 0 }
+}
+
+@derive(Copy)
+priv struct Publication { priv skip_upload: bool }
+
+impl verify.Named<str> for Publication {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<Store, str> for Publication {
+    fn init(_m: Self, mut out: Vec<Store>) {
+        out.push(Store { manifest: Manifest { current: "", previous: "" } })
+    }
+    fn actions(_m: Self, s: Store, mut out: Vec<str>) {
+        if s.upload.is_empty() {
+            out.push("cold restore failed")
+            out.push("restore current")
+            if !s.manifest.previous.is_empty() { out.push("restore fallback") }
+            for name in ["a", "b", "c"] { out.push(name.clone()) }
+        } else {
+            out.push("interrupt")
+            if !s.published { out.push("publish") }
+            else if s.good != s.upload { out.push("write marker") }
+            else { out.push("collect") }
+        }
+    }
+    fn step(m: Self, s: Store, a: str) -> Option<Store> {
+        let n = s.clone()
+        let old = s.manifest
+        if a == "cold restore failed" { n.good = "" }
+        else if a == "restore current" { n.good = old.current.clone() }
+        else if a == "restore fallback" { n.good = old.previous.clone() }
+        else if a == "interrupt" || a == "collect" {
+            if a == "collect" { n.objects = s.objects ^ (s.objects & s.garbage) }
+            n.upload = ""
+            n.published = false
+            n.garbage = 0
+        } else if a == "write marker" { n.good = s.upload.clone() }
+        else if a == "publish" {
+            let next = next_manifest(old, s.good, s.upload) ?? return .None
+            if !old.current.is_empty() && s.good.is_empty() { n.fault = "unverified replacement" }
+            if !s.good.is_empty() && next.current != s.good && next.previous != s.good {
+                n.fault = "lost verified generation"
+            }
+            if next.current == old.current && next.previous != old.previous { n.fault = "lost fallback on retry" }
+            for prior in [old.current.clone(), old.previous.clone()] {
+                if obsolete(next, prior) { n.garbage = n.garbage | bit(prior) }
+            }
+            n.manifest = next
+            n.published = true
+        } else {
+            n.upload = a.clone()
+            if !m.skip_upload { n.objects = s.objects | bit(a) }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Store, mut broken: Vec<verify.FailureId>) {
+        let refs = bit(s.manifest.current) | bit(s.manifest.previous)
+        if (s.objects & refs) != refs || (s.garbage & refs) != 0 {
+            broken.push(verify.FailureId.invariant("manifest", .Custom("missing blob")))
+        }
+        if !s.fault.is_empty() { broken.push(verify.FailureId.invariant("rotation", .Custom(s.fault.clone()))) }
+    }
+}
+
+test "interrupted checkpoints keep a usable manifest and protect a verified fallback" {
+    let spec = verify.spec<Publication, Store, str>(Publication { skip_upload: false })
+    let graph = spec.explore(.{ name: "generation rotation" })
+    let rotated = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.garbage != 0 && !s.manifest.previous.is_empty() { rotated = true }
+    }
+    assert rotated
+    let broken = verify.spec<Publication, Store, str>(Publication { skip_upload: true })
+    verify.assert_all_break([
+        verify.breaks("publish before upload", broken.try_explore(.{ name: "missing upload" }).verdict,
+            op: .Some("manifest"), kind: .Some(.Custom("missing blob"))),
+    ])
+}

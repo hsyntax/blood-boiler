@@ -13,6 +13,15 @@ priv struct Entry {
     priv files: Vec<str> = [],
 }
 
+priv fn registry_dir(dir: str, name: str) -> bool {
+    if dir == "registry" { return name == "index" || name == "cache" }
+    if dir == "registry/cache" || dir == "registry/index" { return registry_id(name) }
+    if !dir.starts_with("registry/index/") { return false }
+    let depth = dir.split("/").len()
+    if depth == 3 { return name == ".cache" }
+    depth < 6 && name.len() <= 2
+}
+
 priv fn inventory(base: str, dir: str, mut entries: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let here = "$base/$dir"
     if !std.sys.Fs.exists(here)? { return }
@@ -29,7 +38,7 @@ priv fn inventory(base: str, dir: str, mut entries: Vec<Entry>) needs { std.sys.
             let item = Entry { path: path.clone(), modified: 0 }
             if !package_files(base, path, mut item)? { continue }
             entries.push(move item)
-        } else if e.kind is .Dir && path == "objects/object_receipt" {
+        } else if e.kind is .Dir && (path == "objects/object_receipt" || registry_dir(dir, e.name)) {
             inventory(base, path, mut entries)?
         }
     }
@@ -58,6 +67,7 @@ priv fn select_files(base: str, scratch: str, cutoff: i64, budget: u64) -> Vec<s
     let entries: Vec<Entry> = []
     inventory(base, "objects", mut entries)?
     inventory(base, "packages", mut entries)?
+    inventory(base, "registry", mut entries)?
     entries.sort_by(|a: Entry, b: Entry| -> std.Ordering {
         if a.modified == b.modified { a.path.cmp(b.path) } else { b.modified.cmp(a.modified) }
     })
@@ -68,7 +78,7 @@ priv fn select_files(base: str, scratch: str, cutoff: i64, budget: u64) -> Vec<s
         if item.modified < cutoff || item.bytes > left || item.files.len() > MAX_FILES - names.len() {
             // Provenance receipts can be needed by mounted packages. Drop
             // expired receipts from S3 only. Never prune git mirrors or locks.
-            if !item.path.starts_with("packages/.") {
+            if !item.path.starts_with("packages/.") && !item.path.starts_with("registry/") {
                 std.sys.Fs.rename("$base/${item.path}", "$scratch/evicted-$i")?
             }
             continue

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    name: Blood / ${{ matrix.component }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [controller, worker, cache, wrapper]
+    env:
+      BLOOD_REMOTE: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.21 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libcurl4-openssl-dev rsync zstd dbus-user-session
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz
+          echo 'd04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c  blood.tar.gz' | sha256sum -c -
+          mkdir -p blood/bin
+          tar -xzf blood.tar.gz -C blood/bin
+          "$RUNNER_TEMP/blood/bin/blood" --version
+          echo "BLOOD_REAL=$RUNNER_TEMP/blood/bin/blood" >> "$GITHUB_ENV"
+      - name: Verify models, run tests and build release
+        working-directory: ${{ matrix.component }}
+        run: |
+          "$BLOOD_REAL" pkg fetch
+          "$BLOOD_REAL" test --dev src/
+          "$BLOOD_REAL" check src/
+          "$BLOOD_REAL" lint src/
+          mkdir -p ../dist
+          "$BLOOD_REAL" build --release ${{ matrix.component }}.main -o ../dist/${{ matrix.component }}
+      - name: Test launcher death and cancellation in systemd scopes
+        if: matrix.component == 'worker'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          ./worker/test-slots.sh
+      - name: Test Blood and Cargo over loopback
+        if: matrix.component == 'wrapper'
+        run: |
+          (cd worker && "$BLOOD_REAL" pkg fetch)
+          rustup toolchain install 1.95.0 --profile minimal --component clippy --no-self-update
+          rustup default 1.95.0
+          ./wrapper/test-blood.sh
+          ./wrapper/test-cargo.sh
+
+  terraform:
+    name: Terraform / mock providers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Terraform 1.16.2
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 4 -o terraform.zip https://releases.hashicorp.com/terraform/1.16.2/terraform_1.16.2_linux_amd64.zip
+          echo '0d17011f0c4664539b164b044903d04e296c86c13cb9f28040076c65cfb3985a  terraform.zip' | sha256sum -c -
+          unzip -q terraform.zip terraform
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Validate infrastructure without cloud credentials
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate
+          mkdir -p .terraform/test-dist
+          touch .terraform/test-dist/{worker,cache,toolchain.tar.zst}
+          terraform test -var=dist=.terraform/test-dist

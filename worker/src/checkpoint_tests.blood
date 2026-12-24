@@ -1,0 +1,73 @@
+namespace worker;
+
+// One compiler and one checkpoint, interleaved at each filesystem operation.
+// A pending marker can also come from an earlier build or failed publication.
+
+@derive(Copy, Eq, Hash)
+priv struct Checkpoint {
+    priv build: u64 = 0,
+    priv checkpoint: u64 = 0,
+    priv dirty: bool = false,
+    priv saving: bool = false,
+    priv included: bool = false,
+}
+@derive(Copy)
+priv struct CheckpointModel { priv lock_first: bool }
+
+impl verify.Named<str> for CheckpointModel {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<Checkpoint, str> for CheckpointModel {
+    fn init(_m: Self, mut out: Vec<Checkpoint>) {
+        out.push(Checkpoint {})
+        out.push(Checkpoint { dirty: true })
+        out.push(Checkpoint { saving: true })
+    }
+    fn actions(m: Self, s: Checkpoint, mut out: Vec<str>) {
+        if s.build == 0 { out.push("admit") }
+        if s.build == 1 { out.push(if m.lock_first { "lock shared" } else { "dirty" }) }
+        if s.build == 2 { out.push(if m.lock_first { "dirty" } else { "lock shared" }) }
+        if s.build == 3 { out.push("write and unlock") }
+        if s.checkpoint == 0 { out.push("check idle") }
+        if s.checkpoint == 1 { out.push("rotate") }
+        if s.checkpoint == 2 { out.push("try exclusive and pack") }
+        if s.checkpoint == 3 { out.push("publish and clear"); out.push("upload failed") }
+    }
+    fn step(m: Self, s: Checkpoint, a: str) -> Option<Checkpoint> {
+        let n = s
+        if a == "check idle" {
+            n.checkpoint = if s.build == 0 || s.build == 4 { 1 } else { 4 }
+        } else if a == "rotate" {
+            n.saving = s.dirty || s.saving
+            n.dirty = false
+            n.checkpoint = if n.saving { 2 } else { 4 }
+        } else if a == "try exclusive and pack" {
+            let held = s.build == 3 || (s.build == 2 && m.lock_first)
+            n.checkpoint = if held { 4 } else { 3 }
+            if !held { n.included = s.build == 4 }
+        } else if a == "publish and clear" || a == "upload failed" {
+            if a == "publish and clear" { n.saving = false }
+            else { n.included = false }
+            n.checkpoint = 4
+        } else {
+            n.build += 1
+            if a == "dirty" { n.dirty = true }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Checkpoint, mut broken: Vec<verify.FailureId>) {
+        if s.build == 4 && s.checkpoint == 4 && !s.dirty && !s.saving && !s.included {
+            broken.push(verify.FailureId.invariant("pending", verify.FailureKind.Custom("lost cache update")))
+        }
+    }
+}
+test "checkpoint covers the completed build or leaves a retry marker" {
+    let good = verify.spec<CheckpointModel, Checkpoint, str>(CheckpointModel { lock_first: true })
+    good.try_explore(.{ name: "checkpoint", deadlock: false }).verdict.assert_proved()
+    let race = verify.spec<CheckpointModel, Checkpoint, str>(CheckpointModel { lock_first: false })
+    verify.assert_all_break([
+        verify.breaks("mark before lock", race.try_explore(.{ name: "original order", deadlock: false }).verdict,
+            op: .Some("pending"), kind: .Some(.Custom("lost cache update"))),
+    ])
+}

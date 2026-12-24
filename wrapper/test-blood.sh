@@ -1,0 +1,47 @@
+#!/bin/sh
+# Compile, fetch and execute through the local Lambda and SSH fixture.
+set -eu
+source_repo=${1:-}
+cd "$(dirname "$0")/.."
+export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"
+sandbox="$(mktemp -d /tmp/blood-boiler.XXXXXXXX)"
+trap 'rm -rf "$sandbox"' EXIT
+mkdir "$sandbox/bin" "$sandbox/server"
+git init -q "$sandbox/client"
+(cd worker && "$BLOOD_REAL" build --dev worker.main -o "$sandbox/worker")
+(cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/wrapper")
+(cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$sandbox/bin/tailscale")
+ln -s tailscale "$sandbox/bin/aws"
+export PATH="$sandbox/bin:$PATH" BLOOD_WORKER="$sandbox/worker"
+export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BLOOD_REMOTE=always
+unset BOILER_REMOTE BLOOD_BOILER_HOST BLOOD_DB
+cd "$sandbox/client"
+echo 'Package { name: "probe" }' > package.blood
+echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
+touch .env untracked later-ignored
+wrapper build --dev probe.main -o "$sandbox/result file"
+"$sandbox/result file"
+wrapper run probe.main -- "two words"
+set -- "$sandbox"/server/workspaces/*/src
+test -f "$1/untracked"
+test -f "$1/later-ignored"
+test ! -e "$1"/.env
+rm untracked
+echo later-ignored > .gitignore
+wrapper check
+test ! -e "$1"/untracked
+test ! -e "$1"/later-ignored
+test -z "$(ls -A "$sandbox/server/jobs")"
+if [ -n "$source_repo" ]; then
+    mkdir "$sandbox/archive"
+    git -C "$source_repo" archive HEAD | tar -x -C "$sandbox/archive"
+    cd "$sandbox/archive"
+    git init -q
+    git add -f -- .
+    BLOOD_STD_STORE=0 wrapper build --dev blood.drive.main -o "$sandbox/compiler"
+    "$sandbox/compiler" --version
+    set -- "$sandbox"/server/workspaces/*/seed
+    test "$#" = 1
+    cmp "$BLOOD_REAL" "$1"
+fi
+echo 'Blood loopback passed'

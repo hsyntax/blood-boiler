@@ -2,4 +2,6 @@ Package {
     name: "worker"
     src: "src"
     entry: "worker.main"
+    ffi: Ffi { symbols: ["fcntl"] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

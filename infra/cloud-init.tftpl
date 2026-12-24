@@ -13,6 +13,10 @@ users:
     lock_passwd: true
     shell: /bin/bash
 write_files:
+  - path: /usr/local/bin/boiler-sccache
+    permissions: '0755'
+    content: |
+      ${indent(6, launcher)}
   - path: /etc/systemd/system/blood-checkpoint.timer
     content: |
       [Unit]
@@ -111,10 +115,30 @@ runcmd:
     echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
     apt-get -o Acquire::Retries=4 update
     apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip \
-      clang lld build-essential git libcurl4-openssl-dev btop jq ripgrep
+      clang lld build-essential git libcurl4-openssl-dev pkg-config libssl-dev btop jq ripgrep
+    # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
+    curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
+    echo '5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4  /usr/local/bin/rustup-init' | sha256sum -c -
+    chmod 0755 /usr/local/bin/rustup-init
+    install -d -m 0700 -o builder -g builder /srv/blood/cargo /srv/blood/rustup
+    ln -s /srv/blood/rustup /home/builder/.rustup
+    (cd /srv/blood && runuser -u builder -- env CARGO_HOME=/srv/blood/cargo /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain none --profile minimal)
+    # Cache registry archives and sparse metadata, never the entire Cargo home.
+    ln -s /srv/blood/cache/registry /srv/blood/cargo/registry
+    if curl -fsSL --retry 4 https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz -o sccache.tar.gz; then
+      echo '14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  sccache.tar.gz' | sha256sum -c -
+      tar -xzf sccache.tar.gz --strip-components=1 sccache-v0.23.0-x86_64-unknown-linux-musl/sccache
+      install -m 0755 sccache /srv/blood/cargo/bin/sccache
+      ln -s /usr/local/bin/boiler-sccache /srv/blood/cargo/bin/boiler-sccache
+    else
+      echo 'sccache download unavailable, using Cargo without compiler caching' >&2
+    fi
     # Version and binary fingerprints cover both the AMI and live package updates.
     LC_ALL=C dpkg-query -W > blood-packages
     sha256sum /usr/bin/clang /usr/bin/ld.lld >> blood-packages
+    if test -x /srv/blood/cargo/bin/sccache; then sha256sum /srv/blood/cargo/bin/sccache >> blood-packages; fi
+    rust_scope=$(sha256sum blood-packages)
+    echo "${bucket} ${region} $${rust_scope%% *}" > /srv/blood/sccache.conf
     echo '${cache_scope}' >> blood-packages
     scope=$(sha256sum blood-packages)
     curl -fsSL --retry 4 https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.38.0.zip -o aws.zip
