@@ -1,16 +1,14 @@
 # Build blood-boiler
 
-Run these commands from the repository root. To deploy, you also need Terraform 1.10+, AWS CLI v2, jq and Docker with Buildx.
+Run these commands from the repository root.
 
 ## Requirements
 
-Use Linux x86-64, Blood 0.0.21 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git, and rsync 3.1+. Building the controller also requires libcurl headers and libraries (`libcurl4-openssl-dev` on Ubuntu 24.04). Keep the original Blood compiler installed.
+Use Linux x86-64, Blood 0.0.21 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git and rsync 3.1+. The controller requires libcurl headers and libraries (`libcurl4-openssl-dev` on Ubuntu 24.04).
 
 ## Try it locally
 
-The [offline integration test](../wrapper/testing.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
-
-Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler. All four suites use Blood's test-only `verify` package. See [build protocol verification](../docs/verification.md) for the checked properties, failure scenarios and assumptions.
+Run the four suites locally, including the [protocol models](../docs/verification.md). The [loopback tests](../wrapper/testing.md) also exercise file transfer and execution without a cloud account.
 
 ```sh
 (
@@ -23,29 +21,28 @@ Each component is a standalone Blood workspace. From the checkout root, run the 
 
 ## Build and deploy
 
-Build on Linux x86-64 with glibc 2.39 or earlier, such as Ubuntu 24.04. The packaging command uses the installed compiler and its adjacent `std-store`. If your installation separates these, set `BLOOD_REAL` to the original compiler executable and `BLOOD_STD_STORE` to the corresponding sealed store directory. Use the same compiler on clients and workers.
+Build deployment artifacts with glibc 2.39 or earlier. Point `BLOOD_REAL` at the original compiler so packaging cannot bundle the shim. If the sealed `std-store` is outside the compiler directory, set `BLOOD_STD_STORE` to its path. Use the same compiler on clients and workers.
 
 ```sh
-export BLOOD_REAL="$HOME/.blood/bin/blood"
+export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"
 for component in controller worker cache wrapper; do
   (cd "$component" && "$BLOOD_REAL" pkg fetch) || exit 1
 done
-(cd packaging && BOILER_REMOTE=never "$BLOOD_REAL" run packaging.main)
+(cd packaging && "$BLOOD_REAL" run packaging.main)
 ```
 
-This produces `dist/blood` and `dist/cargo` (the clients), `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and `controller/bootstrap`. Build the Blood client separately on other supported client platforms as described in the [wrapper guide](../wrapper/README.md).
+[Deploy with Terraform](../infra/README.md#prerequisites) using `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and the controller image built from `controller/bootstrap` with Docker Buildx. Install the [clients](../wrapper/README.md) from `dist/blood` and `dist/cargo`.
 
-The default worker compiler is pinned at deployment. Terraform uploads the compiler and sealed store bundle under its SHA-256 key. Each worker checks the archive digest before extracting it under `/opt/blood`. To update that compiler, rerun packaging and apply Terraform between worker generations. A different toolchain digest selects a separate S3 cache. [Building Blood itself](../wrapper/README.md#build-blood-from-source) uses the client's current Linux x86-64 seed and the checkout's standard library.
-
-Follow the [Terraform deployment instructions](../infra/README.md) to configure IAM outbound federation and the tailnet, push the controller image and deploy the stack. Terraform creates the launch template. The controller launches the EC2 worker only on demand. A [separate versioned S3 bucket](../infra/README.md#terraform-state) holds Terraform state and its lock so another authorized machine can manage the same deployment. Keep the controller image digest and any custom variables for updates.
+To update the pinned compiler, rerun packaging and apply Terraform between worker generations. A different toolchain digest selects a separate S3 cache. [Building Blood itself](../wrapper/README.md#build-blood-from-source) uses the client's seed and the checkout's standard library.
 
 ## Verify a deployment
 
-Once the client role can invoke the Lambda function and your Tailscale device can SSH to the worker as `builder`, try a single shell session. The first remote command incurs AWS charges.
+Use a client with Lambda invoke permission and Tailscale SSH access as `builder`. The first remote command incurs AWS charges.
 
 ```sh
 export BLOOD_CONTROLLER="$(terraform -chdir=infra output -raw controller_name)"
 export AWS_REGION=us-west-2  # Set this to your deployment region.
+unset BLOOD_BOILER_HOST
 export PATH="$PWD/dist:$PATH"
 cd /path/to/your/blood/project
 BOILER_REMOTE=always blood check
@@ -53,6 +50,6 @@ BOILER_REMOTE=always blood test
 BOILER_REMOTE=always blood build --dev myapp.main -o /tmp/myapp
 ```
 
-The examples require a worker so a local fallback cannot mask a deployment failure. Omit the prefix for the default `auto` mode. Set `BOILER_REMOTE=never` for local-only work. Unrecognized commands and flags, source edits, and Blood builds without explicit output stay local in all modes. The [client guide](../wrapper/README.md) details supported invocations and file selection. The wrapper never automatically replays a submitted job on the client.
+Confirm that stderr shows `Worker ready`. [Client-specific settings](../wrapper/README.md#operation) can keep Blood commands local even in `always` mode.
 
-For Rust, install the [Cargo client](../wrapper/README.md#rust-and-cargo) and use a fresh worker after applying the launch template. In a trusted Cargo workspace with a lockfile, run `BOILER_REMOTE=always cargo check --locked` and `BOILER_REMOTE=always cargo build --release --locked`. The worker downloads checksum-pinned rustup and sccache at boot, then installs Rust toolchains and Clippy on demand. Use `BOILER_CACHE_STATS=1` to check the compiler cache.
+For [Cargo](../wrapper/README.md#rust-and-cargo), run `BOILER_REMOTE=always cargo check --locked` and `BOILER_REMOTE=always BOILER_CACHE_STATS=1 cargo build --release --locked` in a trusted workspace with a lockfile.

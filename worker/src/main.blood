@@ -127,9 +127,7 @@ priv fn build(root: str, ws: str, id: str, r: Request, limits: BuildLimits, slot
             std.sys.arg(mut scoped, a)
         }
         for a in cmd.args { std.sys.arg(mut scoped, a) }
-        // Keep the slot locked across exec and scope registration, even if the
-        // launcher dies. After registration, claim_scope_slot also checks for
-        // surviving children that closed their inherited descriptors.
+        // Keep the slot locked across exec and scope registration even if the launcher dies.
         let _ = std.os.Libc.fcntl(slot.borrow().raw_fd(), std.os.F_SETFD, 0) catch {
             std.os.Errno { code } => fail std.sys.io_of(code, "inherit build slot"),
         }

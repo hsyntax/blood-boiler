@@ -51,8 +51,6 @@ priv fn heartbeat(root: str, instance: str, host: str) -> Beat
     drain_decision(active)
 }
 
-/// Equal jitter, 500–999 ms on the first failure, capped at 30 seconds.
-/// A successful heartbeat resets the next delay to the normal cadence.
 priv fn heartbeat_delay(mut failures: u64, retry: bool, jitter: u64) -> i64 {
     if !retry { failures = 0; return 30000 }
     let base = std.num.min(15000u64, 500u64 << failures)

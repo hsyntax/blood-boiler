@@ -71,7 +71,6 @@ resource "aws_iam_role_policy" "worker" {
       {
         Effect = "Allow"
         # GetObject misses must return 404 for sccache's startup probe.
-        # Only the dedicated builder bucket is listable.
         Action   = ["s3:ListBucket"]
         Resource = aws_s3_bucket.builder.arn
       },

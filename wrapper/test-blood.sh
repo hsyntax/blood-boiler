@@ -1,5 +1,4 @@
 #!/bin/sh
-# Compile, fetch and execute through the local Lambda and SSH fixture.
 set -eu
 source_repo=${1:-}
 cd "$(dirname "$0")/.."
@@ -19,7 +18,6 @@ cd "$sandbox/client"
 echo 'Package { name: "probe" }' > package.blood
 echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
 touch .env untracked later-ignored
-# Capture the effective job count directly in the worker's compiler process.
 cat > "$sandbox/probe-jobs" <<'EOF'
 #!/bin/sh
 set -eu
