@@ -4,7 +4,7 @@ Run these commands from the repository root. To deploy, you also need Terraform 
 
 ## Requirements
 
-Use Linux x86-64, Blood 0.0.19 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git, and rsync 3.1+. Building the controller also requires libcurl headers and libraries (`libcurl4-openssl-dev` on Ubuntu 24.04). Keep the original Blood compiler installed.
+Use Linux x86-64, Blood 0.0.21 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git, and rsync 3.1+. Building the controller also requires libcurl headers and libraries (`libcurl4-openssl-dev` on Ubuntu 24.04). Keep the original Blood compiler installed.
 
 ## Try it locally
 
