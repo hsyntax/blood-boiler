@@ -3,7 +3,7 @@ namespace worker;
 // Two job IDs compete for the same worktree. A third has its own worktree
 // and competes for the last free slot. Operations under gate/lock are atomic.
 @derive(Copy, Eq, Hash)
-priv enum Phase { Free, Upload, Queued, Running, Fetch, Expired, Stopping }
+priv enum Phase { Free, Upload, Queued, Running, Lingering, Returned, Expired, Stopping }
 
 @derive(Copy, Eq, Hash)
 priv struct Workspace {
@@ -23,14 +23,27 @@ priv struct Host {
     priv wrong_owner: bool = false,
 }
 
-priv fn slot(w: Workspace) -> bool { w.phase is .Running || w.phase is .Stopping }
+// The compiler can exit before all the processes holding the slot descriptor.
+priv fn slot(w: Workspace) -> bool { w.phase is .Running || w.phase is .Lingering || w.phase is .Stopping }
 priv fn stale(w: Workspace) -> bool { w.phase is .Expired || w.phase is .Stopping }
 
 @derive(Copy)
+priv enum LeaseFault { None, IgnoreSlot, IgnoreOwner, LauncherOnly, CompilerOnly, FreeOnCancel, SkipStop }
+
+@derive(Copy)
 priv struct Scheduler {
-    priv ignore_slot: bool = false,
-    priv ignore_owner: bool = false,
-    priv launcher_only: bool = false,
+    priv handoff: bool = false,
+    priv fault: LeaseFault = .None,
+}
+
+priv fn holds_slot(w: Workspace, fault: LeaseFault) -> bool {
+    match fault {
+        .IgnoreSlot => false,
+        .LauncherOnly => slot(w) && !w.detached,
+        .CompilerOnly => slot(w) && !(w.phase is .Lingering),
+        .FreeOnCancel => slot(w) && !(w.phase is .Stopping),
+        _ => slot(w),
+    }
 }
 
 @derive(Eq, Hash)
@@ -41,14 +54,30 @@ impl verify.Named<Action> for Scheduler {
 }
 
 impl verify.Model<Host, Action> for Scheduler {
-    fn init(_m: Self, mut out: Vec<Host>) { out.push(Host {}) }
-    fn actions(_m: Self, s: Host, mut out: Vec<Action>) {
+    fn init(m: Self, mut out: Vec<Host>) {
+        if m.handoff {
+            out.push(Host {
+                left: Workspace { owner: 1, phase: .Running },
+                right: Workspace { owner: 3, phase: .Queued },
+            })
+        } else { out.push(Host {}) }
+    }
+    fn actions(m: Self, s: Host, mut out: Vec<Action>) {
         out.push(Action { verb: "idle" })
         if s.drained { return }
+        if m.handoff {
+            // One live waiter keeps renewing. No new competitors can race it.
+            if s.right.phase is .Running { return }
+            out.push(Action { verb: "schedule", job: 3 })
+            for verb in ["kill launcher", "oom", "finish", "release", "cancel", "expire", "reap"] {
+                out.push(Action { verb: verb.clone(), job: 1 })
+            }
+            return
+        }
         out.push(Action { verb: "retire" })
         out.push(Action { verb: "drain" })
         for job in 1..4 {
-            for verb in ["reserve", "renew", "run", "schedule", "kill launcher", "finish", "release", "cancel", "expire", "reap"] {
+            for verb in ["reserve", "renew", "run", "schedule", "kill launcher", "oom", "finish", "release", "cancel", "expire", "reap"] {
                 out.push(Action { verb: verb.clone(), job })
             }
         }
@@ -70,7 +99,7 @@ impl verify.Model<Host, Action> for Scheduler {
             n.fault = s.draining || s.retiring
             w = Workspace { owner: a.job, phase: .Upload }
         } else {
-            if w.owner == 0 || (w.owner != a.job && !m.ignore_owner) { return .None }
+            if w.owner == 0 || (w.owner != a.job && !(m.fault is .IgnoreOwner)) { return .None }
             n.wrong_owner = w.owner != a.job
             match a.verb {
                 "renew" => {
@@ -79,23 +108,28 @@ impl verify.Model<Host, Action> for Scheduler {
                     if stale(w) { return .None }
                 },
                 "run" => {
-                    let started = slot(w) || w.phase is .Fetch || w.phase is .Queued
+                    let started = slot(w) || w.phase is .Returned || w.phase is .Queued
                     if !can_start(s.draining, stale(w), started) { return .None }
                     n.fault = !(w.phase is .Upload) || s.draining
                     w.phase = .Queued
                 },
                 "schedule" => {
-                    let held = slot(other) && !(m.launcher_only && other.detached)
-                    if !(w.phase is .Queued) || (held && !m.ignore_slot) { return .None }
+                    if !(w.phase is .Queued) || holds_slot(other, m.fault) { return .None }
                     w.phase = .Running
                 },
                 "kill launcher" => {
                     if !slot(w) || w.detached { return .None }
                     w.detached = true
                 },
-                "finish" => {
+                "oom" => {
+                    // OOM or another fatal compiler exit leaves children in the
+                    // scope. With no survivors this is an ordinary finish.
                     if !(w.phase is .Running) { return .None }
-                    w.phase = .Fetch
+                    w.phase = .Lingering
+                },
+                "finish" => {
+                    if !(w.phase is .Running || w.phase is .Lingering) { return .None }
+                    w.phase = .Returned
                     w.detached = false
                 },
                 "cancel" | "expire" => {
@@ -104,12 +138,17 @@ impl verify.Model<Host, Action> for Scheduler {
                 },
                 "reap" => {
                     if !stale(w) { return .None }
+                    if m.fault is .SkipStop && w.phase is .Stopping { return .None }
                     // stop_scope confirms exit before clear removes the lease.
                     w = Workspace {}
                 },
                 "release" => {
-                    if slot(w) || w.phase is .Queued { return .None }
-                    w = Workspace {}
+                    if w.phase is .Lingering {
+                        w.phase = .Stopping
+                    } else {
+                        if slot(w) || w.phase is .Queued { return .None }
+                        w = Workspace {}
+                    }
                 },
                 _ => return .None,
             }
@@ -131,9 +170,9 @@ impl verify.Model<Host, Action> for Scheduler {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum Condition { Fenced, Drained }
+priv enum Condition { Fenced, Drained, Started }
 @derive(Copy, Eq, Hash)
-priv enum Progress { Expire, Reap, Drain }
+priv enum Progress { Expire, Reap, Drain, Schedule }
 
 impl verify.Temporal<Host, Action, Condition, Progress> for Scheduler {
     fn law(_m: Self, a: Action) -> Option<Progress> {
@@ -141,21 +180,54 @@ impl verify.Temporal<Host, Action, Condition, Progress> for Scheduler {
             "expire" => .Some(.Expire),
             "reap" => .Some(.Reap),
             "drain" => .Some(.Drain),
+            "schedule" => .Some(.Schedule),
             _ => .None,
         }
     }
     fn law_bit(_m: Self, p: Progress) -> u8 {
-        match p { .Expire => 0, .Reap => 1, .Drain => 2 }
+        match p { .Expire => 0, .Reap => 1, .Drain => 2, .Schedule => 3 }
     }
     fn holds(_m: Self, p: Condition, s: Host) -> bool {
-        match p { .Fenced => s.retiring || s.draining, .Drained => s.drained }
+        match p { .Fenced => s.retiring || s.draining, .Drained => s.drained, .Started => s.right.phase is .Running }
     }
-    fn properties(_m: Self, mut props: Vec<verify.Property<Condition>>, mut fair: Vec<verify.Fairness<Progress>>) {
+    fn properties(m: Self, mut props: Vec<verify.Property<Condition>>, mut fair: Vec<verify.Fairness<Progress>>) {
+        if m.handoff {
+            // The holder eventually exits or expires, cleanup eventually
+            // succeeds, and the waiting scheduler keeps polling the slot.
+            props.push(.Eventually { pred: .Started })
+            for law in [Progress.Expire, Progress.Reap, Progress.Schedule] { fair.push(.Weak { law }) }
+            return
+        }
         props.push(.LeadsTo { trigger: .Fenced, response: .Drained })
         // After admission closes assume no indefinite renewal, eventual scope
         // termination and successful controller replies to repeated heartbeats.
         for law in [Progress.Expire, Progress.Reap, Progress.Drain] { fair.push(.Weak { law }) }
     }
+}
+
+test "a live sole waiter acquires the final slot after exit or cleanup" {
+    let spec = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true })
+    let graph = spec.explore(.{ name: "slot handoff" })
+    let survivors = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.left.phase is .Lingering && s.left.detached && s.right.phase is .Queued {
+            survivors = true
+        }
+    }
+    assert survivors
+    spec.liveness(graph, .{ name: "slot handoff" })
+    let early = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true, fault: .CompilerOnly })
+    let cancel = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true, fault: .FreeOnCancel })
+    let leak = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true, fault: .SkipStop })
+    let stuck = leak.explore(.{ name: "abandoned scope" })
+    verify.assert_all_break([
+        verify.breaks("free on OOM", early.try_explore(.{ name: "surviving children" }).verdict,
+            op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),
+        verify.breaks("free before scope exit", cancel.try_explore(.{ name: "early cancellation" }).verdict,
+            op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),
+        verify.breaks("skip scope cleanup", leak.try_liveness(stuck, .{ name: "leaked slot" }),
+            kind: .Some(.Liveness)),
+    ])
 }
 
 test "fenced workers drain under fair cleanup without overlapping slots" {
@@ -167,9 +239,9 @@ test "fenced workers drain under fair cleanup without overlapping slots" {
     }
     assert contended
     spec.liveness(graph, .{ name: "worker drain" })
-    let broken = verify.spec<Scheduler, Host, Action>(Scheduler { ignore_slot: true })
-    let stale_job = verify.spec<Scheduler, Host, Action>(Scheduler { ignore_owner: true })
-    let original = verify.spec<Scheduler, Host, Action>(Scheduler { launcher_only: true })
+    let broken = verify.spec<Scheduler, Host, Action>(Scheduler { fault: .IgnoreSlot })
+    let stale_job = verify.spec<Scheduler, Host, Action>(Scheduler { fault: .IgnoreOwner })
+    let original = verify.spec<Scheduler, Host, Action>(Scheduler { fault: .LauncherOnly })
     verify.assert_all_break([
         verify.breaks("launcher alone owns slot", original.try_explore(.{ name: "launcher death" }).verdict,
             op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),

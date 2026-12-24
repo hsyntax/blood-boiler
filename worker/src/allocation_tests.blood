@@ -1,0 +1,141 @@
+namespace worker;
+
+// One service round models ideal equal-weight sharing under sustained CPU demand.
+// A stopping scope may still have runnable children until the last process exits.
+// Four quarter-vCPU units per vCPU represent 15/3 and 15/4 exactly.
+@derive(Copy, Eq, Hash, Show)
+priv enum CpuLoad { Idle, Blood, Cargo, BloodBlocked, CargoBlocked, Stopping }
+
+priv fn cpu_runnable(load: CpuLoad) -> bool {
+    load is .Blood || load is .Cargo || load is .Stopping
+}
+
+@derive(Eq, Hash)
+priv struct CpuState {
+    priv loads: Vec<CpuLoad>,
+    priv grants: Vec<u64> = [], // Empty between service rounds.
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CpuEvent { Change { slot: u64, next: CpuLoad }, Tick }
+
+@derive(Copy)
+priv struct CpuModel {
+    priv limits: BuildLimits,
+    priv bypass_cargo: bool = false,
+    priv count_blocked: bool = false,
+}
+
+impl verify.Named<CpuEvent> for CpuModel {
+    fn action_name(_m: Self, a: CpuEvent) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CpuState, CpuEvent> for CpuModel {
+    fn init(m: Self, mut out: Vec<CpuState>) {
+        let loads: Vec<CpuLoad> = []
+        for _ in 0..m.limits.slots { loads.push(.Idle) }
+        out.push(CpuState { loads: move loads })
+    }
+    fn actions(_m: Self, s: CpuState, mut out: Vec<CpuEvent>) {
+        out.push(.Tick)
+        for slot in 0..s.loads.len() {
+            let load = s.loads[slot]
+            if load is .Idle {
+                out.push(.Change { slot, next: .Blood })
+                out.push(.Change { slot, next: .Cargo })
+                continue
+            }
+            // Normal completion or final process exit after cancellation/crash.
+            out.push(.Change { slot, next: .Idle })
+            if load is .Stopping { continue }
+            out.push(.Change { slot, next: .Stopping })
+            let next: CpuLoad = match load {
+                .Blood => .BloodBlocked, .Cargo => .CargoBlocked,
+                .BloodBlocked => .Blood, .CargoBlocked => .Cargo,
+                _ => continue,
+            }
+            out.push(.Change { slot, next })
+        }
+    }
+    fn step(m: Self, s: CpuState, a: CpuEvent) -> Option<CpuState> {
+        let n = CpuState { loads: s.loads.clone() }
+        if a is .Change { slot, next } {
+            n.loads[slot] = next
+            return .Some(move n)
+        }
+        let contenders: u64 = 0
+        for load in s.loads {
+            if cpu_runnable(load) || (m.count_blocked && !(load is .Idle)) { contenders += 1 }
+        }
+        let share = std.num.min(7 * 4, m.limits.pool * 4 / std.num.max(1, contenders))
+        for load in s.loads {
+            let units = if !cpu_runnable(load) { 0 }
+                else if m.bypass_cargo && load is .Cargo { 7 * 4 }
+                else { share }
+            n.grants.push(units)
+        }
+        .Some(move n)
+    }
+    fn check(_m: Self, s: CpuState, mut broken: Vec<verify.FailureId>) {
+        if s.grants.is_empty() { return }
+        let runnable: u64 = 0
+        let largest: u64 = 0
+        let total: u64 = 0
+        for i in 0..s.loads.len() {
+            let cap: u64 = if cpu_runnable(s.loads[i]) { 7 * 4 } else { 0 }
+            if s.grants[i] > cap {
+                broken.push(verify.FailureId.invariant("cpu", .Custom("invalid scope grant")))
+            }
+            if cap > 0 { runnable += 1 }
+            largest = std.num.max(largest, s.grants[i])
+            total += s.grants[i]
+        }
+        if total > 15 * 4 {
+            broken.push(verify.FailureId.invariant("cpu", .Custom("slice exceeded")))
+        } else if total < std.num.min(runnable * 7 * 4, 15 * 4) {
+            broken.push(verify.FailureId.invariant("cpu", .Custom("capacity stranded")))
+        } else if largest * runnable != total {
+            broken.push(verify.FailureId.invariant("cpu", .Custom("unequal grants")))
+        }
+    }
+}
+
+impl verify.Temporal<CpuState, CpuEvent, u64, bool> for CpuModel {
+    fn law(_m: Self, a: CpuEvent) -> Option<bool> {
+        if a is .Tick { .Some(true) } else { .None }
+    }
+    fn holds(_m: Self, slot: u64, s: CpuState) -> bool {
+        !cpu_runnable(s.loads[slot]) || (!s.grants.is_empty() && s.grants[slot] > 0)
+    }
+    fn properties(m: Self, mut props: Vec<verify.Property<u64>>, mut fair: Vec<verify.Fairness<bool>>) {
+        // Assume rounds keep occurring. Each continuously runnable slot must
+        // receive service repeatedly even if the other three keep changing.
+        fair.push(.Weak { law: true })
+        for slot in 0..m.limits.slots { props.push(.AlwaysEventually { pred: slot }) }
+    }
+}
+
+test "four Blood and Cargo slots share the CPU budget and make progress" {
+    let limits = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/root/use-systemd", "4 15 7503\n")?
+        build_limits("/root")?
+    }
+    let spec = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits })
+    let graph = spec.explore(.{ name: "cpu shares" })
+    // Every ordered mix of the six loads occurs both before and after a tick.
+    assert graph.states_len() == 2 * 6 * 6 * 6 * 6
+    spec.liveness(graph, .{ name: "cpu service" })
+    let service: Vec<verify.Property<u64>> = [.AlwaysEventually { pred: 0 }]
+    let no_fairness: Vec<verify.Fairness<bool>> = []
+    let escaped = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits, bypass_cargo: true })
+    let stranded = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits, count_blocked: true })
+    verify.assert_all_break([
+        verify.breaks("scheduler never runs", spec.try_liveness_of(graph, service, no_fairness, .{ name: "unfair" }),
+            kind: .Some(.Liveness)),
+        verify.breaks("Cargo escapes slice", escaped.try_explore(.{ name: "unscoped Cargo" }).verdict,
+            op: .Some("cpu"), kind: .Some(.Custom("slice exceeded"))),
+        verify.breaks("blocked scope keeps quota", stranded.try_explore(.{ name: "static shares" }).verdict,
+            op: .Some("cpu"), kind: .Some(.Custom("capacity stranded"))),
+    ])
+}
