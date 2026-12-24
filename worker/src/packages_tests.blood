@@ -1,0 +1,87 @@
+namespace worker;
+
+// This stand-in records both invocations outside the checkout. It also checks
+// that a successful fetch cannot leak output into compiler JSON or test logs.
+priv const PROBE: str = r#"#!/bin/sh
+set -eu
+case "$1" in
+    pkg)
+        echo "$PWD $*" >> "$TMPDIR/trace"
+        echo 'fetch stdout'
+        echo 'fetch stderr' >&2
+        case "$(cat "$TMPDIR/outcome")" in
+            fail) exit 17 ;;
+            cancel) touch "$TMPDIR/../cancel" ;;
+        esac
+        ;;
+    test)
+        [ "$#" -eq 3 ] && [ "$2" = -k ] && [ "$3" = 'two words; $HOME' ] || exit 33
+        echo "$PWD test $BLOOD_PKG_CACHE" >> "$TMPDIR/trace"
+        echo 'compiler stdout'
+        echo 'compiler stderr' >&2
+        exit 7
+        ;;
+    *) exit 34 ;;
+esac
+"#
+
+/// Compare the actual command's ordered trace and exit status to the model
+/// for every lockfile, offline policy and fetch outcome combination.
+priv fn check_sequence(root: str, locked: bool, client: bool, worker_offline: bool, outcome: str)
+    needs { std.sys.Process, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let ws = "$root/workspace"
+    let src = "$ws/src"
+    let job = "$root/job"
+    std.sys.Fs.make_dir_all("$src/member")?
+    std.sys.Fs.make_dir_all("$job/tmp")?
+    if locked { std.sys.write_text("$src/package.lock", "locked")? }
+    std.sys.write_text("$job/tmp/outcome", outcome)?
+    let req = Request { args: ["test", "-k", "two words; $$HOME"], cwd: "member", offline: client }
+    let cmd = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_REAL", "$root/our compiler")
+        std.sys.Env.Test.set("BLOOD_OFFLINE", if worker_offline { "yes" } else { "0" })
+        blood_command(root, ws, job, req, 28)?
+    }
+    // The real subprocess also inherits the test runner's environment.
+    let clean: Vec<str> = ["-u", "BLOOD_OFFLINE"]
+    clean.append_cloned(cmd.args)
+    cmd.args = clean
+    std.sys.in_dir(mut cmd, "$src/member")
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let result = std.sys.Process.run_status(cmd)?
+    let offline = if client || worker_offline { " --offline" } else { "" }
+    let trace = if locked { "$src pkg fetch$offline\n" } else { "" }
+    if locked && outcome == "fail" {
+        assert result.status is .Code { code: 17 }
+        assert result.stdout == "" && result.stderr == "fetch stdout\nfetch stderr\n"
+    } else if locked && outcome == "cancel" {
+        assert result.status is .Code { code: 130 }
+        assert result.stdout == "" && result.stderr == ""
+    } else {
+        trace.push("$src/member test $root/cache/packages\n")
+        assert result.status is .Code { code: 7 }
+        assert result.stdout == "compiler stdout\n" && result.stderr == "compiler stderr\n"
+    }
+    assert read("$job/tmp/trace")? == trace
+}
+
+test "locked build model gates compilation on successful uncancelled fetch" {
+    provide { std.sys.Host } {
+        for locked in [false, true] {
+            for client in [false, true] {
+                for worker_offline in [false, true] {
+                    for outcome in ["ok", "fail", "cancel"] {
+                        let t = std.r#test.TempDir.with_prefix("blood-fetch")?
+                        defer std.r#test.TempDir.close_quiet(move t)
+                        let root = t.path()
+                        std.sys.write_text("$root/our compiler", PROBE)?
+                        let mode = std.sys.argv_command(["chmod", "700", "$root/our compiler"])
+                        assert std.sys.Process.run_status(mode)?.status is .Code { code: 0 }
+                        check_sequence(root, locked, client, worker_offline, outcome)?
+                    }
+                }
+            }
+        }
+    }
+}

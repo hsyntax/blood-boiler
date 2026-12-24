@@ -1,0 +1,44 @@
+namespace worker;
+
+/// Keep fetch and compilation under the same flock, cancellation scope and
+/// resource limits. Only the subshell changes directory. All paths and user
+/// arguments are positional, including the compiler selected for bootstrapping.
+priv const FETCH_THEN_BUILD: str = r#"
+src=$1
+job=$2
+shift 2
+(
+    cd "$src" || exit 2
+    if [ "$BLOOD_OFFLINE" = 1 ]; then
+        exec "$1" pkg fetch --offline
+    fi
+    exec "$1" pkg fetch
+) >"$job/fetch.log" 2>&1 || {
+    status=$?
+    cat "$job/fetch.log" >&2
+    exit "$status"
+}
+[ ! -e "$job/cancel" ] || exit 130
+exec "$@"
+"#
+
+priv fn blood_command(root: str, ws: str, job: str, r: Request, pool: u64) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
+    let cmd = std.sys.command("env")
+    cmd.args = ["BLOOD_DB=$ws/store", "BLOOD_OBJ_CACHE=$root/cache/objects",
+        "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool",
+        "TMPDIR=$job/tmp", "BLOOD_REMOTE=never"]
+    let offline = std.text.lower((std.sys.Env.var("BLOOD_OFFLINE") ?? "").trim())
+    if r.offline || offline == "1" || offline == "true" || offline == "on" || offline == "yes" {
+        cmd.args.push("BLOOD_OFFLINE=1")
+    }
+    if std.sys.Fs.exists("$ws/src/package.lock")? {
+        for arg in ["sh", "-c", FETCH_THEN_BUILD, "blood-fetch", "$ws/src", job.clone()] {
+            std.sys.arg(mut cmd, arg)
+        }
+    }
+    std.sys.arg(mut cmd, bin)
+    for a in r.args { std.sys.arg(mut cmd, a) }
+    cmd
+}

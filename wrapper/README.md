@@ -60,6 +60,15 @@ Read-only `lint`, `bench` and `profile` also support remote execution. Source ed
 builds without `-o` and unsupported flags stay local even in `always` mode.
 The shim never replays a submitted job locally.
 
+When the synced Blood workspace or package root contains `package.lock`, the worker runs
+`blood pkg fetch` there before each remote command. A successful fetch is silent.
+A failure prints the fetch diagnostics and stops the job. The worker never updates
+the lockfile or receives your local Git credentials. Use `BLOOD_REMOTE=never`
+for dependencies that require local access.
+
+`BLOOD_OFFLINE=1` on the client or worker makes the worker use `pkg fetch --offline`.
+This requires a warm package cache. The client still contacts the worker.
+
 <details>
 <summary>Why did a command run locally?</summary>
 

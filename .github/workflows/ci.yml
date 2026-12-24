@@ -60,6 +60,7 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --component clippy --no-self-update
           rustup default 1.95.0
           ./wrapper/test-blood.sh
+          ./wrapper/test-packages.sh
           ./wrapper/test-cargo.sh
 
   terraform:
