@@ -9,7 +9,7 @@ By default, after **10 minutes idle**, the worker saves Blood caches and crates.
 
 | Bring your own | What you need |
 | --- | --- |
-| [AWS account](infra/README.md#prerequisites) | IAM outbound identity federation and a regional quota of at least 32 Standard On-Demand vCPUs for the default worker |
+| [AWS account](infra/README.md#prerequisites) | IAM outbound identity federation and a regional quota of at least 16 Standard On-Demand vCPUs for the default worker |
 | [Tailscale tailnet](infra/README.md#tailnet-policy) | Worker tag `tag:blood-boiler` and Tailscale SSH access as `builder` |
 | [Build client](wrapper/README.md#operation) | Matching Blood compiler or Rust via rustup on Linux x86-64, Git working tree, rsync 3.1+, AWS CLI v2 with permission to invoke Lambda, and a signed-in Tailscale client |
 

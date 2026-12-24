@@ -16,9 +16,9 @@ variable "name" {
 
 variable "instance_type" {
   type    = string
-  default = "c8id.8xlarge"
+  default = "c8id.4xlarge"
   validation {
-    condition     = contains(["c8id.8xlarge", "c8id.16xlarge"], var.instance_type)
+    condition     = contains(keys(local.worker_profiles), var.instance_type)
     error_message = "Choose a supported single-NVMe x86 C8id builder size."
   }
 }

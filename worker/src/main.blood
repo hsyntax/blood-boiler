@@ -86,7 +86,34 @@ priv fn stop_scope(root: str, id: str) needs { std.sys.Process, std.sys.Fs } fai
     if scope_active(id)? { fail std.sys.io(.WouldBlock, "job scope still active") }
 }
 
-priv fn build(root: str, ws: str, id: str, r: Request, pool: u64, slot: std.os.Fd) -> u8
+@derive(Copy)
+priv enum ScopeMode { Local, Legacy, Shared }
+
+@derive(Copy)
+priv struct BuildLimits {
+    priv mode: ScopeMode,
+    priv slots: u64,
+    priv pool: u64,
+    priv memory_mib: u64 = 14336,
+}
+
+/// Cloud-init writes "slots aggregate-vcpus memory-mib" at boot. Older hosts
+/// only record the slot count and have no shared systemd slice.
+priv fn build_limits(root: str) -> BuildLimits needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/use-systemd"
+    if !std.sys.Fs.exists(path)? { return BuildLimits { mode: .Local, slots: 4, pool: 28 } }
+    let fields = read(path)?.trim().split(" ")
+    if fields.len() != 1 && fields.len() != 3 { fail std.sys.io(.Invalid, path) }
+    let slots = std.num.parse_u64(fields[0]) ?? fail std.sys.io(.Invalid, path)
+    if slots != 4 && slots != 8 { fail std.sys.io(.Invalid, path) }
+    if fields.len() == 1 { return BuildLimits { mode: .Legacy, slots, pool: slots * 7 } }
+    let pool = std.num.parse_u64(fields[1]) ?? fail std.sys.io(.Invalid, path)
+    let memory_mib = std.num.parse_u64(fields[2]) ?? fail std.sys.io(.Invalid, path)
+    if pool == 0 || pool > slots * 7 || memory_mib == 0 || memory_mib > 14336 { fail std.sys.io(.Invalid, path) }
+    BuildLimits { mode: .Shared, slots, pool, memory_mib }
+}
+
+priv fn build(root: str, ws: str, id: str, r: Request, limits: BuildLimits, slot: std.os.Fd) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let job = "$root/jobs/$id"
     let cwd = std.sys.Fs.resolve("$ws/src/${r.cwd}")?
@@ -95,7 +122,7 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64, slot: std.os.F
     let cmd = if r.toolchain == "cargo" {
         cargo_command(root, ws, job, r.args, r.cargo_env)?
     } else {
-        blood_command(root, ws, job, r, pool)?
+        blood_command(root, ws, job, r, limits.pool)?
     }
     let cache = std.sys.Fs.open("$root/cache.lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move cache)
@@ -106,12 +133,13 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64, slot: std.os.F
     if r.toolchain != "cargo" || r.args[0] != "clean" {
         std.sys.write_text("$root/dirty", "1")?
     }
-    if std.sys.Fs.exists("$root/use-systemd")? {
+    if !(limits.mode is .Local) {
         let scoped = manager("systemd-run")?
+        if limits.mode is .Shared { std.sys.arg(mut scoped, "--slice=boiler.slice") }
         // Keep cache and job locks in the scope if SSH takes the launcher down.
         // A delayed spawn after a cancellation cannot open the deleted job path.
         for a in ["--scope", "--quiet", "--unit=blood-job-$id.scope", "-p", "RuntimeMaxSec=6h",
-            "-p", "TimeoutStopSec=5s", "-p", "CPUQuota=700%", "-p", "MemoryMax=14G",
+            "-p", "TimeoutStopSec=5s", "-p", "CPUQuota=700%", "-p", "MemoryMax=${limits.memory_mib}M",
             "--", "flock", "-n", "$job/owner", "flock", "-s", "$root/cache.lock", "env"] {
             std.sys.arg(mut scoped, a)
         }
@@ -145,14 +173,14 @@ priv fn schedule(root: str, ws: str, id: str) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let job = "$root/jobs/$id"
     let r = std.json.decode<Request>(read("$job/request.json")?) ?? fail std.sys.io(.Invalid, "request.json")
-    let slots = if std.sys.Fs.exists("$root/use-systemd")? && read("$root/use-systemd")?.trim() == "8" { 8u64 } else { 4u64 }
+    let limits = build_limits(root)?
     loop {
         if expired(job)? { return 130 }
-        for i in 0..slots {
+        for i in 0..limits.slots {
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
-                return build(root, ws, id, r, slots * 7, slot)?
+                return build(root, ws, id, r, limits, slot)?
             }
         }
         std.sys.Clock.sleep(std.time.millis(250))

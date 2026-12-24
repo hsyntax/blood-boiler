@@ -1,0 +1,92 @@
+namespace worker;
+
+// Run the actual reservation, scheduler and compiler selection. Intercept only
+// the subprocess boundary, so a compiler skipping systemd fails the same test.
+priv layer CaptureScope: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let result = std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        if cmd.program == "id" {
+            result.stdout = "1000\n"
+        } else if cmd.program == "env" && cmd.args.contains("systemd-run") {
+            std.sys.write_text("${cmd.cwd}/launch", std.json.encode(cmd.args))?
+        } else { fail std.sys.io(.Invalid, cmd.program) }
+        result
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/test" }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+@derive(Copy)
+priv struct Machine {
+    priv cpus: u64,
+    priv slice: u64,
+    priv total_mib: u64,
+}
+
+// The slice and machine capacity come from the deployment, independently of
+// the marker the worker consumes. Only the smallest profile sizes RAM at boot.
+priv fn fits_machine(m: Machine, limits: BuildLimits) -> bool {
+    let slots = if m.cpus == 64 { 8u64 } else { 4u64 }
+    let used = limits.memory_mib * limits.slots
+    limits.mode is .Shared && limits.slots == slots &&
+        limits.pool == m.slice && m.slice == std.num.min(m.cpus - 1, slots * 7) &&
+        used + 1536 <= m.total_mib &&
+        (if m.cpus == 16 { m.total_mib - used - 1536 < slots } else { limits.memory_mib == 14336 })
+}
+
+priv fn check_launch(m: Machine, marker: str, tool: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts }
+    fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("boiler-profile")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let root = t.path()
+    std.sys.write_text("$root/use-systemd", marker)?
+    let limits = build_limits(root)?
+    assert fits_machine(m, limits)
+    let job = Job { workspace: "ws", id: "probe" }
+    provide { CaptureScope } {
+        assert dispatch(root, "reserve", job)? == 0
+        let req = Request { toolchain: tool.clone(), args: ["build"], cwd: "." }
+        std.sys.write_text("$root/jobs/probe/request.json", std.json.encode(req))?
+        std.sys.write_text("$root/jobs/probe/rust", "1.95.0")?
+        assert dispatch(root, "run", job)? == 0
+    }
+    let args = std.json.decode<Vec<str>>(read("$root/workspaces/ws/src/launch")?) ?? fail std.sys.io(.Invalid, "launch")
+    let split = args.len()
+    for i in 0..args.len() { if args[i] == "--" { split = i; break } }
+    assert split < args.len()
+    let scope = args.slice(0, split)
+    let build = args.slice(split + 1, args.len())
+    assert scope.contains("--scope") && scope.contains("--slice=boiler.slice")
+    assert scope.contains("CPUQuota=700%") && scope.contains("MemoryMax=${limits.memory_mib}M")
+    if tool == "blood" {
+        assert build.contains("BLOOD_JOBS=7") && build.contains("BLOOD_JOBSERVER_SLOTS=${m.slice}")
+    } else {
+        assert build.contains("CARGO_BUILD_JOBS=7") && build.contains("cargo")
+    }
+}
+
+test "both compilers launch within the shared CPU and memory budgets of each profile" {
+    provide { std.sys.Host, std.os.Libc } {
+        for tool in ["blood", "cargo"] {
+            // The deployed host reports 31549 MiB, leaving one MiB after rounding.
+            check_launch(Machine { cpus: 16, slice: 15, total_mib: 31549 }, "4 15 7503\n", tool)?
+            check_launch(Machine { cpus: 32, slice: 28, total_mib: 65536 }, "4 28 14336\n", tool)?
+            check_launch(Machine { cpus: 64, slice: 56, total_mib: 131072 }, "8 56 14336\n", tool)?
+        }
+    }
+}
+
+test "well-formed but mismatched worker profiles violate the host budget" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        let m = Machine { cpus: 16, slice: 15, total_mib: 31549 }
+        for marker in ["4", "4 28 7503", "4 15 7504", "8 15 3751", "4 15 14336"] {
+            std.sys.write_text("/root/use-systemd", marker)?
+            assert !fits_machine(m, build_limits("/root")?)
+        }
+    }
+}

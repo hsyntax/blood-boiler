@@ -40,4 +40,4 @@ fetch exits. The systemd check below covers stopping a running job.
 
 Run [`./worker/test-slots.sh`](../worker/test-slots.sh) from the repository root with a working systemd user manager and a built `dist/worker`. Set `BLOOD_WORKER` to test another worker binary by absolute path.
 
-The script fills four slots, queues a fifth job and kills the first launcher. It checks that all slots remain locked while the first scope survives. Cancelling that scope must then admit the queued job. The script uses temporary files and local systemd scopes.
+The script fills four slots with stand-ins for Blood and Cargo and checks the slice, per-job limits and compiler job counts. The Cargo stand-in dies with a child still running. The script queues a fifth job and kills the first Blood launcher. Both surviving scopes must keep their slots locked until cleanup. Cancelling the first job must admit the queued job, and releasing the failed Cargo job must stop its surviving child. The script uses temporary files and local systemd scopes.

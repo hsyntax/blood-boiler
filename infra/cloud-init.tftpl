@@ -47,6 +47,10 @@ write_files:
     content: |
       [Service]
       Delegate=cpu memory pids
+  - path: /etc/systemd/user/boiler.slice
+    content: |
+      [Slice]
+      CPUQuota=${profile.cpus}00%
   - path: /etc/systemd/system/blood-worker.service
     content: |
       [Unit]
@@ -161,7 +165,14 @@ runcmd:
     systemctl daemon-reload
     loginctl enable-linger builder
     systemctl start "user@$(id -u builder).service"
-    echo ${slots} > /srv/blood/use-systemd
+%{ if profile.memory_mib == null }
+    # Leave 1.5 GiB for the host and round each slot down to whole MiB.
+    memory_mib=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int(($2 / 1024 - 1536) / ${profile.slots})}' /proc/meminfo)
+    test "$memory_mib" -gt 0
+%{ else }
+    memory_mib=${profile.memory_mib}
+%{ endif }
+    echo "${profile.slots} ${profile.cpus} $memory_mib" > /srv/blood/use-systemd
     systemctl enable --now tailscaled.service
     systemctl enable --now blood-tailnet.service
     systemctl enable --now blood-worker.service

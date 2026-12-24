@@ -109,11 +109,36 @@ run "single_builder" {
   }
   assert {
     condition = (
+      aws_launch_template.worker.instance_type == "c8id.4xlarge" &&
+      one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=1500%" &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "MemTotal:") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "int(($2 / 1024 - 1536) / 4)") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "test \"$memory_mib\" -gt 0") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 15 $memory_mib\" > /srv/blood/use-systemd")
+    )
+    error_message = "The default worker must share 15 vCPUs across four slots and reserve 1.5 GiB of usable memory."
+  }
+  assert {
+    condition = (
       length(yamldecode(local.bootstrap).runcmd) == 1 &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo 4 > /srv/blood/use-systemd") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "s3://${aws_s3_bucket.builder.id}/artifacts/${local.artifacts.worker}/worker worker")
     )
     error_message = "Invalid provisioning script or missing artifacts."
+  }
+}
+
+run "previous_default" {
+  command = apply
+  variables {
+    instance_type = "c8id.8xlarge"
+  }
+  assert {
+    condition = (
+      one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=2800%" &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 28 $memory_mib\" > /srv/blood/use-systemd")
+    )
+    error_message = "The 8xlarge worker must retain four 14 GiB slots and 28 vCPUs for builds."
   }
 }
 
@@ -136,9 +161,21 @@ run "larger_machine" {
     error_message = "Pinning one AZ must disable fallback while the lifetime remains configurable."
   }
   assert {
-    condition     = strcontains(yamldecode(local.bootstrap).runcmd[0], "echo 8 > /srv/blood/use-systemd")
-    error_message = "Large instance should have eight build slots."
+    condition = (
+      one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=5600%" &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"8 56 $memory_mib\" > /srv/blood/use-systemd")
+    )
+    error_message = "The 16xlarge worker must retain eight 14 GiB slots and 56 vCPUs for builds."
   }
+}
+
+run "unsupported_worker" {
+  command = plan
+  variables {
+    instance_type = "c8id.2xlarge"
+  }
+  expect_failures = [var.instance_type]
 }
 
 run "unavailable_zone" {
