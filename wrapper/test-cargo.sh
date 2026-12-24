@@ -41,10 +41,32 @@ mkdir -p .cargo target
 touch .cargo/credentials.toml target/private
 cargo --version
 "$CARGO_REAL" generate-lockfile --offline
-# A different compiler must fail before upload, or fall back locally in auto.
+# A failed second probe must not leave a usable toolchain marker. Check the
+# actual rustup lock throughout the probe/install/recheck sequence.
 mv "$sandbox/server/cargo/bin/rustup" "$sandbox/server/cargo/bin/real"
-printf '%s\n' '#!/bin/sh' 'echo mismatch' > "$sandbox/server/cargo/bin/rustup"
+cat > "$sandbox/server/cargo/bin/rustup" <<'EOF'
+#!/bin/sh
+set -eu
+if flock -n "$BLOOD_BOILER_ROOT/rustup.lock" true; then exit 99; fi
+echo "$1" >> "$BLOOD_BOILER_ROOT/probes"
+case "$1" in
+    run) exit 1 ;;
+    toolchain) exit 0 ;;
+    *) exit 2 ;;
+esac
+EOF
 chmod +x "$sandbox/server/cargo/bin/rustup"
+"$BLOOD_WORKER" reserve probe setup cargo
+code=0
+"$BLOOD_WORKER" rust probe setup 1.95.0 || code=$?
+test "$code" = 1
+test "$(cat "$sandbox/server/probes")" = "$(printf 'run\ntoolchain\nrun')"
+test ! -e "$sandbox/server/jobs/setup/rust"
+"$BLOOD_WORKER" release probe setup
+rm -rf -- "$sandbox/server/workspaces/probe"
+
+# A different compiler must fail before upload, or fall back locally in auto.
+printf '%s\n' '#!/bin/sh' 'echo mismatch' > "$sandbox/server/cargo/bin/rustup"
 if cargo check --locked; then exit 1; fi
 if BOILER_REMOTE=auto cargo clean; then exit 1; fi
 test -f target/private
@@ -59,7 +81,38 @@ rm .cargo/config.toml
 echo Cargo.lock > .gitignore
 if cargo check --locked; then exit 1; fi
 rm .gitignore
-cargo check --workspace --locked
+# Reproduce a checkpoint holding the cache lock after its idle check.
+# Wait for the worker to block in flock, independent of compiler speed.
+exec 9>"$sandbox/server/cache.lock"
+flock -x 9
+cargo check --workspace --locked 9>&- &
+build=$!
+inode=$(stat -c %i "$sandbox/server/cache.lock")
+tries=0
+until grep -Eq -- "-> FLOCK +ADVISORY +READ +[0-9]+ +[^ ]+:$inode " /proc/locks; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 300 ] || ! kill -0 "$build" 2>/dev/null; then
+        echo 'worker did not block on cache.lock' >&2
+        exit 1
+    fi
+    sleep 0.05
+done
+test ! -e "$sandbox/server/dirty"
+exec 9>&-
+wait "$build"
+test -f "$sandbox/server/dirty"
+
+# A remote exit 75 is a result, even in auto mode. Local replay would
+# incorrectly turn this failure into a successful check.
+cat > "$sandbox/exit75" <<'EOF'
+#!/bin/sh
+if [ "$1" = run ]; then exit 75; fi
+exec "$(dirname "$0")/worker" "$@"
+EOF
+chmod +x "$sandbox/exit75"
+code=0
+BOILER_REMOTE=auto BLOOD_WORKER="$sandbox/exit75" cargo check --locked || code=$?
+test "$code" = 75
 set -- "$sandbox"/server/workspaces/*
 test -f "$1/src/app/src/main.rs"
 test ! -e "$1/src/.cargo/credentials.toml"
@@ -94,7 +147,9 @@ grep -q 'failure probe' "$sandbox/errors"
 test "$(../target/debug/probe ok)" = "after ok $PWD"
 test -z "$(ls -A "$sandbox/server/jobs")"
 test -f "$sandbox/server/dirty"
+rm "$sandbox/server/dirty"
 cargo clean
+test ! -e "$sandbox/server/dirty"
 test ! -e "$1/target"
 test -x ../target/debug/probe
 echo 'Cargo loopback passed'

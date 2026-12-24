@@ -1,0 +1,111 @@
+namespace wrapper;
+
+// Start after selecting a remote target. A submitted command may have executed
+// even when the wrapper never receives its exit status.
+@derive(Copy, Eq, Hash)
+priv enum Stage { Preflight, Submitted, Fetch, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct Route {
+    priv automatic: bool,
+    priv clean: bool,
+    priv stage: Stage = .Preflight,
+    priv submitted: bool = false,
+    priv local: bool = false,
+}
+
+@derive(Copy)
+priv struct Routing { priv forget_submission: bool }
+
+impl verify.Named<str> for Routing {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<Route, str> for Routing {
+    fn init(_m: Self, mut out: Vec<Route>) {
+        for automatic in [true, false] {
+            for clean in [true, false] { out.push(Route { automatic, clean }) }
+        }
+    }
+    fn actions(_m: Self, s: Route, mut out: Vec<str>) {
+        if s.stage is .Done { return }
+        out.push("error 75")
+        out.push("interrupted")
+        match s.stage {
+            .Preflight => out.push("submit"),
+            .Submitted => { out.push("exit 75"); out.push("success") },
+            .Fetch => out.push("downloaded"),
+            .Done => {},
+        }
+    }
+    fn step(m: Self, s: Route, a: str) -> Option<Route> {
+        let n = s
+        n.stage = .Done
+        if a == "submit" {
+            n.submitted = true
+            n.stage = .Submitted
+        } else if a == "success" && !s.clean {
+            n.stage = .Fetch
+        } else if a == "error 75" || a == "interrupted" {
+            let mode = if s.automatic { "auto" } else { "always" }
+            let code = if a == "error 75" { 75u8 } else { 130u8 }
+            n.local = may_fallback(mode, s.clean, s.submitted && !m.forget_submission, code)
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Route, mut broken: Vec<verify.FailureId>) {
+        if s.local && (s.clean || !s.automatic || s.submitted) {
+            broken.push(verify.FailureId.invariant("routing", .Custom("unsafe local fallback")))
+        }
+    }
+}
+
+test "automatic preflight fallback never replays submitted work or cleans locally" {
+    let spec = verify.spec<Routing, Route, str>(Routing { forget_submission: false })
+    let graph = spec.explore(.{ name: "remote routing", deadlock: false })
+    let fallback = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.local { fallback = true }
+    }
+    assert fallback
+    let race = verify.spec<Routing, Route, str>(Routing { forget_submission: true })
+    verify.assert_all_break([
+        verify.breaks("retry after submit", race.try_explore(.{ name: "replay", deadlock: false }).verdict,
+            op: .Some("routing"), kind: .Some(.Custom("unsafe local fallback"))),
+    ])
+}
+
+test "cargo run keeps arbitrary program arguments on the client" {
+    verify.property(seed: 517, trials: 256) { mut t =>
+        let tail = t.vec<str>(6) { mut t => t.utf8(32) }
+        let args: Vec<str> = ["run", "--bin", "app", "--"]
+        for a in tail { args.push(a.clone()) }
+        let .Some(p) = cargo_plan(args) else { return false }
+        p.args == ["build", "--bin", "app"] && p.program == .Some(tail)
+    }
+}
+
+test "path redirects and unsupported settings stay out of remote requests" {
+    verify.property(seed: 518, trials: 256) { mut t =>
+        let name = t.ascii(32)
+        let value = t.ascii(16)
+        let jobs = t.pick(16)
+        cargo_plan(["build", "--manifest-path=$name/../Cargo.toml"]) is .None &&
+            cargo_plan(["clean", "--profile=$name/other"]) is .None &&
+            !valid_setting("CARGO_TARGET_DIR=$value") && !valid_setting("RUSTFLAGS=$value") &&
+            valid_setting("CARGO_BUILD_JOBS=$jobs") == (jobs >= 1 && jobs <= 7)
+    }
+}
+
+test "Cargo artifact paths must match the assigned directory and target" {
+    verify.property(seed: 519, trials: 192) { mut t =>
+        let name = "app${t.pick(100)}"
+        let valid = t.bool()
+        let path = if valid { "/target/debug/$name" } else { "/target/debug/../${t.ascii(20)}/$name" }
+        let artifact = CargoMessage { reason: "compiler-artifact", target: .Some(CargoTarget { name: name.clone(), kind: ["bin"] }),
+            executable: .Some(path), success: .None }
+        let messages = "${std.json.encode(artifact)}\n{\"reason\":\"build-finished\",\"success\":true}\n"
+        let names = binary_names(messages, "/target/debug") ?? []
+        if valid { names == [name] } else { names.is_empty() }
+    }
+}

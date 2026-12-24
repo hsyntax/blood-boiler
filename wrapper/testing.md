@@ -5,7 +5,7 @@ The fixtures override the worker executable with `BLOOD_WORKER` and the storage 
 
 ## Cargo loopback test
 
-Run `./wrapper/test-cargo.sh` from the repository root on Linux x86-64 with a stable, numbered Rust toolchain and Clippy installed via rustup. It builds both ends and tests a temporary dependency-free workspace using the local rustup proxies. It covers workspace and package selection, features, filtered tests, Clippy, remote clean, custom profiles, multiple executables, local program arguments, incremental rebuilds with old timestamps, and failure handling. No AWS credentials or deployed worker are required.
+Run `./wrapper/test-cargo.sh` from the repository root on Linux x86-64 with a stable, numbered Rust toolchain and Clippy installed via rustup. The script needs `flock` and a readable `/proc/locks`. It builds both ends and tests a temporary dependency-free workspace using the local rustup proxies. It covers workspace and package selection, features, filtered tests, Clippy, remote clean, custom profiles, multiple executables, local program arguments, and incremental rebuilds with old timestamps. It also checks the rustup lock during a failed installation, blocks a build behind a checkpoint lock, and verifies that a remote exit code of 75 reaches the caller. No AWS credentials or deployed worker are required.
 
 ## Rust cache benchmark
 

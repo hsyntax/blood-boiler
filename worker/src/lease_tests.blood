@@ -1,0 +1,167 @@
+namespace worker;
+
+// Two job IDs compete for the same worktree. A third has its own worktree
+// and competes for the last free slot. Operations under gate/lock are atomic.
+@derive(Copy, Eq, Hash)
+priv enum Phase { Free, Upload, Queued, Running, Fetch, Expired, Stopping }
+
+@derive(Copy, Eq, Hash)
+priv struct Workspace {
+    priv owner: u64 = 0,
+    priv phase: Phase = .Free,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Host {
+    priv left: Workspace = Workspace {},
+    priv right: Workspace = Workspace {},
+    priv retiring: bool = false,
+    priv draining: bool = false,
+    priv drained: bool = false,
+    priv fault: bool = false,
+    priv wrong_owner: bool = false,
+}
+
+priv fn slot(w: Workspace) -> bool { w.phase is .Running || w.phase is .Stopping }
+priv fn stale(w: Workspace) -> bool { w.phase is .Expired || w.phase is .Stopping }
+
+@derive(Copy)
+priv struct Scheduler { priv ignore_slot: bool = false, priv ignore_owner: bool = false }
+
+@derive(Eq, Hash)
+priv struct Action { priv verb: str, priv job: u64 = 0 }
+
+impl verify.Named<Action> for Scheduler {
+    fn action_name(_m: Self, a: Action) -> str { "${a.verb} ${a.job}" }
+}
+
+impl verify.Model<Host, Action> for Scheduler {
+    fn init(_m: Self, mut out: Vec<Host>) { out.push(Host {}) }
+    fn actions(_m: Self, s: Host, mut out: Vec<Action>) {
+        out.push(Action { verb: "idle" })
+        if s.drained { return }
+        out.push(Action { verb: "retire" })
+        out.push(Action { verb: "drain" })
+        for job in 1..4 {
+            for verb in ["reserve", "renew", "run", "schedule", "finish", "release", "cancel", "expire", "reap"] {
+                out.push(Action { verb: verb.clone(), job })
+            }
+        }
+    }
+    fn step(m: Self, s: Host, a: Action) -> Option<Host> {
+        let n = s
+        if a.verb == "idle" { return .Some(n) }
+        if a.verb == "retire" { n.retiring = true; return .Some(n) }
+        if a.verb == "drain" {
+            n.draining = true
+            n.drained = drain_decision(s.left.owner != 0 || s.right.owner != 0) is .Drain
+            return .Some(n)
+        }
+        let left = a.job != 3
+        let w = if left { s.left } else { s.right }
+        let other = if left { s.right } else { s.left }
+        if a.verb == "reserve" {
+            if !accepting(s.draining, s.retiring) || w.owner != 0 { return .None }
+            n.fault = s.draining || s.retiring
+            w = Workspace { owner: a.job, phase: .Upload }
+        } else {
+            if w.owner == 0 || (w.owner != a.job && !m.ignore_owner) { return .None }
+            n.wrong_owner = w.owner != a.job
+            match a.verb {
+                "renew" => {
+                    // Live renewals extend the deadline without changing this
+                    // abstraction. Expiry and cancellation are irreversible.
+                    if stale(w) { return .None }
+                },
+                "run" => {
+                    let started = slot(w) || w.phase is .Fetch || w.phase is .Queued
+                    if !can_start(s.draining, stale(w), started) { return .None }
+                    n.fault = !(w.phase is .Upload) || s.draining
+                    w.phase = .Queued
+                },
+                "schedule" => {
+                    if !(w.phase is .Queued) || (slot(other) && !m.ignore_slot) { return .None }
+                    w.phase = .Running
+                },
+                "finish" => {
+                    if !(w.phase is .Running) { return .None }
+                    w.phase = .Fetch
+                },
+                "cancel" | "expire" => {
+                    if stale(w) { return .None }
+                    w.phase = if slot(w) { .Stopping } else { .Expired }
+                },
+                "reap" => {
+                    if !stale(w) { return .None }
+                    // stop_scope confirms exit before clear removes the lease.
+                    w = Workspace {}
+                },
+                "release" => {
+                    if slot(w) || w.phase is .Queued { return .None }
+                    w = Workspace {}
+                },
+                _ => return .None,
+            }
+        }
+        if left { n.left = w } else { n.right = w }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Host, mut broken: Vec<verify.FailureId>) {
+        if s.wrong_owner {
+            broken.push(verify.FailureId.invariant("lease", .Custom("stale job accepted")))
+        }
+        if s.fault || s.drained && (s.left.owner != 0 || s.right.owner != 0) {
+            broken.push(verify.FailureId.invariant("lease", .Custom("invalid admission or drain")))
+        }
+        if slot(s.left) && slot(s.right) {
+            broken.push(verify.FailureId.invariant("scheduler", .Custom("slot overcommitted")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Condition { Fenced, Drained }
+@derive(Copy, Eq, Hash)
+priv enum Progress { Expire, Reap, Drain }
+
+impl verify.Temporal<Host, Action, Condition, Progress> for Scheduler {
+    fn law(_m: Self, a: Action) -> Option<Progress> {
+        match a.verb {
+            "expire" => .Some(.Expire),
+            "reap" => .Some(.Reap),
+            "drain" => .Some(.Drain),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, p: Progress) -> u8 {
+        match p { .Expire => 0, .Reap => 1, .Drain => 2 }
+    }
+    fn holds(_m: Self, p: Condition, s: Host) -> bool {
+        match p { .Fenced => s.retiring || s.draining, .Drained => s.drained }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Condition>>, mut fair: Vec<verify.Fairness<Progress>>) {
+        props.push(.LeadsTo { trigger: .Fenced, response: .Drained })
+        // After admission closes assume no indefinite renewal, eventual scope
+        // termination and successful controller replies to repeated heartbeats.
+        for law in [Progress.Expire, Progress.Reap, Progress.Drain] { fair.push(.Weak { law }) }
+    }
+}
+
+test "fenced workers drain under fair cleanup without overlapping slots" {
+    let spec = verify.spec<Scheduler, Host, Action>(Scheduler {})
+    let graph = spec.explore(.{ name: "worker" })
+    let contended = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.left.phase is .Stopping && s.right.phase is .Queued { contended = true }
+    }
+    assert contended
+    spec.liveness(graph, .{ name: "worker drain" })
+    let broken = verify.spec<Scheduler, Host, Action>(Scheduler { ignore_slot: true })
+    let stale_job = verify.spec<Scheduler, Host, Action>(Scheduler { ignore_owner: true })
+    verify.assert_all_break([
+        verify.breaks("ignore job ID", stale_job.try_explore(.{ name: "stale lease" }).verdict,
+            op: .Some("lease"), kind: .Some(.Custom("stale job accepted"))),
+        verify.breaks("ignore busy slot", broken.try_explore(.{ name: "unbounded scheduling" }).verdict,
+            op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),
+    ])
+}

@@ -31,6 +31,10 @@ priv fn invoke(root: str, report: Report) -> str
 @derive(Copy)
 priv enum Beat { Continue, Retry, Drain }
 
+priv fn drain_decision(active: bool) -> Beat {
+    if active { .Continue } else { .Drain }
+}
+
 /// Serialize the idle report with admission. Once a drain is acknowledged no new
 /// upload may change the snapshot while the cache process is publishing it.
 priv fn heartbeat(root: str, instance: str, host: str) -> Beat
@@ -44,7 +48,7 @@ priv fn heartbeat(root: str, instance: str, host: str) -> Beat
     if state == "retiring" { std.sys.write_text("$root/retiring", "1")?; return .Continue }
     if state != "draining" { return .Continue }
     std.sys.write_text("$root/draining", "1")?
-    if active { .Continue } else { .Drain }
+    drain_decision(active)
 }
 
 /// Equal jitter, 500–999 ms on the first failure, capped at 30 seconds.

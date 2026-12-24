@@ -49,7 +49,7 @@ The shim syncs changes, including uncommitted edits and non-ignored untracked fi
 ## Guides
 
 - [Build Blood from source](wrapper/README.md#build-blood-from-source) · [Uninstall the shim](wrapper/README.md#uninstall)
-- [Test locally without AWS](packaging/README.md#try-it-locally) · [Verify a deployment](packaging/README.md#verify-a-deployment)
+- [Test locally without AWS](packaging/README.md#try-it-locally) · [Model verification](docs/verification.md) · [Verify a deployment](packaging/README.md#verify-a-deployment)
 - [Worker lifecycle](docs/worker.md) · [Concurrent builds](docs/worker.md#concurrency-and-storage) · [S3 caches](docs/worker.md#s3-snapshots)
 - [Terraform state](infra/README.md#terraform-state) · [Troubleshooting and cleanup](infra/README.md#operation-and-cleanup)
 

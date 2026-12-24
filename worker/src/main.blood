@@ -106,6 +106,11 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
     defer std.sys.Fs.close_quiet(move cache)
     std.sys.Fs.lock(cache, .Shared)?
     if std.sys.Fs.exists("$job/cancel")? { return 130 }
+    // A checkpoint can pass its idle check before admission. Mark under the
+    // shared lock so it cannot rotate, pack and clear before this build writes.
+    if r.toolchain != "cargo" || r.args[0] != "clean" {
+        std.sys.write_text("$root/dirty", "1")?
+    }
     if std.sys.Fs.exists("$root/use-systemd")? {
         let scoped = manager("systemd-run")?
         // Keep cache and job locks in the scope if SSH takes the launcher down.
@@ -145,9 +150,6 @@ priv fn schedule(root: str, ws: str, id: str) -> u8
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
-                if r.toolchain == "blood" || r.toolchain == "cargo" && !r.args.is_empty() && r.args[0] != "clean" {
-                    std.sys.write_text("$root/dirty", "1")?
-                }
                 return build(root, ws, id, r, slots * 7)?
             }
         }
@@ -173,6 +175,14 @@ priv fn occupied(root: str, ws: str) -> bool
     if !expired("$root/jobs/$id")? { return true }
     clear(root, ws, id)?
     false
+}
+
+priv fn accepting(draining: bool, retiring: bool) -> bool {
+    !draining && !retiring
+}
+
+priv fn can_start(draining: bool, stale: bool, started: bool) -> bool {
+    !draining && !stale && !started
 }
 
 priv fn dispatch(root: str, action: str, job_id: Job) -> u8
@@ -203,7 +213,7 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move gate)
         if !take_lock(gate)? { return 75 }
-        if std.sys.Fs.exists("$root/draining")? || std.sys.Fs.exists("$root/retiring")? { return 75 }
+        if !accepting(std.sys.Fs.exists("$root/draining")?, std.sys.Fs.exists("$root/retiring")?) { return 75 }
         if occupied(root, ws)? { return 75 }
         std.sys.Fs.make_dir_all("$ws/src")?
         std.sys.Fs.make_dir_all("$root/jobs")?
@@ -227,8 +237,7 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         clear(root, ws, id)?
         return 0
     }
-    if std.sys.Fs.exists("$root/draining")? || expired(job)? { return 2 }
-    if std.sys.Fs.exists("$job/started")? { return 2 }
+    if !can_start(std.sys.Fs.exists("$root/draining")?, expired(job)?, std.sys.Fs.exists("$job/started")?) { return 2 }
     if action == "rust" { return prepare_rust(root, job, std.sys.Env.arg(3) ?? "", std.sys.Env.arg(4) == .Some("clippy"))? }
     if action != "run" { return 2 }
     std.sys.write_text("$job/started", "1")?

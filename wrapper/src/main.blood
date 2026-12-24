@@ -128,6 +128,12 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     s
 }
 
+// Status 75 is retryable only during preflight. Once SSH can have sent
+// "run", even a lost reply or a fetch failure must not replay the build.
+priv fn may_fallback(mode: str, clean: bool, submitted: bool, code: u8) -> bool {
+    mode == "auto" && !clean && !submitted && code == 75
+}
+
 priv fn run(cargo: bool, args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals }
     fails { std.sys.IoError, Problem }
@@ -155,7 +161,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     }
 
     // A failed remote clean must never delete local artifacts as a fallback.
-    let fallback = mode == "auto" && !clean
+    let fallback = may_fallback(mode, clean, false, 75)
     let cwd = std.path.resolve(".")?
     let root = try { if cargo { cargo_project(cwd, mut p)? } else { project_root(cwd)? } } catch {
         Problem { message, .. } => {
@@ -199,12 +205,11 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
             fail std.sys.io(kind, problem)
         },
     }
-    // From this point a connection failure could mask an executed build.
-    // Never replay it on this machine.
     let request = Request { toolchain: if cargo { "cargo" } else { "blood" }, cargo_env: p.cargo_env.clone(), args: p.args.clone(), cwd: std.path.relative(root, cwd) }
-    let result = run_session(s, path, request, mut output, p, seed) catch {
+    let submitted = false
+    let result = run_session(s, path, request, mut output, p, seed, mut submitted) catch {
         Problem { message, code } => {
-            if fallback && code == 75 {
+            if may_fallback(mode, clean, submitted, code) {
                 return local(cargo, args, message)?
             }
             fail Problem { message, code }

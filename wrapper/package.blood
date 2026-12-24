@@ -2,4 +2,5 @@ Package {
     name: "wrapper"
     src: "src"
     entry: "wrapper.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

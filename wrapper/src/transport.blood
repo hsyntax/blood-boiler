@@ -300,7 +300,7 @@ priv fn sync_timing(manifest_ns: u64, upload_ns: u64, detailed: bool) -> str {
     "Source synced · $total (manifest $manifest ms, rsync $transfer_ms ms)"
 }
 
-priv fn run_session(s: Session, tmp: str, request: Request, mut output: str, p: Plan, seed: str) -> u8
+priv fn run_session(s: Session, tmp: str, request: Request, mut output: str, p: Plan, seed: str, mut submitted: bool) -> u8
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
@@ -341,6 +341,7 @@ priv fn run_session(s: Session, tmp: str, request: Request, mut output: str, p: 
     }
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
     let binaries = cargo && request.args[0] == "build"
+    submitted = true
     let result = supervised(s, watch, mut pulse, std.sys.argv_command(command), binaries || p.program is .Some)?
     let code = status(result.status)
     if !cargo && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }

@@ -10,14 +10,13 @@ Use Linux x86-64, Blood 0.0.21 with the sealed standard library, Clang 16+, GNU 
 
 The [offline integration test](../wrapper/testing.md#offline-integration-test) exercises transfer, compilation, download and local execution with a loopback transport. It does not require a cloud account.
 
-Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler. The controller uses Blood's `verify` package as a test-only dependency. Its [lease model](../controller/src/model_tests.blood) explores the production transition function across a finite set of clock values, delayed events, failed launches and interrupted termination. The model assumes serialized decisions. Real AWS and Tailscale calls still need a deployment test.
+Each component is a standalone Blood workspace. From the checkout root, run the tests with the real compiler. All four suites use Blood's test-only `verify` package. See [build protocol verification](../docs/verification.md) for the checked properties, failure scenarios and assumptions.
 
 ```sh
 (
   export BLOOD_REMOTE=never
-  (cd controller && blood pkg fetch) || exit 1
   for component in controller worker cache wrapper; do
-    (cd "$component" && blood test src/ && blood check src/ && blood lint src/) || exit 1
+    (cd "$component" && blood pkg fetch && blood test src/ && blood check src/ && blood lint src/) || exit 1
   done
 )
 ```
@@ -28,7 +27,9 @@ Build on Linux x86-64 with glibc 2.39 or earlier, such as Ubuntu 24.04. The pack
 
 ```sh
 export BLOOD_REAL="$HOME/.blood/bin/blood"
-(cd controller && "$BLOOD_REAL" pkg fetch)
+for component in controller worker cache wrapper; do
+  (cd "$component" && "$BLOOD_REAL" pkg fetch) || exit 1
+done
 (cd packaging && BLOOD_REMOTE=never "$BLOOD_REAL" run packaging.main)
 ```
 

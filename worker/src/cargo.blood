@@ -40,6 +40,22 @@ priv fn clean_args(args: Vec<str>) -> bool {
     !value
 }
 
+@derive(Copy, Eq, Hash)
+priv enum RustStep { Probe, Install, Recheck, Which, Add, Ready, Failed }
+
+priv fn rust_next(step: RustStep, ok: bool, clippy: bool) -> RustStep {
+    match step {
+        .Probe | .Recheck => {
+            if !ok { return if step is .Probe { .Install } else { .Failed } }
+            if clippy { .Which } else { .Ready }
+        },
+        .Install => if ok { .Recheck } else { .Failed },
+        .Which => if ok { .Ready } else { .Add },
+        .Add => if ok { .Ready } else { .Failed },
+        .Ready | .Failed => step,
+    }
+}
+
 /// Resolve a stable release or a rustup channel. The client compares the complete rustc
 /// identity before uploading the checkout. Serialize first-use downloads.
 priv fn prepare_rust(root: str, job: str, version: str, clippy: bool) -> u8
@@ -50,31 +66,42 @@ priv fn prepare_rust(root: str, job: str, version: str, clippy: bool) -> u8
     let guard = std.sys.Fs.open("$root/rustup.lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move guard)
     std.sys.Fs.lock(guard, .Exclusive)?
-    let probe = std.sys.argv_command(["env", home.clone(), tool.clone(), "run", version.clone(), "rustc", "-vV"])
-    probe.stdout = .Capture
-    std.sys.timeout(mut probe, 15_000_000_000)
-    let result = std.sys.Process.run_status(probe)?
-    if !(result.status is .Code { code: 0 }) {
-        let install = std.sys.argv_command(["env", home.clone(), tool.clone(), "toolchain", "install", version.clone(),
-            "--profile", "minimal", "--no-self-update"])
-        install.stderr = .Inherit
-        std.sys.timeout(mut install, 240_000_000_000)
-        if !(std.sys.Process.run_status(install)?.status is .Code { code: 0 }) { return 1 }
-        result = std.sys.Process.run_status(probe)?
-    }
-    if !(result.status is .Code { code: 0 }) { return 1 }
-    if clippy {
-        let which = std.sys.argv_command(["env", home.clone(), tool.clone(), "which", "--toolchain", version.clone(), "clippy-driver"])
-        if !(std.sys.Process.run_status(which)?.status is .Code { code: 0 }) {
-            let add = std.sys.argv_command(["env", home, tool, "component", "add", "--toolchain", version.clone(), "clippy"])
-            add.stderr = .Inherit
-            std.sys.timeout(mut add, 120_000_000_000)
-            if !(std.sys.Process.run_status(add)?.status is .Code { code: 0 }) { return 1 }
+    let step = RustStep.Probe
+    let identity = ""
+    loop {
+        let cmd = std.sys.argv_command(["env", home.clone(), tool.clone()])
+        match step {
+            .Probe | .Recheck => {
+                for a in ["run", version.clone(), "rustc", "-vV"] { std.sys.arg(mut cmd, a) }
+                cmd.stdout = .Capture
+                std.sys.timeout(mut cmd, 15_000_000_000)
+            },
+            .Install => {
+                for a in ["toolchain", "install", version.clone(), "--profile", "minimal", "--no-self-update"] {
+                    std.sys.arg(mut cmd, a)
+                }
+                cmd.stderr = .Inherit
+                std.sys.timeout(mut cmd, 240_000_000_000)
+            },
+            .Which => {
+                for a in ["which", "--toolchain", version.clone(), "clippy-driver"] { std.sys.arg(mut cmd, a) }
+            },
+            .Add => {
+                for a in ["component", "add", "--toolchain", version.clone(), "clippy"] { std.sys.arg(mut cmd, a) }
+                cmd.stderr = .Inherit
+                std.sys.timeout(mut cmd, 120_000_000_000)
+            },
+            .Ready => {
+                std.sys.write_text("$job/rust", version)?
+                std.sys.Stdio.write_out(identity)?
+                return 0
+            },
+            .Failed => return 1,
         }
+        let result = std.sys.Process.run_status(cmd)?
+        if step is .Probe || step is .Recheck { identity = result.stdout }
+        step = rust_next(step, result.status is .Code { code: 0 }, clippy)
     }
-    std.sys.write_text("$job/rust", version)?
-    std.sys.Stdio.write_out(result.stdout)?
-    0
 }
 
 priv fn cargo_command(root: str, ws: str, job: str, args: Vec<str>, settings: Vec<str>) -> std.sys.Command

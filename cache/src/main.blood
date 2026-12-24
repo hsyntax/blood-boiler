@@ -1,6 +1,6 @@
 namespace cache;
 
-@derive(std.Json)
+@derive(std.Json, Eq, Hash)
 priv struct Manifest {
     priv current: str,
     priv previous: str,
@@ -60,27 +60,35 @@ priv fn snapshot(root: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Pro
     pack("$root/cache", scratch)?
 }
 
+priv fn next_manifest(old: Manifest, good: str, sum: str) -> Option<Manifest> {
+    // Only a fresh prefix or a locally verified generation can be advanced.
+    // A killed or failed cold restore must not evict either usable snapshot.
+    if !old.current.is_empty() && (good.is_empty() || good != old.current && good != old.previous) {
+        return .None
+    }
+    let previous = if old.current == sum { old.previous.clone() }
+        else if old.current.is_empty() || good == sum { "" }
+        else { good.clone() }
+    .Some(Manifest { current: sum.clone(), previous })
+}
+
+priv fn obsolete(m: Manifest, prior: str) -> bool {
+    !prior.is_empty() && prior != m.current && prior != m.previous
+}
+
 priv fn save(prefix: str, root: str, scratch: str) needs { Bucket, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let sum = snapshot(root, scratch)?
     if sum.is_empty() { return }
     let old = load_manifest(prefix, scratch)?
     let good = std.sys.Fs.read_text("$root/restored") ?? ""
-    // Only a fresh prefix or a locally verified generation can be advanced.
-    // A killed or failed cold restore must not evict either usable snapshot.
-    if !old.current.is_empty() && (good.is_empty() || good != old.current && good != old.previous) {
-        fail std.sys.io(.Invalid, "preserving remote cache after unsuccessful restore")
-    }
-    let previous = if old.current == sum { old.previous.clone() }
-        else if old.current.is_empty() || good == sum { "" }
-        else { good.clone() }
+    let m = next_manifest(old, good, sum) ?? fail std.sys.io(.Invalid, "preserving remote cache after unsuccessful restore")
     // Re-upload even identical bytes to renew the lifecycle expiry of the blob.
     Bucket.copy("$scratch/data", "$prefix/$sum.tar.zst")?
-    let m = Manifest { current: sum.clone(), previous }
     std.sys.write_text("$scratch/latest.json", std.json.encode(m))?
     Bucket.copy("$scratch/latest.json", "$prefix/latest.json")?
     std.sys.write_text("$root/restored", sum)?
     for prior in [old.current.clone(), old.previous.clone()] {
-        if !prior.is_empty() && prior != sum && prior != m.previous {
+        if obsolete(m, prior) {
             Bucket.remove("$prefix/$prior.tar.zst")?
         }
     }
