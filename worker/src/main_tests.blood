@@ -1,5 +1,40 @@
 namespace worker;
 
+test "local and legacy builds retain their original slot and job limits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        let local = build_limits("/root")?
+        assert local.mode is .Local && local.slots == 4 && local.pool == 28
+        for slots in [4u64, 8] {
+            std.sys.write_text("/root/use-systemd", "$slots\n")?
+            let limits = build_limits("/root")?
+            assert limits.mode is .Legacy && limits.slots == slots
+            assert limits.pool == slots * 7 && limits.memory_mib == 14336
+        }
+    }
+}
+
+test "cloud-init supplies the shared jobserver budget and per-slot memory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/root/use-systemd", "4 15 7491\n")?
+        let limits = build_limits("/root")?
+        assert limits.mode is .Shared && limits.slots == 4
+        assert limits.pool == 15 && limits.memory_mib == 7491
+        for slots in [4u64, 8] {
+            std.sys.write_text("/root/use-systemd", "$slots ${slots * 7} 14336\n")?
+            let larger = build_limits("/root")?
+            assert larger.mode is .Shared && larger.slots == slots
+            assert larger.pool == slots * 7 && larger.memory_mib == 14336
+        }
+        for bad in ["", "5", "4 15", "4 15 7500 extra", "4 0 7500", "4 29 7500", "4 15 0",
+            "4 15 14337", "4 15 7500M", "4 15 18446744073709551616"] {
+            std.sys.write_text("/root/use-systemd", bad)?
+            assert (try build_limits("/root")).is_err()
+        }
+    }
+}
+
 test "failed heartbeats back off with jitter, saturate, then reset on success" {
     let failures = 0u64
     for base in [500i64, 1000, 2000, 4000, 8000, 15000, 15000] {
@@ -138,6 +173,7 @@ test "only prepared Cargo builds and supported verbs are dispatched" {
         assert (try cargo_command(root, "/workspace", root, ["build"], [])).is_err()
         std.sys.write_text("$root/rust", "1.95.0")?
         let cmd = cargo_command(root, "/workspace", root, ["build", "--release"], [])?
+        assert cmd.args.contains("CARGO_BUILD_JOBS=7")
         assert cmd.args.contains("CARGO_TARGET_DIR=/workspace/target")
         assert cmd.args.contains("CARGO_HOME=$root/cargo")
         assert cmd.args.contains("--message-format=json-render-diagnostics")
