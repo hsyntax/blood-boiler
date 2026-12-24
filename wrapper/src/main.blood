@@ -146,7 +146,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals }
     fails { std.sys.IoError, Problem }
 {
-    let mode = std.sys.Env.var("BOILER_REMOTE") ?? (std.sys.Env.var("BLOOD_REMOTE") ?? "auto")
+    let mode = std.sys.Env.var("BOILER_REMOTE") ?? "auto"
     if mode != "always" && mode != "never" && mode != "auto" {
         fail Problem { message: "remote mode must be auto, always or never" }
     }

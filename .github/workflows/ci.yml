@@ -22,7 +22,7 @@ jobs:
       matrix:
         component: [controller, worker, cache, wrapper]
     env:
-      BLOOD_REMOTE: never
+      BOILER_REMOTE: never
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

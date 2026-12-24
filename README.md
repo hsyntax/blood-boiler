@@ -40,7 +40,7 @@ The shim syncs changes, including uncommitted edits and non-ignored untracked fi
 | `always` | Require a worker or fail. |
 | `never` | Use the local compiler. |
 
-`BLOOD_REMOTE` applies only when `BOILER_REMOTE` is unset. Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) stay local in every mode. The shim never replays a submitted job locally.
+Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) stay local in every mode. The shim never replays a submitted job locally.
 
 ## Guides
 

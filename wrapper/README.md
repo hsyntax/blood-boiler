@@ -46,7 +46,7 @@ To verify the worker, run `BOILER_REMOTE=always blood check` in a trusted Blood 
 
 ## Operation
 
-Both clients use `BOILER_REMOTE`, falling back to `BLOOD_REMOTE` and then `auto`.
+Blood and Cargo use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
 
 | Example | What happens |
 | --- | --- |
