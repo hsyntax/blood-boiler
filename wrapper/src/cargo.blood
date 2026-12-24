@@ -27,15 +27,17 @@ priv fn cargo_settings() -> bool needs { std.sys.Env } {
     false
 }
 
-priv fn cargo_environment() -> Vec<str> needs { std.sys.Env } fails { Problem } {
+priv fn cargo_environment(jobs: Option<str> = .None) -> Vec<str> needs { std.sys.Env } fails { Problem } {
     let settings: Vec<str> = []
     for name in ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUST_BACKTRACE", "RUST_TEST_THREADS",
             "CARGO_TERM_COLOR", "BOILER_CACHE_STATS"] {
+        if name == "CARGO_BUILD_JOBS" && jobs is .Some { continue }
         let .Some(value) = std.sys.Env.var(name) else { continue }
         let setting = "$name=$value"
         if !valid_setting(setting) { fail Problem { message: "unsupported value for $name" } }
         settings.push(setting)
     }
+    if jobs is .Some(count) { settings.push("CARGO_BUILD_JOBS=$count") }
     settings
 }
 
@@ -108,7 +110,7 @@ priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
     let flags: Vec<str> = ["--release", "-r", "--locked", "--all-features", "--no-default-features",
         "-v", "-vv", "--verbose", "-q", "--quiet", "--keep-going"]
     let values: Vec<str> = ["-p", "--package", "-F", "--features", "--bin", "--color", "--profile",
-        "--manifest-path", "--jobs", "-j"]
+        "--manifest-path"]
     let targets: Vec<str> = ["--all-targets", "--tests", "--benches", "--examples"]
     let filter = false
     while i < args.len() {
@@ -123,12 +125,24 @@ priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
             for j in i..args.len() { p.args.push(args[j].clone()) }
             break
         }
-        p.args.push(a.clone())
         let key = a.split("=")[0].clone()
-        if a.len() == 3 && a.starts_with("-j") && a.byte(2) >= '1' && a.byte(2) <= '7' {
+        // Cargo command-line flags override its environment. Send one job
+        // setting so no flag can override the worker's per-run CPU ceiling.
+        if key == "--jobs" || a.starts_with("-j") {
+            if p.cargo_jobs is .Some { return .None }
+            let count = if a == "--jobs" || a == "-j" {
+                i += 1
+                if i == args.len() { return .None }
+                args[i].clone()
+            } else if a.starts_with("-j") && !a.starts_with("-j=") {
+                a[2..a.len()].clone()
+            } else { a[key.len() + 1..a.len()].clone() }
+            if !valid_setting("CARGO_BUILD_JOBS=$count") { return .None }
+            p.cargo_jobs = .Some(count)
             i += 1
             continue
         }
+        p.args.push(a.clone())
         if values.contains(key) || (!run && key == "--exclude") ||
                 (inspect && (key == "--test" || key == "--example" || key == "--bench")) {
             if key == a {
@@ -137,9 +151,7 @@ priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
                 p.args.push(args[i].clone())
             }
             let value = if key == a { args[i].clone() } else { a[key.len() + 1..a.len()].clone() }
-            if key == "--jobs" || key == "-j" {
-                if !valid_setting("CARGO_BUILD_JOBS=$value") { return .None }
-            } else if key == "--profile" {
+            if key == "--profile" {
                 if !cargo_name(value) { return .None }
                 p.profile = value.clone()
             } else if key == "--manifest-path" {
@@ -247,7 +259,7 @@ priv fn rust_channel(sysroot: str) -> Option<str> {
 
 priv fn cargo_project(cwd: str, mut p: Plan) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
-    p.cargo_env = cargo_environment()?
+    p.cargo_env = cargo_environment(p.cargo_jobs)?
     let cargo = real_cargo()?
     let dir = std.path.parent(cargo) ?? fail Problem { message: "missing cargo directory" }
     let compiler = std.sys.command("$dir/rustc")

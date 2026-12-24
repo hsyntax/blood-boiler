@@ -7,6 +7,8 @@ priv layer CaptureScope: std.sys.Process needs { std.sys.Fs } {
         let result = std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
         if cmd.program == "id" {
             result.stdout = "1000\n"
+        } else if cmd.program == "env" && cmd.args.contains("systemctl") && cmd.args.contains("boiler.slice") {
+            result.stdout = read("${cmd.cwd}/quota")?
         } else if cmd.program == "env" && cmd.args.contains("systemd-run") {
             std.sys.write_text("${cmd.cwd}/launch", std.json.encode(cmd.args))?
         } else { fail std.sys.io(.Invalid, cmd.program) }
@@ -26,33 +28,39 @@ priv struct Machine {
     priv total_mib: u64,
 }
 
-// The slice and machine capacity come from the deployment, independently of
-// the marker the worker consumes. Only the smallest profile sizes RAM at boot.
-priv fn fits_machine(m: Machine, limits: BuildLimits) -> bool {
-    let slots = if m.cpus == 64 { 8u64 } else { 4u64 }
-    let used = limits.memory_mib * limits.slots
-    limits.mode is .Shared && limits.slots == slots &&
-        limits.pool == m.slice && m.slice == std.num.min(m.cpus - 1, slots * 7) &&
-        used + 1536 <= m.total_mib &&
-        (if m.cpus == 16 { m.total_mib - used - 1536 < slots } else { limits.memory_mib == 14336 })
+priv fn mock_host(proc: str, cpus: u64, total_mib: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(proc)?
+    let stat = "cpu  1 2 3\n"
+    for i in 0..cpus { stat.push("cpu$i 1 2 3\n") }
+    std.sys.write_text("$proc/stat", stat)?
+    std.sys.write_text("$proc/meminfo", "MemTotal:       ${total_mib * 1024 + 1023} kB\nMemFree: 1234 kB\n")?
 }
 
-priv fn check_launch(m: Machine, marker: str, tool: str)
+priv fn check_launch(m: Machine, marker: str, tool: str, wrong_quota: str = "")
     needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts }
     fails { std.sys.IoError } {
     let t = std.r#test.TempDir.with_prefix("boiler-profile")?
     defer std.r#test.TempDir.close_quiet(move t)
     let root = t.path()
     std.sys.write_text("$root/use-systemd", marker)?
-    let limits = build_limits(root)?
-    assert fits_machine(m, limits)
+    mock_host("$root/proc", m.cpus, m.total_mib)?
+    std.sys.write_text("$root/quota", if wrong_quota.is_empty() { "${m.slice}s\n" } else { wrong_quota.clone() })?
     let job = Job { workspace: "ws", id: "probe" }
-    provide { CaptureScope } {
+    let limits = provide { std.sys.Env.Test, CaptureScope } {
+        std.sys.Env.Test.set("BLOOD_BOILER_PROC", "$root/proc")
+        let limits = build_limits(root)?
+        assert limits.pool == m.slice
         assert dispatch(root, "reserve", job)? == 0
         let req = Request { toolchain: tool.clone(), args: ["build"], cwd: "." }
         std.sys.write_text("$root/jobs/probe/request.json", std.json.encode(req))?
         std.sys.write_text("$root/jobs/probe/rust", "1.95.0")?
+        if !wrong_quota.is_empty() {
+            assert (try dispatch(root, "run", job)).is_err()
+            assert !std.sys.Fs.exists("$root/slot-0")?
+            return
+        }
         assert dispatch(root, "run", job)? == 0
+        limits
     }
     let args = std.json.decode<Vec<str>>(read("$root/workspaces/ws/src/launch")?) ?? fail std.sys.io(.Invalid, "launch")
     let split = args.len()
@@ -80,13 +88,39 @@ test "both compilers launch within the shared CPU and memory budgets of each pro
     }
 }
 
-test "well-formed but mismatched worker profiles violate the host budget" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/root")?
+test "unlimited and mismatched parent quotas fail before slot admission" {
+    provide { std.sys.Host, std.os.Libc } {
         let m = Machine { cpus: 16, slice: 15, total_mib: 31549 }
-        for marker in ["4", "4 28 7503", "4 15 7504", "8 15 3751", "4 15 14336"] {
-            std.sys.write_text("/root/use-systemd", marker)?
-            assert !fits_machine(m, build_limits("/root")?)
+        for wrong in ["infinity", "28s", "7s"] {
+            check_launch(m, "4 15 7503", "cargo", wrong)?
         }
+    }
+}
+
+test "deployed workers reject incompatible markers, missing memory and unsupported CPUs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let root = "/srv/blood"
+        std.sys.Fs.make_dir_all(root)?
+        mock_host("/proc", 16, 31549)?
+        // The integration fixture must never override a deployed host.
+        mock_host("/fixture", 32, 65536)?
+        std.sys.Env.Test.set("BLOOD_BOILER_PROC", "/fixture")
+        for marker in ["4", "4 28 7503", "4 15 7504", "4 15 7502", "8 15 3751", "4 15 14336", "4 28 14336"] {
+            std.sys.write_text("$root/use-systemd", marker)?
+            assert (try build_limits(root)).is_err()
+        }
+        std.sys.write_text("$root/use-systemd", "4 15 7503")?
+        assert build_limits(root)?.memory_mib == 7503
+        mock_host("/proc", 15, 31549)?
+        assert (try build_limits(root)).is_err()
+        mock_host("/proc", 16, 1536)?
+        assert (try build_limits(root)).is_err()
+        std.sys.write_text("/proc/meminfo", "MemTotal: broken kB\n")?
+        assert (try build_limits(root)).is_err()
+        std.sys.write_text("$root/use-systemd", "4 28 14336")?
+        mock_host("/proc", 32, 58879)?
+        assert (try build_limits(root)).is_err()
+        mock_host("/proc", 32, 58880)?
+        assert build_limits(root)?.pool == 28
     }
 }

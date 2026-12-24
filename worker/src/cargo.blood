@@ -104,20 +104,34 @@ priv fn prepare_rust(root: str, job: str, version: str, clippy: bool) -> u8
     }
 }
 
-priv fn cargo_command(root: str, ws: str, job: str, args: Vec<str>, settings: Vec<str>) -> std.sys.Command
+// Clients send job counts through CARGO_BUILD_JOBS only. A raw option before
+// the delimiter would take precedence over the worker's effective job count.
+priv fn canonical_cargo_jobs(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--" { break }
+        if a == "--jobs" || a.starts_with("--jobs=") { return false }
+        if a.starts_with("-") && !a.starts_with("--") && a.split("=")[0].contains("j") { return false }
+    }
+    true
+}
+
+priv fn cargo_command(root: str, ws: str, job: str, args: Vec<str>, settings: Vec<str>, cpus: u64 = 7) -> std.sys.Command
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let version = read("$job/rust")?
     if !rust_toolchain(version) { fail std.sys.io(.Invalid, "Rust release") }
     let cmd = std.sys.command("env")
     cmd.args = ["CARGO_HOME=$root/cargo", "CARGO_TARGET_DIR=$ws/target",
         "TMPDIR=$job/tmp", "BOILER_REMOTE=never", "BLOOD_REMOTE=never"]
-    let jobs = "CARGO_BUILD_JOBS=7"
+    let jobs = cpus
     for setting in settings {
         if !valid_setting(setting) { fail std.sys.io(.Invalid, "unsupported Cargo environment") }
-        if setting.starts_with("CARGO_BUILD_JOBS=") { jobs = setting.clone() }
+        if setting.starts_with("CARGO_BUILD_JOBS=") {
+            let requested = std.num.parse_u64(setting.split("=")[1]) ?? fail std.sys.io(.Invalid, "Cargo jobs")
+            jobs = std.num.min(jobs, requested)
+        }
         else { cmd.args.push(setting.clone()) }
     }
-    cmd.args.push(jobs)
+    cmd.args.push("CARGO_BUILD_JOBS=$jobs")
     let launcher = "$root/cargo/bin/boiler-sccache"
     if args[0] != "clean" && args[0] != "clippy" && std.sys.Fs.exists(launcher)? {
         cmd.args.push(launcher)

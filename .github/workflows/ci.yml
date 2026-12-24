@@ -47,9 +47,14 @@ jobs:
           "$BLOOD_REAL" lint src/
           mkdir -p ../dist
           "$BLOOD_REAL" build --release ${{ matrix.component }}.main -o ../dist/${{ matrix.component }}
-      - name: Test launcher death and cancellation in systemd scopes
+      - name: Verify systemd quotas and slot ownership after process death
         if: matrix.component == 'worker'
         run: |
+          # Match the controller delegation on cloud-init workers.
+          unit_dir="/run/systemd/system/user@$(id -u).service.d"
+          sudo mkdir -p "$unit_dir"
+          printf '[Service]\nDelegate=cpu memory pids\n' | sudo tee "$unit_dir/blood.conf"
+          sudo systemctl daemon-reload
           sudo loginctl enable-linger "$(id -un)"
           sudo systemctl start "user@$(id -u).service"
           ./worker/test-slots.sh

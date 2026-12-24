@@ -10,6 +10,7 @@ priv struct Workspace {
     priv owner: u64 = 0,
     priv phase: Phase = .Free,
     priv detached: bool = false,
+    priv descriptors_closed: bool = false,
 }
 
 @derive(Copy, Eq, Hash)
@@ -23,12 +24,12 @@ priv struct Host {
     priv wrong_owner: bool = false,
 }
 
-// The compiler can exit before all the processes holding the slot descriptor.
+// A scope can outlive both the compiler and the last copy of the slot descriptor.
 priv fn slot(w: Workspace) -> bool { w.phase is .Running || w.phase is .Lingering || w.phase is .Stopping }
 priv fn stale(w: Workspace) -> bool { w.phase is .Expired || w.phase is .Stopping }
 
 @derive(Copy)
-priv enum LeaseFault { None, IgnoreSlot, IgnoreOwner, LauncherOnly, CompilerOnly, FreeOnCancel, SkipStop }
+priv enum LeaseFault { None, IgnoreSlot, IgnoreOwner, LauncherOnly, CompilerOnly, DescriptorOnly, FreeOnCancel, SkipStop }
 
 @derive(Copy)
 priv struct Scheduler {
@@ -41,6 +42,7 @@ priv fn holds_slot(w: Workspace, fault: LeaseFault) -> bool {
         .IgnoreSlot => false,
         .LauncherOnly => slot(w) && !w.detached,
         .CompilerOnly => slot(w) && !(w.phase is .Lingering),
+        .DescriptorOnly => slot(w) && !w.descriptors_closed,
         .FreeOnCancel => slot(w) && !(w.phase is .Stopping),
         _ => slot(w),
     }
@@ -69,7 +71,7 @@ impl verify.Model<Host, Action> for Scheduler {
             // One live waiter keeps renewing. No new competitors can race it.
             if s.right.phase is .Running { return }
             out.push(Action { verb: "schedule", job: 3 })
-            for verb in ["kill launcher", "oom", "finish", "release", "cancel", "expire", "reap"] {
+            for verb in ["kill launcher", "oom", "close descriptors", "finish", "release", "cancel", "expire", "reap"] {
                 out.push(Action { verb: verb.clone(), job: 1 })
             }
             return
@@ -77,7 +79,7 @@ impl verify.Model<Host, Action> for Scheduler {
         out.push(Action { verb: "retire" })
         out.push(Action { verb: "drain" })
         for job in 1..4 {
-            for verb in ["reserve", "renew", "run", "schedule", "kill launcher", "oom", "finish", "release", "cancel", "expire", "reap"] {
+            for verb in ["reserve", "renew", "run", "schedule", "kill launcher", "oom", "close descriptors", "finish", "release", "cancel", "expire", "reap"] {
                 out.push(Action { verb: verb.clone(), job })
             }
         }
@@ -127,10 +129,17 @@ impl verify.Model<Host, Action> for Scheduler {
                     if !(w.phase is .Running) { return .None }
                     w.phase = .Lingering
                 },
+                "close descriptors" => {
+                    // The launcher has returned. The last surviving child
+                    // closes inherited files but continues running in the scope.
+                    if !(w.phase is .Lingering) || w.descriptors_closed { return .None }
+                    w.descriptors_closed = true
+                },
                 "finish" => {
                     if !(w.phase is .Running || w.phase is .Lingering) { return .None }
                     w.phase = .Returned
                     w.detached = false
+                    w.descriptors_closed = false
                 },
                 "cancel" | "expire" => {
                     if stale(w) { return .None }
@@ -210,18 +219,22 @@ test "a live sole waiter acquires the final slot after exit or cleanup" {
     let graph = spec.explore(.{ name: "slot handoff" })
     let survivors = false
     for i in 0..graph.states_len() {
-        if graph.get_cloned(i) is .Some(s) && s.left.phase is .Lingering && s.left.detached && s.right.phase is .Queued {
+        if graph.get_cloned(i) is .Some(s) && s.left.phase is .Lingering && s.left.detached &&
+            s.left.descriptors_closed && s.right.phase is .Queued {
             survivors = true
         }
     }
     assert survivors
     spec.liveness(graph, .{ name: "slot handoff" })
     let early = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true, fault: .CompilerOnly })
+    let fd_only = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true, fault: .DescriptorOnly })
     let cancel = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true, fault: .FreeOnCancel })
     let leak = verify.spec<Scheduler, Host, Action>(Scheduler { handoff: true, fault: .SkipStop })
     let stuck = leak.explore(.{ name: "abandoned scope" })
     verify.assert_all_break([
         verify.breaks("free on OOM", early.try_explore(.{ name: "surviving children" }).verdict,
+            op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),
+        verify.breaks("trust flock alone", fd_only.try_explore(.{ name: "child closed descriptors" }).verdict,
             op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),
         verify.breaks("free before scope exit", cancel.try_explore(.{ name: "early cancellation" }).verdict,
             op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),

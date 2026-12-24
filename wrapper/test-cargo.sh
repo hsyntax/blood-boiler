@@ -35,6 +35,8 @@ fn main() {
 }
 #[test]
 fn on_worker() { assert!(env!("CARGO_MANIFEST_DIR").contains("/server/workspaces/")); }
+#[test]
+fn job_limit() { assert_eq!(std::env::var("CARGO_BUILD_JOBS").unwrap(), "3"); }
 EOF
 echo 'fn main() { println!("{}", cfg!(feature = "extra")); }' > app/src/bin/other.rs
 mkdir -p .cargo target
@@ -119,6 +121,7 @@ test ! -e "$1/src/.cargo/credentials.toml"
 test ! -e "$1/src/target"
 test -d "$1/target/debug"
 CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test -p probe -- on_worker --nocapture
+BOILER_CPUS=3 CARGO_BUILD_JOBS=1 cargo test -p probe -j6 -- job_limit
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
 cargo build --manifest-path app/Cargo.toml --profile quick -j 2
 test -x target/quick/probe

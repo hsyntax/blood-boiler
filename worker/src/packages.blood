@@ -25,9 +25,10 @@ exec "$@"
 priv fn blood_command(root: str, ws: str, job: str, r: Request, pool: u64) -> std.sys.Command
     needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
+    let jobs = std.num.min(r.blood_jobs, r.cpus)
     let cmd = std.sys.command("env")
     cmd.args = ["BLOOD_DB=$ws/store", "BLOOD_OBJ_CACHE=$root/cache/objects",
-        "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool",
+        "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=$jobs", "BLOOD_JOBSERVER_SLOTS=$pool",
         "TMPDIR=$job/tmp", "BLOOD_REMOTE=never"]
     let offline = std.text.lower((std.sys.Env.var("BLOOD_OFFLINE") ?? "").trim())
     if r.offline || offline == "1" || offline == "true" || offline == "on" || offline == "yes" {

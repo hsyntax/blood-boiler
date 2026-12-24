@@ -1,0 +1,34 @@
+namespace worker;
+
+test "remote CPU budgets and compiler widths are bounded" {
+    for bad in [0u64, 8, 100] {
+        assert !valid_request(Request { cpus: bad, args: ["test"], cwd: "." })
+        assert !valid_request(Request { toolchain: "cargo", cpus: bad, args: ["test"], cwd: "." })
+        assert !valid_request(Request { blood_jobs: bad, args: ["check"], cwd: "." })
+    }
+    for flag in ["--jobs", "--jobs=6", "-j", "-j5", "-j=4", "-vj6"] {
+        assert !valid_request(Request { toolchain: "cargo", args: ["check", flag.clone()], cwd: "." })
+        assert valid_request(Request { toolchain: "cargo", args: ["test", "--", flag.clone()], cwd: "." })
+    }
+}
+
+test "both compilers respect lower explicit widths and the per-run CPU cap" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/root/rust", "1.95.0")?
+        for cpus in 1..8 {
+            let default_cargo = cargo_command("/root", "/ws", "/root", ["check"], [], cpus)?
+            assert default_cargo.args.contains("CARGO_BUILD_JOBS=$cpus")
+            for jobs in 1..8 {
+                let width = std.num.min(cpus, jobs)
+                let req = Request { cpus, blood_jobs: jobs, args: ["check"], cwd: "." }
+                assert valid_request(req)
+                let blood = blood_command("/root", "/ws", "/root", req, 15)?
+                assert blood.args.contains("BLOOD_JOBS=$width") && blood.args.contains("BLOOD_JOBSERVER_SLOTS=15")
+                let cargo = cargo_command("/root", "/ws", "/root", ["test"], ["CARGO_BUILD_JOBS=$jobs"], cpus)?
+                assert cargo.args.contains("CARGO_BUILD_JOBS=$width")
+            }
+        }
+        assert (try cargo_command("/root", "/ws", "/root", ["check"], ["CARGO_BUILD_JOBS=8"])).is_err()
+    }
+}

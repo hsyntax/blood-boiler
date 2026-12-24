@@ -5,6 +5,8 @@ priv struct Problem { priv message: str, priv code: u8 = 2 }
 @derive(std.Json)
 priv struct Request {
     priv toolchain: str = "blood",
+    priv cpus: u64 = 7,
+    priv blood_jobs: u64 = 7,
     priv cargo_env: Vec<str> = [],
     priv args: Vec<str>,
     priv cwd: str,
@@ -13,6 +15,7 @@ priv struct Request {
 
 priv struct Plan {
     priv selector: str = "",
+    priv cargo_jobs: Option<str> = .None,
     priv profile: str = "dev",
     priv manifest: str = "",
     priv cargo_env: Vec<str> = [],
