@@ -3,6 +3,10 @@
 Use the [local build tools](../packaging/README.md#requirements) and run these checks from the repository root.
 The fixtures override the worker executable with `BLOOD_WORKER` and the storage root with `BLOOD_BOILER_ROOT`.
 
+## Cargo loopback test
+
+Run `./wrapper/test-cargo.sh` from the repository root on Linux x86-64 with a stable, numbered Rust toolchain installed via rustup. It builds both ends and tests a temporary dependency-free workspace using the local rustup proxies. It covers workspace and package selection, features, filtered tests, multiple executables, local program arguments, incremental rebuilds with old timestamps, and failure handling. No AWS credentials or deployed worker are required.
+
 ## Offline integration test
 
 Start in the repository root. The loopback fixture acts as both the AWS CLI and

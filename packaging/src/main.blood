@@ -26,6 +26,7 @@ priv fn stage() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.s
             else if component == "wrapper" { "$dist/blood" } else { "$dist/$component" }
         execute("$root/$component", [compiler.clone(), "build", "--release", "$component.main", "-o", output])?
     }
+    execute(dist, ["install", "-m", "0755", "blood", "cargo"])?
     let tmp = std.r#test.TempDir.with_prefix("toolchain")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let stage = tmp.path()

@@ -18,7 +18,7 @@ test "reject paths that leave the worktree and database overrides" {
 }
 
 test "exclusive lease spans sync, run and fetch without blocking unrelated worktrees" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("worker-test")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -119,5 +119,28 @@ test "expired and canceled jobs are reaped and stale commands cannot touch a new
         assert dispatch(root, "renew", a)? == 0
         assert dispatch(root, "release", a)? == 0
         assert dispatch(root, "reserve", b)? == 75
+    }
+}
+
+test "only prepared stable Cargo builds and read-only verbs are dispatched" {
+    assert stable_version("1.95.0")
+    for name in ["", "stable", "nightly", "1.2", "1.2.", "../rust", "1.2.3+custom"] {
+        assert !stable_version(name)
+    }
+    assert valid_request(Request { toolchain: "cargo", args: ["build", "--release"], cwd: "." })
+    assert !valid_request(Request { toolchain: "cargo", args: ["run"], cwd: "." })
+    assert !valid_request(Request { toolchain: "cargo", args: ["publish"], cwd: "." })
+    assert !valid_request(Request { toolchain: "shell", args: ["build"], cwd: "." })
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cargo-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        assert (try cargo_command(root, "/workspace", root, ["build"])).is_err()
+        std.sys.write_text("$root/rust", "1.95.0")?
+        let cmd = cargo_command(root, "/workspace", root, ["build", "--release"])?
+        assert cmd.args.contains("CARGO_TARGET_DIR=/workspace/target")
+        assert cmd.args.contains("CARGO_HOME=$root/cargo")
+        assert cmd.args.contains("--message-format=json-render-diagnostics")
+        assert cmd.args.contains("--release")
     }
 }

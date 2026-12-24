@@ -1,6 +1,6 @@
-# Blood client
+# Blood and Cargo clients
 
-Use `blood` as usual. The shim sends supported commands to your worker and logs its choice on stderr.
+Use `blood` or [`cargo`](#rust-and-cargo) as usual. The shim sends supported commands to your worker and logs its choice on stderr.
 
 ## Install or update
 
@@ -46,7 +46,7 @@ To verify the worker, run `BLOOD_REMOTE=always blood check` in a trusted Blood p
 
 ## Operation
 
-`BLOOD_REMOTE` defaults to `auto`. No prefix is needed.
+Both clients use `BOILER_REMOTE`, falling back to `BLOOD_REMOTE` and then `auto`. No prefix is needed.
 
 | Example | What happens |
 | --- | --- |
@@ -83,6 +83,35 @@ Ctrl-C, TERM and HUP request cancellation. The shim renews the job every 20 seco
 
 </details>
 
+## Rust and Cargo
+
+Install the Cargo shim separately on Linux x86-64. It shares the controller configuration and PATH setup above. Keep the rustup proxies in `~/.cargo/bin` or set `CARGO_REAL` to the absolute path of the real Cargo proxy alongside `rustc`. Keep the installed filename `cargo`, since the wrapper uses the executable name to select the toolchain.
+
+From the repository root, after packaging and deploying the new worker, run the following with `~/.local/bin` ahead of `~/.cargo/bin` on PATH. The link command leaves an existing installation untouched.
+
+```sh
+install -Dm755 dist/cargo "$HOME/.local/blood-boiler/bin/cargo"
+ln -s "$HOME/.local/blood-boiler/bin/cargo" "$HOME/.local/bin/cargo"
+command -v cargo
+cargo --version
+```
+
+To update, repeat the install command. To uninstall, remove the symlink you created and its target. Leave the shared configuration in place if you use the Blood client.
+
+| Command | Behavior |
+| --- | --- |
+| `BOILER_REMOTE=always cargo check --workspace --locked` | Verify the deployment with a locked workspace. |
+| `cargo test -p app -- --nocapture` | Run tests on the worker and stream output. Test arguments go to the worker. |
+| `cargo build --release --features extra` | Download executable binaries into the workspace's `target/release`. Debug builds use `target/debug`. |
+| `cargo +1.95.0 run -p app --bin server -- --port 8080` | Build one binary, then run it locally with the original arguments, working directory and environment. |
+| `BOILER_REMOTE=never cargo test` | Use the local toolchain and local fixtures. |
+
+The client uses local `cargo metadata --no-deps` to locate the workspace and select the binary for `run`. A single binary or a package's `default-run` works without `--bin`. The active stable Rust release from rustup, including a project pin or leading `+version`, must target `x86_64-unknown-linux-gnu`. First use on a worker installs that release. The full `rustc -vV` output must match before source upload. Downloaded programs need compatible system libraries on the client.
+
+Only Git-selected workspace files are sent. Cargo excludes `target` directories and credential files. Use a committed, current `Cargo.lock` and `--locked` for reproducible builds. Changes the worker makes to a lockfile stay remote. Libraries, build scripts, incremental state and dependency downloads stay on NVMe until termination. The worker shares downloaded dependencies between workspaces. Each workspace has its own target directory.
+
+Unsupported commands and flags stay local, including `clean`, `clippy`, `fmt`, `publish`, cross targets and custom message formats. Local `clean` only affects local files. Workspace `.cargo/config` or `.cargo/config.toml`, ignored lockfiles, external path dependencies, custom target directories and detected client-specific compiler settings cause local fallback in `auto` and fail in `always`. Home-directory configuration, registry credentials and arbitrary environment variables are never forwarded. Use `BOILER_REMOTE=never` for private registries, local configuration, custom linkers, unsupported native libraries or builds requiring Git metadata.
+
 ## Input boundary
 
 **Use only trusted workers and collaborators.** Review files for secrets before enabling sync.
@@ -92,7 +121,7 @@ Exclusions cannot catch every secret.
 | --- | --- |
 | To the worker | Tracked files with local edits, plus untracked files allowed by Git ignore rules |
 | Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout |
-| Back to your machine | Only the requested executable from a successful build |
+| Back to your machine | The requested Blood executable or selected Cargo binaries after successful builds |
 
 A tracked exclusion or a symlink with a non-UTF-8 name blocks remote execution.
 Avoid editing during sync. [Rsync](src/transport.blood) compares checksums, sends changes and removes stale files from the worker.

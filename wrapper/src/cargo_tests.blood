@@ -1,0 +1,49 @@
+namespace wrapper;
+
+test "Cargo routes explicit toolchains, workspace packages and features" {
+    let .Some(p) = cargo_plan(["+1.95.0", "build", "--workspace", "--exclude", "tools", "--release",
+        "--features=foo,bar", "--locked"]) else { assert false; return }
+    assert p.selector == "+1.95.0"
+    assert p.args == ["build", "--workspace", "--exclude", "tools", "--release", "--features=foo,bar", "--locked"]
+    assert cargo_plan(["test", "-p", "app", "filter", "--", "--nocapture"]) is .Some(t) &&
+        t.args == ["test", "-p", "app", "filter", "--", "--nocapture"]
+    assert cargo_plan(["check", "--all-targets", "--all-features"]) is .Some
+    for verb in ["clean", "install", "publish", "update", "add", "fmt", "clippy", "rustc", "metadata"] {
+        assert cargo_plan([verb.clone()]) is .None
+    }
+    for flag in ["--target-dir", "--message-format=json", "--config", "--target", "--jobs", "--offline", "-Z"] {
+        assert cargo_plan(["build", flag.clone()]) is .None
+    }
+    assert cargo_plan(["run", "--bin"]) is .None
+}
+
+test "Cargo run arguments never cross the transport" {
+    let .Some(p) = cargo_plan(["run", "-p", "app", "--bin=cli", "-F", "fast", "--", "x y", "--release"]) else {
+        assert false
+        return
+    }
+    assert p.args == ["build", "-p", "app", "--bin=cli", "-F", "fast"]
+    assert p.program is .Some(args) && args == ["x y", "--release"]
+    assert option_value(p.args, "--bin") == .Some("cli")
+    assert cargo_plan(["run", "first", "--second"]) is .Some(q) && q.args == ["build"] && q.program is .Some(t) && t == ["first", "--second"]
+}
+
+test "Rust release must be a stable Linux x86-64 compiler" {
+    assert rust_release("rustc 1.95.0 (abcdef)\nhost: x86_64-unknown-linux-gnu") == .Some("1.95.0")
+    assert rust_release("rustc 1.95.0-nightly (abcdef)\nhost: x86_64-unknown-linux-gnu") is .None
+    assert rust_release("rustc 1.95.0 (abcdef)\nhost: aarch64-apple-darwin") is .None
+    assert rust_release("rustc 1.95.0;echo (abcdef)\nhost: x86_64-unknown-linux-gnu") is .None
+}
+
+test "Cargo binary selection requires a successful build and validated paths" {
+    let item = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"my-tool"},"executable":"/target/debug/my-tool","fresh":true}"#
+    let done = r#"{"reason":"build-finished","success":true}"#
+    let log = "$item\n$done\n"
+    assert binary_names(log, "/target/debug")? == ["my-tool"]
+    assert binary_names(log.replace("\"bin\"", "\"example\""), "/target/debug")?.is_empty()
+    assert (try binary_names(log, "/target/release")).is_err()
+    assert (try binary_names(log.replace("my-tool", "../escape"), "/target/debug")).is_err()
+    assert (try binary_names(log.replace("my-tool", "tool;date"), "/target/debug")).is_err()
+    assert (try binary_names(item, "/target/debug")).is_err()
+    assert (try binary_names("$item\n$log", "/target/debug")).is_err()
+}

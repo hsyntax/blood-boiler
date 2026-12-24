@@ -80,9 +80,9 @@ test "direct sync mirrors Git inputs and removes deleted and newly ignored files
         assert stream(["git", "-C", root.clone(), "add", "package.blood", "sub/target/main.blood"])? == 0
         std.sys.write_text("$root/package.blood", "edited")?
         std.sys.write_text("$root/sub/include me", "untracked")?
-        prepare_manifest(root, path)?
+        prepare_manifest(root, path, false)?
         assert !std.sys.Fs.exists("$path/src")?
-        let cmd = source_command(root, path, "$path/src")
+        let cmd = source_command(root, path, "$path/src", false)
         assert stream(cmd)? == 0
         assert std.sys.Fs.read_text("$path/src/package.blood")? == "edited"
         assert std.sys.Fs.read_text("$path/src/sub/include me")? == "untracked"
@@ -94,13 +94,13 @@ test "direct sync mirrors Git inputs and removes deleted and newly ignored files
         std.sys.Fs.remove("$root/sub/target/main.blood")?
         std.sys.write_text("$root/.gitignore", "ignore-me\nsub/include me\n")?
         std.sys.write_text("$root/package.blood", "change")?
-        prepare_manifest(root, path)?
+        prepare_manifest(root, path, false)?
         assert stream(cmd)? == 0
         assert !std.sys.Fs.exists("$path/src/sub/target/main.blood")?
         assert !std.sys.Fs.exists("$path/src/sub/include me")?
         assert std.sys.Fs.read_text("$path/src/package.blood")? == "change"
         assert stream(["git", "-C", root.clone(), "add", ".env", ".aws/config"])? == 0
-        let refused = try { prepare_manifest(root, path)?; false } catch { Problem { .. } => true, e => fail e }
+        let refused = try { prepare_manifest(root, path, false)?; false } catch { Problem { .. } => true, e => fail e }
         assert refused
     }
 }
@@ -120,8 +120,8 @@ test "rsync treats Git names literally and prunes links that become unsafe" {
         for name in names { std.sys.write_text("$root/$name", "literal")? }
         assert stream(["git", "-C", root.clone(), "add", "-f", "--", ":(literal)secret?.txt", ":(literal)secret[1].txt"])? == 0
         std.sys.Fs.symlink("../#comment", "$root/sub/link")?
-        prepare_manifest(root, path)?
-        let cmd = source_command(root, path, "$path/src")
+        prepare_manifest(root, path, false)?
+        let cmd = source_command(root, path, "$path/src", false)
         assert stream(cmd)? == 0
         for name in names { assert std.sys.Fs.read_text("$path/src/$name")? == "literal" }
         assert !std.sys.Fs.exists("$path/src/secret.txt")?
@@ -129,7 +129,7 @@ test "rsync treats Git names literally and prunes links that become unsafe" {
         assert std.sys.Fs.read_link("$path/src/sub/link")? == "../#comment"
         std.sys.Fs.remove("$root/sub/link")?
         std.sys.Fs.symlink("../../outside", "$root/sub/link")?
-        prepare_manifest(root, path)?
+        prepare_manifest(root, path, false)?
         assert stream(cmd)? == 0
         assert (try std.sys.Fs.lstat("$path/src/sub/link")).is_err()
     }

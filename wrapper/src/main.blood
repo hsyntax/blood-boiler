@@ -19,11 +19,11 @@ priv fn notice(message: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("[blood-boiler] $message")
 }
 
-priv fn local(args: Vec<str>, reason: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+priv fn local(cargo: bool, args: Vec<str>, reason: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
     notice("Local execution · $reason")
-    inherited(compiler()?, args)?
+    inherited(if cargo { real_cargo()? } else { compiler()? }, args)?
 }
 
 /// Keep builds with client-specific product settings on the client. Do not
@@ -58,10 +58,11 @@ priv fn inherited(real: str, args: Vec<str>) -> u8 needs { std.sys.Process } fai
     status(std.sys.run_raw_inherit(std.sys.RawCommand.new(move words), opts)?)
 }
 
-priv fn workspace_id(root: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Problem } {
+priv fn workspace_id(root: str, cargo: bool) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Problem } {
     let hostname = std.sys.Process.run_status(std.sys.command("hostname"))?
     if status(hostname.status) != 0 { fail Problem { message: "unable to identify this client" } }
     let identity: Vec<str> = [hostname.stdout.trim(), std.sys.Env.var("USER") ?? "", root.clone()]
+    if cargo { identity.push("cargo") }
     let bytes = std.bytes.of_str(std.json.encode(identity))
     std.enc.hex_32(std.hash.blake3(bytes.view_of()))
 }
@@ -92,7 +93,7 @@ priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std
     .Some(.Lambda(config))
 }
 
-priv struct Remote { priv base: str, priv job: str, priv target: Target }
+priv struct Remote { priv cargo: bool, priv base: str, priv job: str, priv target: Target }
 
 priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
@@ -109,12 +110,12 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
         } else { config.aws_region.clone() },
     }
     notice("Remote build · $location · preparing source list")
-    let work = workspace_id(root)?
+    let work = workspace_id(root, remote.cargo)?
     if std.path.is_under_in(std.path.host_flavor(), tmp, root) {
         fail Problem { message: "choose TMPDIR outside the source tree" }
     }
     let started = std.sys.Clock.now()
-    prepare_manifest(root, tmp)?
+    prepare_manifest(root, tmp, remote.cargo)?
     let manifest_ns = std.sys.Clock.now() - started
     let requested = std.sys.Clock.now()
     let host = match remote.target {
@@ -127,45 +128,50 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     s
 }
 
-priv fn run(args: Vec<str>) -> u8
+priv fn run(cargo: bool, args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals }
     fails { std.sys.IoError, Problem }
 {
-    let mode = std.sys.Env.var("BLOOD_REMOTE") ?? "auto"
+    let mode = std.sys.Env.var("BOILER_REMOTE") ?? (std.sys.Env.var("BLOOD_REMOTE") ?? "auto")
     if mode != "always" && mode != "never" && mode != "auto" {
-        fail Problem { message: "BLOOD_REMOTE must be auto, always or never" }
+        fail Problem { message: "remote mode must be auto, always or never" }
     }
-    if mode == "never" { return local(args, "BLOOD_REMOTE=never")? }
+    if mode == "never" { return local(cargo, args, "remote mode disabled")? }
 
     let base = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
     let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
     let job = std.enc.hex_str(nonce.view_of())
-    let .Some(p) = plan(args, "$base/jobs/$job/out/artifact") else { return local(args, "local command or flags")? }
-    if local_settings() { return local(args, "client-specific build settings")? }
+    let candidate = if cargo { cargo_plan(args) } else { plan(args, "$base/jobs/$job/out/artifact") }
+    let .Some(p) = candidate else { return local(cargo, args, "local command or flags")? }
+    let custom = if cargo { cargo_settings() } else { local_settings() }
+    if custom {
+        if cargo && mode == "always" { fail Problem { message: "client-specific Cargo settings" } }
+        return local(cargo, args, "client-specific build settings")?
+    }
     let .Some(destination) = target()? else {
-        if mode == "auto" { return local(args, "no remote controller configured")? }
+        if mode == "auto" { return local(cargo, args, "no remote controller configured")? }
         fail Problem { message: "set BLOOD_CONTROLLER or configure a remote worker" }
     }
 
     let cwd = std.path.resolve(".")?
-    let root = project_root(cwd) catch {
+    let root = try { if cargo { cargo_project(cwd, mut p)? } else { project_root(cwd)? } } catch {
         Problem { message, .. } => {
-            if mode == "auto" { return local(args, message)? }
+            if mode == "auto" { return local(cargo, args, message)? }
             fail Problem { message: message.clone() }
         },
         e => fail e,
     }
     let bootstrap = p.compiler_build &&
         std.sys.Fs.exists("$root/compiler/package.blood")? && std.sys.Fs.exists("$root/std/package.blood")?
-    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(store) {
-        if !bootstrap || !(store.is_empty() || store == "0") { return local(args, "custom standard library")? }
+    if !cargo && std.sys.Env.var("BLOOD_STD_STORE") is .Some(store) {
+        if !bootstrap || !(store.is_empty() || store == "0") { return local(cargo, args, "custom standard library")? }
     }
-    if bootstrap && (!std.os.linux() || !(std.os.host_arch_raw() is .Some(.X86_64))) { return local(args, "incompatible compiler seed")? }
+    if bootstrap && (!std.os.linux() || !(std.os.host_arch_raw() is .Some(.X86_64))) { return local(cargo, args, "incompatible compiler seed")? }
     let seed = if bootstrap { compiler()? } else { "" }
     let tmp = std.r#test.TempDir.with_prefix("blood-boiler")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let path = tmp.path()
-    let output = if p.program is .Some { "$path/program" }
+    let output = if !cargo && p.program is .Some { "$path/program" }
         else if p.output == "" { "" } else { std.path.join(cwd, p.output) }
     if output != "" && std.sys.Fs.exists(output)? && !(std.sys.Fs.stat(output)?.kind is .File) {
         fail Problem { message: "output must be a regular file" }
@@ -176,27 +182,27 @@ priv fn run(args: Vec<str>) -> u8
             fail Problem { message: "choose a separate output for the new compiler" }
         }
     }
-    let s = connect(root, path, Remote { base, job, target: destination }) catch {
+    let s = connect(root, path, Remote { cargo, base, job, target: destination }) catch {
         Problem { message, .. } => {
             if mode == "auto" {
-                return local(args, message)?
+                return local(cargo, args, message)?
             }
             fail Problem { message: message.clone() }
         },
         std.sys.IoError { kind, path: problem } => {
             if mode == "auto" {
-                return local(args, "$problem: ${kind.message()}")?
+                return local(cargo, args, "$problem: ${kind.message()}")?
             }
             fail std.sys.io(kind, problem)
         },
     }
     // From this point a connection failure could mask an executed build.
     // Never replay it on this machine.
-    let request = Request { args: p.args, cwd: std.path.relative(root, cwd) }
-    let result = run_session(s, path, request, output, p.program is .Some, seed) catch {
+    let request = Request { toolchain: if cargo { "cargo" } else { "blood" }, args: p.args.clone(), cwd: std.path.relative(root, cwd) }
+    let result = run_session(s, path, request, mut output, p, seed) catch {
         Problem { message, code } => {
             if mode == "auto" && code == 75 {
-                return local(args, message)?
+                return local(cargo, args, message)?
             }
             fail Problem { message, code }
         },
@@ -213,9 +219,14 @@ priv fn run(args: Vec<str>) -> u8
     result
 }
 
+/// Install separate copies named blood and cargo. self_path resolves the
+/// user-facing symlink without relying on shell-specific argv[0] behavior.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        run(std.os.args()) catch {
+        try {
+            let cargo = std.sys.Process.self_path()?.ends_with("/cargo")
+            run(cargo, std.os.args())?
+        } catch {
             Problem { message, code } => { std.sys.Stdio.eprintln("blood-boiler: $message"); code },
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("blood-boiler: $path: ${kind.message()}")

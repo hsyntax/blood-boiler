@@ -4,11 +4,15 @@ priv struct Problem { priv message: str, priv code: u8 = 2 }
 
 @derive(std.Json)
 priv struct Request {
+    priv toolchain: str = "blood",
     priv args: Vec<str>,
     priv cwd: str,
 }
 
 priv struct Plan {
+    priv selector: str = "",
+    priv rust: str = "",
+    priv identity: str = "",
     priv args: Vec<str>,
     priv output: str,
     priv compiler_build: bool = false,

@@ -1,0 +1,57 @@
+namespace worker;
+
+priv fn stable_version(version: str) -> bool {
+    let parts = version.split(".")
+    if version.len() > 24 || parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in part.chars() {
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
+}
+
+/// Resolve only a stable release. The client compares the complete rustc
+/// identity before uploading the checkout. Serialize first-use downloads.
+priv fn prepare_rust(root: str, job: str, version: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !stable_version(version) { return 2 }
+    let tool = "$root/cargo/bin/rustup"
+    let home = "CARGO_HOME=$root/cargo"
+    let guard = std.sys.Fs.open("$root/rustup.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .Exclusive)?
+    let probe = std.sys.argv_command(["env", home.clone(), tool.clone(), "run", version.clone(), "rustc", "-vV"])
+    probe.stdout = .Capture
+    std.sys.timeout(mut probe, 15_000_000_000)
+    let result = std.sys.Process.run_status(probe)?
+    if !(result.status is .Code { code: 0 }) {
+        let install = std.sys.argv_command(["env", home, tool, "toolchain", "install", version.clone(),
+            "--profile", "minimal", "--no-self-update"])
+        install.stderr = .Inherit
+        std.sys.timeout(mut install, 240_000_000_000)
+        if !(std.sys.Process.run_status(install)?.status is .Code { code: 0 }) { return 1 }
+        result = std.sys.Process.run_status(probe)?
+    }
+    if !(result.status is .Code { code: 0 }) { return 1 }
+    std.sys.write_text("$job/rust", version)?
+    std.sys.Stdio.write_out(result.stdout)?
+    0
+}
+
+priv fn cargo_command(root: str, ws: str, job: str, args: Vec<str>) -> std.sys.Command
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let version = read("$job/rust")?
+    if !stable_version(version) { fail std.sys.io(.Invalid, "Rust release") }
+    let cmd = std.sys.command("env")
+    cmd.args = ["CARGO_HOME=$root/cargo", "CARGO_TARGET_DIR=$ws/target", "CARGO_BUILD_JOBS=7",
+        "TMPDIR=$job/tmp", "BOILER_REMOTE=never", "BLOOD_REMOTE=never",
+        "$root/cargo/bin/rustup", "run", version, "cargo"]
+    if args[0] == "build" {
+        cmd.args.push("build")
+        cmd.args.push("--message-format=json-render-diagnostics")
+    } else { cmd.args.push(args[0].clone()) }
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd
+}

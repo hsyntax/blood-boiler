@@ -4,6 +4,7 @@ namespace worker;
 
 @derive(std.Json)
 priv struct Request {
+    priv toolchain: str = "blood",
     priv args: Vec<str>,
     priv cwd: str,
 }
@@ -18,6 +19,10 @@ priv fn valid_id(s: str) -> bool {
 
 priv fn valid_request(r: Request) -> bool {
     if r.args.is_empty() || r.cwd.is_empty() || r.cwd.starts_with("/") || r.cwd.split("/").contains("..") { return false }
+    if r.toolchain == "cargo" {
+        return r.args[0] == "check" || r.args[0] == "test" || r.args[0] == "build"
+    }
+    if r.toolchain != "blood" { return false }
     for arg in r.args {
         if arg == "--db" || arg.starts_with("--db=") { return false }
     }
@@ -84,12 +89,17 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
     let cwd = std.sys.Fs.resolve("$ws/src/${r.cwd}")?
     let src = std.sys.Fs.resolve("$ws/src")?
     if !valid_request(r) || !(cwd == src || cwd.starts_with("$src/")) { return 2 }
-    let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
-    let cmd = std.sys.command("env")
-    cmd.args = ["BLOOD_DB=$ws/store", "BLOOD_OBJ_CACHE=$root/cache/objects",
-        "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool", "TMPDIR=$job/tmp",
-        "BLOOD_REMOTE=never", bin.clone()]
-    for a in r.args { std.sys.arg(mut cmd, a) }
+    let cmd = if r.toolchain == "cargo" {
+        cargo_command(root, ws, job, r.args)?
+    } else {
+        let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
+        let cmd = std.sys.command("env")
+        cmd.args = ["BLOOD_DB=$ws/store", "BLOOD_OBJ_CACHE=$root/cache/objects",
+            "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool", "TMPDIR=$job/tmp",
+            "BLOOD_REMOTE=never", bin.clone()]
+        for a in r.args { std.sys.arg(mut cmd, a) }
+        cmd
+    }
     let cache = std.sys.Fs.open("$root/cache.lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move cache)
     std.sys.Fs.lock(cache, .Shared)?
@@ -133,7 +143,7 @@ priv fn schedule(root: str, ws: str, id: str) -> u8
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
-                std.sys.write_text("$root/dirty", "1")?
+                if r.toolchain == "blood" { std.sys.write_text("$root/dirty", "1")? }
                 return build(root, ws, id, r, slots * 7)?
             }
         }
@@ -162,7 +172,7 @@ priv fn occupied(root: str, ws: str) -> bool
 }
 
 priv fn dispatch(root: str, action: str, job_id: Job) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let key = job_id.workspace
     let id = job_id.id
     if !valid_id(key) || !valid_id(id) { return 2 }
@@ -213,8 +223,10 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         clear(root, ws, id)?
         return 0
     }
-    if action != "run" || std.sys.Fs.exists("$root/draining")? || expired(job)? { return 2 }
+    if std.sys.Fs.exists("$root/draining")? || expired(job)? { return 2 }
     if std.sys.Fs.exists("$job/started")? { return 2 }
+    if action == "rust" { return prepare_rust(root, job, std.sys.Env.arg(3) ?? "")? }
+    if action != "run" { return 2 }
     std.sys.write_text("$job/started", "1")?
     schedule(root, ws, id)?
 }
@@ -248,7 +260,7 @@ priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
     if action == "serve" { return serve(root)? }
     if action == "checkpoint" { checkpoint(root, false)?; return 0 }
     let rc = dispatch(root, action, Job { workspace: std.sys.Env.arg(1) ?? "", id: std.sys.Env.arg(2) ?? "" })?
-    if rc == 0 && action == "reserve" {
+    if rc == 0 && action == "reserve" && std.sys.Env.arg(3) != .Some("cargo") {
         let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
         let cmd = std.sys.argv_command(["sha256sum", "--", bin])
         cmd.stdout = .Capture

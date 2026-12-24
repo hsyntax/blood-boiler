@@ -20,9 +20,13 @@ Ten minutes before the maximum lifetime, the worker stops admitting jobs and wai
 | --- | --- |
 | `workspaces/<id>/src` | Incremental mirror for one client, user and project path |
 | `workspaces/<id>/store` | Private Blood database for that mirror |
+| `workspaces/<id>/target` | Cargo artifacts and incremental state, isolated from source deletion |
+| `cargo/` and `rustup/` | Shared Cargo downloads, proxies and stable toolchains on NVMe |
 | `jobs/<id>/` | Request, temporary files and requested output, cleaned on release |
 | `cache/objects` | Shared Blood objects and compiler receipts |
 | `cache/packages` | Shared sealed packages and provenance |
+
+Cargo and Blood have separate workspace IDs even at the same path. Cargo uses seven build jobs per slot. The worker serializes first-use toolchain installation under a lock and keeps Cargo state outside the Blood snapshot. For Cargo, rsync stamps changed files on arrival so restored or backdated edits invalidate local build fingerprints.
 
 Deploy the worker and wrapper together. The wrapper renews its reservation every 20 seconds directly over Tailscale. After 90 seconds without renewal the worker can stop the named systemd scope and reclaim the workspace on the next heartbeat or reservation. Interrupting a job requests cancellation immediately. One worktree runs one command at a time. The default `c8id.8xlarge` has four concurrent slots. The larger `c8id.16xlarge` has eight. Each uses seven Blood workers with a systemd scope limited to seven CPUs worth of time, 14 GiB of memory and six hours. Competing jobs wait for a free slot.
 

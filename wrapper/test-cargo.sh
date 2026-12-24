@@ -1,0 +1,86 @@
+#!/bin/sh
+# End-to-end test using the real compiler, rustup and rsync, without AWS.
+set -eu
+cd "$(dirname "$0")/.."
+sandbox=$(mktemp -d /tmp/boiler-cargo.XXXXXXXX)
+trap 'rm -rf -- "$sandbox"' EXIT
+export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"
+export CARGO_REAL="${CARGO_REAL:-$HOME/.cargo/bin/cargo}"
+export BLOOD_WORKER="$sandbox/worker" BLOOD_BOILER_ROOT="$sandbox/server"
+export BOILER_REMOTE=always BLOOD_BOILER_HOST=loopback
+mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin" "$sandbox/client/app/src/bin"
+(cd worker && "$BLOOD_REAL" build --dev worker.main -o "$BLOOD_WORKER")
+(cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/cargo")
+(cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$sandbox/bin/tailscale")
+for proxy in cargo rustup rustc rustdoc; do
+    ln -s "$(dirname "$CARGO_REAL")/$proxy" "$sandbox/server/cargo/bin/$proxy"
+done
+export PATH="$sandbox/bin:$PATH"
+cd "$sandbox/client"
+git init -q
+printf '[workspace]\nmembers = ["app"]\nresolver = "2"\n' > Cargo.toml
+cat > app/Cargo.toml <<'EOF'
+[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+default-run = "probe"
+
+[features]
+extra = []
+EOF
+cat > app/src/main.rs <<'EOF'
+fn main() {
+    println!("first {} {}", std::env::args().nth(1).unwrap(), std::env::current_dir().unwrap().display());
+}
+#[test]
+fn on_worker() { assert!(env!("CARGO_MANIFEST_DIR").contains("/server/workspaces/")); }
+EOF
+echo 'fn main() { println!("{}", cfg!(feature = "extra")); }' > app/src/bin/other.rs
+mkdir -p .cargo target
+touch .cargo/credentials.toml target/private
+cargo --version
+"$CARGO_REAL" generate-lockfile --offline
+# A different compiler must fail before upload, or fall back locally in auto.
+mv "$sandbox/server/cargo/bin/rustup" "$sandbox/server/cargo/bin/real"
+printf '%s\n' '#!/bin/sh' 'echo mismatch' > "$sandbox/server/cargo/bin/rustup"
+chmod +x "$sandbox/server/cargo/bin/rustup"
+if cargo check --locked; then exit 1; fi
+BOILER_REMOTE=auto cargo check --locked
+test -z "$(find "$sandbox/server/workspaces" -name Cargo.toml)"
+rm "$sandbox/server/cargo/bin/rustup"
+mv "$sandbox/server/cargo/bin/real" "$sandbox/server/cargo/bin/rustup"
+# No project config or ignored dependency lock may be silently dropped.
+touch .cargo/config.toml
+if cargo check --locked; then exit 1; fi
+rm .cargo/config.toml
+echo Cargo.lock > .gitignore
+if cargo check --locked; then exit 1; fi
+rm .gitignore
+cargo check --workspace --locked
+set -- "$sandbox"/server/workspaces/*
+test -f "$1/src/app/src/main.rs"
+test ! -e "$1/src/.cargo/credentials.toml"
+test ! -e "$1/src/target"
+test -d "$1/target/debug"
+cargo test -p probe -- on_worker --nocapture
+cargo build --workspace --release --features extra
+test "$(target/release/other)" = true
+test -x target/release/probe
+test "$(cargo run -p probe --bin other --release)" = false
+cd app
+test "$(cargo run -- 'two words')" = "first two words $PWD"
+sed -i 's/first/after/' src/main.rs
+touch -d '2 days ago' src/main.rs
+test "$(cargo run --bin probe -- 'two words')" = "after two words $PWD"
+version=$("$(dirname "$CARGO_REAL")/rustc" --version | cut -d' ' -f2)
+cargo "+$version" build --bin probe
+echo 'compile_error!("failure probe");' >> src/main.rs
+code=0
+cargo build --bin probe 2>"$sandbox/errors" || code=$?
+test "$code" = 101
+grep -q 'failure probe' "$sandbox/errors"
+test "$(../target/debug/probe ok)" = "after ok $PWD"
+test -z "$(ls -A "$sandbox/server/jobs")"
+test ! -e "$sandbox/server/dirty"
+echo 'Cargo loopback passed'

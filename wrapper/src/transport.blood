@@ -131,12 +131,13 @@ priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut 
     }
 }
 
-priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse) -> str
+priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, cargo: bool) -> str
     needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError, Problem } {
     let deadline = std.sys.Clock.now() + 600_000_000_000
     let waiting = false
     loop {
         let cmd = action_command(s, "reserve")
+        if cargo { cmd.args.push("cargo") }
         std.sys.timeout(mut cmd, 40_000_000_000)
         let reply = supervised(s, watch, mut pulse, cmd, true)?
         let result = status(reply.status)
@@ -225,24 +226,37 @@ priv fn source_rules(root: str, files: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } 
     rules.into_vec()
 }
 
-priv fn exclusions() -> Vec<str> {
-    [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
+priv fn exclusions(cargo: bool) -> Vec<str> {
+    let patterns: Vec<str> = [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
         "*.key", "*.p12", "*.pfx", "*.tfstate*", ".netrc", ".npmrc", "id_rsa*", "id_ed25519*",
-        "credentials", "credentials.json"]
+        "credentials", "credentials.json", "credentials.toml"]
+    if cargo {
+        patterns.push("target")
+        patterns.push(".cargo/config")
+        patterns.push(".cargo/config.toml")
+    }
+    patterns
 }
 
 /// Refuse tracked exclusions before paying to boot a worker.
-priv fn prepare_manifest(root: str, tmp: str) needs { std.sys.Process, std.sys.Fs }
+priv fn prepare_manifest(root: str, tmp: str, cargo: bool) needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, Problem }
 {
     let manifest = "$tmp/files"
+    if cargo && std.sys.Fs.exists("$root/Cargo.lock")? {
+        let ignored = std.sys.argv_command(["git", "-C", root.clone(), "check-ignore", "-q", "--", "Cargo.lock"])
+        if status(std.sys.Process.run_status(ignored)?.status) != 1 {
+            fail Problem { message: "Cargo.lock must be included in the Git source selection" }
+        }
+    }
     let git = std.sys.argv_command(["git", "-C", root.clone(), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])
+    if cargo { git.args.push(":(exclude,glob)**/target/**") }
     git.stdout = .File { path: manifest.clone() }
     if status(std.sys.Process.run_status(git)?.status) != 0 {
         fail Problem { message: "remote builds require a Git working tree" }
     }
     let tracked: Vec<str> = ["git", "-C", root.clone(), "ls-files", "--cached", "-z", "--"]
-    for pattern in exclusions() {
+    for pattern in exclusions(cargo) {
         tracked.push(":(glob)**/$pattern")
         tracked.push(":(glob)**/$pattern/**")
     }
@@ -258,9 +272,12 @@ priv fn prepare_manifest(root: str, tmp: str) needs { std.sys.Process, std.sys.F
 
 /// --files-from alone leaves stale siblings on the receiver. Walk the
 /// allowlisted tree so --delete-excluded also removes newly ignored files.
-priv fn source_command(root: str, tmp: str, destination: str) -> Vec<str> {
-    let cmd: Vec<str> = ["rsync", "-e", RSH, "-rltpc", "--safe-links", "--delete-excluded", "--from0"]
-    for pattern in exclusions() { cmd.push("--exclude=$pattern") }
+priv fn source_command(root: str, tmp: str, destination: str, cargo: bool) -> Vec<str> {
+    // Cargo compares source mtimes to local build fingerprints. Stamp changes
+    // on arrival, even when an edit predates the previous remote build.
+    let flags = if cargo { "-rlpc" } else { "-rltpc" }
+    let cmd: Vec<str> = ["rsync", "-e", RSH, flags, "--safe-links", "--delete-excluded", "--from0"]
+    for pattern in exclusions(cargo) { cmd.push("--exclude=$pattern") }
     cmd.push("--include-from=$tmp/include")
     cmd.push("--exclude=*")
     cmd.push("--")
@@ -283,7 +300,7 @@ priv fn sync_timing(manifest_ns: u64, upload_ns: u64, detailed: bool) -> str {
     "Source synced · $total (manifest $manifest ms, rsync $transfer_ms ms)"
 }
 
-priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_local: bool, seed: str) -> u8
+priv fn run_session(s: Session, tmp: str, request: Request, mut output: str, p: Plan, seed: str) -> u8
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
@@ -291,9 +308,12 @@ priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_loc
     defer close_watcher(move watch)
     let pulse = Pulse {}
     errdefer release(s, "cancel")
-    let remote_hash = prepare(s, watch, mut pulse)?
-    if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } }
-    if seed.is_empty() {
+    let cargo = request.toolchain == "cargo"
+    let remote_hash = prepare(s, watch, mut pulse, cargo)?
+    if cargo {
+        verify_rust(s, watch, mut pulse, p)?
+    } else if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } }
+    if !cargo && seed.is_empty() {
         let hash_cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
         hash_cmd.stdout = .Capture
         let hash = std.sys.Process.run_status(hash_cmd) ?? fail Problem { message: "sha256sum unavailable", code: 75 }
@@ -304,7 +324,7 @@ priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_loc
     notice("Worker ready · ${elapsed(std.sys.Clock.now() - s.requested)}")
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     let started = std.sys.Clock.now()
-    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}"))?
+    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", cargo))?
     let upload_ns = std.sys.Clock.now() - started
     notice(sync_timing(s.manifest_ns, upload_ns, (std.sys.Env.var("BLOOD_BOILER_TIMING") ?? "") == "1"))
     upload(s, watch, mut pulse, ["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
@@ -320,10 +340,13 @@ priv fn run_session(s: Session, tmp: str, request: Request, output: str, run_loc
         command.push("BLOOD_TOOLCHAIN_ACTIVE=1")
     }
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
-    let result = supervised(s, watch, mut pulse, std.sys.argv_command(command), run_local)?
+    let binaries = cargo && request.args[0] == "build"
+    let result = supervised(s, watch, mut pulse, std.sys.argv_command(command), binaries || p.program is .Some)?
     let code = status(result.status)
-    if code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
-    if code == 0 && output != "" {
+    if !cargo && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
+    if code == 0 && binaries {
+        output = fetch_binaries(s, watch, mut pulse, result.stdout, p)?
+    } else if code == 0 && output != "" {
         upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
     interrupted(watch)?
