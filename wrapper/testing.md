@@ -19,98 +19,12 @@ Start in the repository root. The loopback fixture acts as both the AWS CLI and
 the Tailscale SSH transport for this test only. It runs the real worker, rsync
 and Blood compiler locally. No credentials or cloud resources are required.
 
-```sh
-(
-  set -eu
-  export BLOOD_REAL="$HOME/.blood/bin/blood"
-  sandbox="$(mktemp -d /tmp/blood-boiler.XXXXXXXX)"
-  trap 'rm -rf "$sandbox"' EXIT
-  mkdir "$sandbox/bin" "$sandbox/server"
-  git init -q "$sandbox/client"
-  (cd worker && "$BLOOD_REAL" build --dev worker.main -o "$sandbox/worker")
-  (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/wrapper")
-  (cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$sandbox/bin/tailscale")
-  ln -s tailscale "$sandbox/bin/aws"
-  export PATH="$sandbox/bin:$PATH" BLOOD_WORKER="$sandbox/worker"
-  export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BLOOD_REMOTE=always
-  unset BLOOD_BOILER_HOST BLOOD_DB
-  cd "$sandbox/client"
-  echo 'Package { name: "probe" }' > package.blood
-  echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
-  touch .env untracked later-ignored
-  wrapper build --dev probe.main -o "$sandbox/result file"
-  "$sandbox/result file"
-  wrapper run probe.main -- "two words"
-  set -- "$sandbox"/server/workspaces/*/src
-  test -f "$1/untracked"
-  test -f "$1/later-ignored"
-  test ! -e "$1"/.env
-  rm untracked
-  echo later-ignored > .gitignore
-  wrapper check
-  test ! -e "$1"/untracked
-  test ! -e "$1"/later-ignored
-  test -z "$(ls -A "$sandbox/server/jobs")"
-)
-```
+Run [`./wrapper/test-blood.sh`](test-blood.sh). Set `BLOOD_REAL` if your original compiler is outside `~/.blood/bin`.
 
-To exercise self-hosting with a real source checkout, set `BLOOD_SOURCE` to
-the absolute path of a local Blood Git repository. Run the following inside
-the subshell above before cleanup. It checks the committed revision and uses
-the loopback worker, so allow time for a full local compiler build.
-
-```sh
-mkdir "$sandbox/archive"
-git -C "$BLOOD_SOURCE" archive HEAD | tar -x -C "$sandbox/archive"
-cd "$sandbox/archive"
-git init -q
-git add -f -- .
-BLOOD_STD_STORE=0 wrapper build --dev blood.drive.main -o "$sandbox/compiler"
-"$sandbox/compiler" --version
-set -- "$sandbox"/server/workspaces/*/seed
-test "$#" = 1
-cmp "$BLOOD_REAL" "$1"
-```
+For the optional self-hosting test, run `./wrapper/test-blood.sh /absolute/path/to/blood`. The script archives the committed revision from that local Git checkout, builds the compiler through loopback and compares the remote seed with the local compiler. Allow time for a full compiler build.
 
 ## Linux concurrency and cancellation check
 
-Run this from the repository root after packaging, on a test host with a
-working systemd user manager. It starts four short-lived sleep processes in
-separate scopes, queues a fifth and checks that cancellation frees a slot.
-It uses a temporary root and does not make AWS or Tailscale calls.
+Run [`./worker/test-slots.sh`](../worker/test-slots.sh) from the repository root with a working systemd user manager and a built `dist/worker`. Set `BLOOD_WORKER` to test another worker binary by absolute path.
 
-```sh
-(
-  set -eu
-  export BLOOD_REAL=/bin/sleep BLOOD_WORKER="$PWD/dist/worker"
-  tmp=$(mktemp -d)
-  export BLOOD_BOILER_ROOT="$tmp"
-  prefix="verify-$$"
-  echo 4 >"$tmp/use-systemd"
-  job() { "$BLOOD_WORKER" "$1" "work-$2" "$prefix-$2"; }
-  active() { systemctl --user is-active --quiet "blood-job-$prefix-$1.scope"; }
-  cleanup() {
-    for n in 1 2 3 4 5; do job cancel "$n" || true; done
-    wait
-    rm -rf -- "$tmp"
-  }
-  trap cleanup EXIT
-  for n in 1 2 3 4 5; do
-    job reserve "$n" >/dev/null
-    echo '{"args":["60"],"cwd":"."}' >"$tmp/jobs/$prefix-$n/request.json"
-    job run "$n" &
-    if [ "$n" != 5 ]; then
-      for t in $(seq 1 50); do active "$n" && break; sleep 0.1; done
-      active "$n"
-    fi
-  done
-  sleep 1
-  for n in 1 2 3 4; do active "$n"; done
-  if active 5; then exit 1; fi
-  test -e "$tmp/jobs/$prefix-5/started"
-  job cancel 1
-  for t in $(seq 1 50); do active 5 && break; sleep 0.1; done
-  active 5
-  echo 'Four worktrees active and fifth admitted after cancellation.'
-)
-```
+The script fills four slots, queues a fifth job and kills the first launcher. It checks that all slots remain locked while the first scope survives. Cancelling that scope must then admit the queued job. The script uses temporary files and local systemd scopes.
