@@ -56,8 +56,7 @@ priv fn rust_next(step: RustStep, ok: bool, clippy: bool) -> RustStep {
     }
 }
 
-/// Resolve a stable release or a rustup channel. The client compares the complete rustc
-/// identity before uploading the checkout. Serialize first-use downloads.
+/// The client compares the complete rustc identity before uploading the checkout.
 priv fn prepare_rust(root: str, job: str, version: str, clippy: bool) -> u8
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if !rust_toolchain(version) { return 2 }

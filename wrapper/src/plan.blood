@@ -27,7 +27,7 @@ priv struct Plan {
     priv program: Option<Vec<str>> = .None,
 }
 
-/// Only named workspace entries. The arguments after "--" stay on the client.
+/// Arguments after "--" stay on the client.
 priv fn run_plan(args: Vec<str>, artifact: str) -> Option<Plan> {
     let entry: str = ""
     let mode: str = ""
@@ -115,8 +115,7 @@ priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
     .Some(Plan { args: words, output, compiler_build })
 }
 
-/// Only positional transport arguments go through SSH. Source names, compiler
-/// flags and the user's chosen local output path never become shell commands.
+/// SSH passes these paths to a shell. Keep compiler flags and local output paths out of it.
 priv fn safe_path(s: str) -> bool {
     if !s.starts_with("/") || s == "/" || s.split("/").contains("..") { return false }
     for c in s.chars() {

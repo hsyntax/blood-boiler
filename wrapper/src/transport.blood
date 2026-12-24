@@ -202,7 +202,6 @@ priv fn selected_file(root: str, name: [u8]) -> bool
     resolved != ".." && !resolved.starts_with("../")
 }
 
-/// Include only the parent directories needed to reach selected files.
 /// Adjacent Git entries often share the whole directory prefix.
 priv fn source_rules(root: str, files: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let rules = std.bytes.Bytes.with_capacity(files.len())

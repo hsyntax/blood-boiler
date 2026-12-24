@@ -79,8 +79,7 @@ priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> 
                         current = saved
                         continue
                     }
-                    // Every zone definitely rejected this request. Let the next
-                    // client poll retry the full list, retaining the launch token.
+                    // The next poll can retry all zones with the same token.
                     lease.subnet = zones[0].clone()
                 }
                 let transient = code == "VcpuLimitExceeded" || code == "InsufficientInstanceCapacity"

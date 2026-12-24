@@ -19,18 +19,14 @@ By default, after **10 minutes idle**, the worker saves Blood caches and crates.
 
 1. **Deploy once.** [Package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md). The first remote command starts the worker.
 2. **On each machine**, [review what gets uploaded](wrapper/README.md#input-boundary), then [install the shim](wrapper/README.md#install-or-update) alongside your compiler.
-3. **In your project**, run your usual commands. The first line on stderr tells you where each command runs.
+3. **In your project**, run your usual commands. Check stderr for `Worker ready` or `Local execution`.
 
 ```sh
-blood check
 blood test
 blood build --dev myapp.main -o /tmp/myapp
 
 # In a Rust workspace with the Cargo shim installed
 cargo check --workspace
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
 cargo run --bin server -- --port 8080
 ```
 
@@ -40,17 +36,17 @@ The shim syncs changes, including uncommitted edits and non-ignored untracked fi
 
 | `BOILER_REMOTE` | [Supported commands](wrapper/README.md#operation) |
 | --- | --- |
-| `auto` (default) | Prefer the worker. Allow local fallback before submission. |
+| `auto` (default) | Prefer the worker. Allow local fallback before submission, except for remote `cargo clean`. |
 | `always` | Require a worker or fail. |
 | `never` | Use the local compiler. |
 
-`BLOOD_REMOTE` remains a fallback when `BOILER_REMOTE` is unset. Source edits and Blood builds without `-o` stay local. Cargo builds return native binaries. Cargo keeps incremental builds on NVMe. Workers share eligible Rust compilation results through sccache and S3. The shim never replays a submitted job locally.
+`BLOOD_REMOTE` applies only when `BOILER_REMOTE` is unset. Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) stay local in every mode. The shim never replays a submitted job locally.
 
 ## Guides
 
 - [Build Blood from source](wrapper/README.md#build-blood-from-source) · [Uninstall the shim](wrapper/README.md#uninstall)
 - [Test locally without AWS](packaging/README.md#try-it-locally) · [Model verification](docs/verification.md) · [Verify a deployment](packaging/README.md#verify-a-deployment)
-- [Worker lifecycle](docs/worker.md) · [Concurrent builds](docs/worker.md#concurrency-and-storage) · [S3 caches](docs/worker.md#s3-snapshots)
+- [Worker lifecycle](docs/worker.md) · [Concurrent builds](docs/worker.md#concurrency-and-storage) · [Rust compilation cache](docs/worker.md#rust-compilation-cache) · [S3 snapshots](docs/worker.md#s3-snapshots)
 - [Terraform state](infra/README.md#terraform-state) · [Troubleshooting and cleanup](infra/README.md#operation-and-cleanup)
 
 AWS can still charge for storage, logs and controller activity while the worker is off.

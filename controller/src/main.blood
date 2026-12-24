@@ -26,8 +26,7 @@ priv fn serve() needs { std.sys.Env, Api, std.sys.Clock, std.sys.Stdio } fails {
         group: setting("BLOOD_SECURITY_GROUP")?,
     }
     while true {
-        // Curl appends the request ID outside the JSON. A literal control
-        // byte cannot occur inside a JSON payload.
+        // The transport separates the request ID with a byte forbidden in JSON.
         let raw = runtime("/next", "")?
         let pair = raw.split("\u{001e}")
         if pair.len() != 2 || pair[1].is_empty() { fail Problem { message: "missing Runtime API request id" } }

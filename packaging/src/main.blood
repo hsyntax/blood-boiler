@@ -1,5 +1,3 @@
-/// Build all native entry points and stage a portable, sealed Linux toolchain.
-/// Run from packaging/ using the real compiler, before installing the wrapper.
 namespace packaging;
 
 priv fn execute(dir: str, argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {

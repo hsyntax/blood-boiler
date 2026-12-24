@@ -1,7 +1,6 @@
 namespace worker;
 
-// This stand-in records both invocations outside the checkout. It also checks
-// that a successful fetch cannot leak output into compiler JSON or test logs.
+// Fetch output must stay out of compiler JSON and test logs.
 priv const PROBE: str = r#"#!/bin/sh
 set -eu
 case "$1" in
@@ -25,8 +24,6 @@ case "$1" in
 esac
 "#
 
-/// Compare the actual command's ordered trace and exit status to the model
-/// for every lockfile, offline policy and fetch outcome combination.
 priv fn check_sequence(root: str, locked: bool, client: bool, worker_offline: bool, outcome: str)
     needs { std.sys.Process, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
     let ws = "$root/workspace"
