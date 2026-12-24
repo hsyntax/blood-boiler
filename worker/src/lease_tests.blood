@@ -9,6 +9,7 @@ priv enum Phase { Free, Upload, Queued, Running, Fetch, Expired, Stopping }
 priv struct Workspace {
     priv owner: u64 = 0,
     priv phase: Phase = .Free,
+    priv detached: bool = false,
 }
 
 @derive(Copy, Eq, Hash)
@@ -26,7 +27,11 @@ priv fn slot(w: Workspace) -> bool { w.phase is .Running || w.phase is .Stopping
 priv fn stale(w: Workspace) -> bool { w.phase is .Expired || w.phase is .Stopping }
 
 @derive(Copy)
-priv struct Scheduler { priv ignore_slot: bool = false, priv ignore_owner: bool = false }
+priv struct Scheduler {
+    priv ignore_slot: bool = false,
+    priv ignore_owner: bool = false,
+    priv launcher_only: bool = false,
+}
 
 @derive(Eq, Hash)
 priv struct Action { priv verb: str, priv job: u64 = 0 }
@@ -43,7 +48,7 @@ impl verify.Model<Host, Action> for Scheduler {
         out.push(Action { verb: "retire" })
         out.push(Action { verb: "drain" })
         for job in 1..4 {
-            for verb in ["reserve", "renew", "run", "schedule", "finish", "release", "cancel", "expire", "reap"] {
+            for verb in ["reserve", "renew", "run", "schedule", "kill launcher", "finish", "release", "cancel", "expire", "reap"] {
                 out.push(Action { verb: verb.clone(), job })
             }
         }
@@ -80,12 +85,18 @@ impl verify.Model<Host, Action> for Scheduler {
                     w.phase = .Queued
                 },
                 "schedule" => {
-                    if !(w.phase is .Queued) || (slot(other) && !m.ignore_slot) { return .None }
+                    let held = slot(other) && !(m.launcher_only && other.detached)
+                    if !(w.phase is .Queued) || (held && !m.ignore_slot) { return .None }
                     w.phase = .Running
+                },
+                "kill launcher" => {
+                    if !slot(w) || w.detached { return .None }
+                    w.detached = true
                 },
                 "finish" => {
                     if !(w.phase is .Running) { return .None }
                     w.phase = .Fetch
+                    w.detached = false
                 },
                 "cancel" | "expire" => {
                     if stale(w) { return .None }
@@ -152,13 +163,16 @@ test "fenced workers drain under fair cleanup without overlapping slots" {
     let graph = spec.explore(.{ name: "worker" })
     let contended = false
     for i in 0..graph.states_len() {
-        if graph.get_cloned(i) is .Some(s) && s.left.phase is .Stopping && s.right.phase is .Queued { contended = true }
+        if graph.get_cloned(i) is .Some(s) && s.left.phase is .Stopping && s.left.detached && s.right.phase is .Queued { contended = true }
     }
     assert contended
     spec.liveness(graph, .{ name: "worker drain" })
     let broken = verify.spec<Scheduler, Host, Action>(Scheduler { ignore_slot: true })
     let stale_job = verify.spec<Scheduler, Host, Action>(Scheduler { ignore_owner: true })
+    let original = verify.spec<Scheduler, Host, Action>(Scheduler { launcher_only: true })
     verify.assert_all_break([
+        verify.breaks("launcher alone owns slot", original.try_explore(.{ name: "launcher death" }).verdict,
+            op: .Some("scheduler"), kind: .Some(.Custom("slot overcommitted"))),
         verify.breaks("ignore job ID", stale_job.try_explore(.{ name: "stale lease" }).verdict,
             op: .Some("lease"), kind: .Some(.Custom("stale job accepted"))),
         verify.breaks("ignore busy slot", broken.try_explore(.{ name: "unbounded scheduling" }).verdict,

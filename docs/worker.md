@@ -29,7 +29,7 @@ Ten minutes before the maximum lifetime, the worker stops admitting jobs and wai
 
 Cargo and Blood have separate workspace IDs even at the same path. Cargo defaults to seven build jobs per slot. The worker serializes first-use toolchain and Clippy installation under a lock. For Cargo, rsync stamps changed files on arrival so restored or backdated edits invalidate local build fingerprints.
 
-Deploy the worker and wrapper together. The wrapper renews its reservation every 20 seconds directly over Tailscale. After 90 seconds without renewal the worker can stop the named systemd scope and reclaim the workspace on the next heartbeat or reservation. Interrupting a job requests cancellation immediately. One worktree runs one command at a time. The default `c8id.8xlarge` has four concurrent slots. The larger `c8id.16xlarge` has eight. Each uses seven Blood workers with a systemd scope limited to seven CPUs worth of time, 14 GiB of memory and six hours. Competing jobs wait for a free slot.
+Deploy the worker and wrapper together. The wrapper renews its reservation every 20 seconds directly over Tailscale. After 90 seconds without renewal the worker can stop the named systemd scope and reclaim the workspace on the next heartbeat or reservation. Interrupting a job requests cancellation immediately. One worktree runs one command at a time. The default `c8id.8xlarge` has four concurrent slots. The larger `c8id.16xlarge` has eight. Each uses seven Blood workers with a systemd scope limited to seven CPUs worth of time, 14 GiB of memory and six hours. Competing jobs wait for a free slot. The scoped command inherits the locked slot descriptor, so losing the SSH launcher cannot free the slot while the build continues.
 
 ## Rust compilation cache
 

@@ -85,8 +85,8 @@ priv fn stop_scope(root: str, id: str) needs { std.sys.Process, std.sys.Fs } fai
     if scope_active(id)? { fail std.sys.io(.WouldBlock, "job scope still active") }
 }
 
-priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn build(root: str, ws: str, id: str, r: Request, pool: u64, slot: std.os.Fd) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let job = "$root/jobs/$id"
     let cwd = std.sys.Fs.resolve("$ws/src/${r.cwd}")?
     let src = std.sys.Fs.resolve("$ws/src")?
@@ -121,6 +121,13 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64) -> u8
             std.sys.arg(mut scoped, a)
         }
         for a in cmd.args { std.sys.arg(mut scoped, a) }
+        // systemd-run --scope executes in the caller's process tree. Pass the
+        // locked file description through exec so launcher death cannot free a
+        // running job's slot. Only this spawn inherits it. schedule closes the
+        // launcher's copy immediately after build returns, including on error.
+        let _ = std.os.Libc.fcntl(slot.borrow().raw_fd(), std.os.F_SETFD, 0) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "inherit build slot"),
+        }
         cmd = scoped
     }
     std.sys.in_dir(mut cmd, cwd)
@@ -140,7 +147,7 @@ priv fn expired(job: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { st
 }
 
 priv fn schedule(root: str, ws: str, id: str) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let job = "$root/jobs/$id"
     let r = std.json.decode<Request>(read("$job/request.json")?) ?? fail std.sys.io(.Invalid, "request.json")
     let slots = if std.sys.Fs.exists("$root/use-systemd")? && read("$root/use-systemd")?.trim() == "8" { 8u64 } else { 4u64 }
@@ -150,7 +157,7 @@ priv fn schedule(root: str, ws: str, id: str) -> u8
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
-                return build(root, ws, id, r, slots * 7)?
+                return build(root, ws, id, r, slots * 7, slot)?
             }
         }
         std.sys.Clock.sleep(std.time.millis(250))
@@ -186,7 +193,7 @@ priv fn can_start(draining: bool, stale: bool, started: bool) -> bool {
 }
 
 priv fn dispatch(root: str, action: str, job_id: Job) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let key = job_id.workspace
     let id = job_id.id
     if !valid_id(key) || !valid_id(id) { return 2 }
@@ -266,7 +273,7 @@ priv fn busy(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
     active
 }
 
-priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn start() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let root = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
     if !root.starts_with("/") || root == "/" { return 2 }
     let action = std.sys.Env.arg(0) ?? ""
@@ -284,7 +291,7 @@ priv fn start() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
         start() catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("worker: $path: ${kind.message()}"); 1u8 },
         }

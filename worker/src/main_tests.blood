@@ -18,7 +18,7 @@ test "reject paths that leave the worktree and database overrides" {
 }
 
 test "exclusive lease spans sync, run and fetch without blocking unrelated worktrees" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let t = std.r#test.TempDir.with_prefix("worker-test")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -96,7 +96,7 @@ test "worker restores before heartbeat and checkpoints before acknowledging a dr
 }
 
 test "expired and canceled jobs are reaped and stale commands cannot touch a new lease" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let t = std.r#test.TempDir.with_prefix("worker-reap")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
