@@ -44,7 +44,7 @@ The shim syncs changes, including uncommitted edits and non-ignored untracked fi
 | `always` | Require a worker or fail. |
 | `never` | Use the local compiler. |
 
-`BLOOD_REMOTE` remains a fallback when `BOILER_REMOTE` is unset. Source edits and Blood builds without `-o` stay local. Cargo builds return native binaries. Cargo keeps incremental builds on NVMe. Workers share eligible Rust compilation results through sccache and S3. The shim never replays a submitted job locally.
+Source edits and Blood builds without `-o` stay local. Cargo builds return native binaries. Cargo keeps incremental builds on NVMe. Workers share eligible Rust compilation results through sccache and S3. The shim never replays a submitted job locally.
 
 ## Guides
 

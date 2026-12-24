@@ -13,8 +13,8 @@ git init -q "$sandbox/client"
 (cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$sandbox/bin/tailscale")
 ln -s tailscale "$sandbox/bin/aws"
 export PATH="$sandbox/bin:$PATH" BLOOD_WORKER="$sandbox/worker"
-export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BLOOD_REMOTE=always
-unset BOILER_REMOTE BLOOD_BOILER_HOST BLOOD_DB
+export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BOILER_REMOTE=always
+unset BLOOD_BOILER_HOST BLOOD_DB
 cd "$sandbox/client"
 echo 'Package { name: "probe" }' > package.blood
 echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
@@ -25,11 +25,14 @@ cat > "$sandbox/probe-jobs" <<'EOF'
 set -eu
 test "$BLOOD_JOBS" = "$EXPECTED_JOBS"
 test -n "$BLOOD_DB"
+test "$BOILER_REMOTE" = never
 EOF
 chmod +x "$sandbox/probe-jobs"
 if BOILER_CPUS=0 wrapper check; then exit 1; fi
 if BLOOD_JOBS=8 wrapper check; then exit 1; fi
-EXPECTED_JOBS=2 BLOOD_REAL="$sandbox/probe-jobs" BLOOD_JOBS=2 wrapper check
+# With no override, a configured client still runs on the worker.
+(unset BOILER_REMOTE
+ EXPECTED_JOBS=2 BLOOD_REAL="$sandbox/probe-jobs" BLOOD_JOBS=2 wrapper check)
 EXPECTED_JOBS=3 BLOOD_REAL="$sandbox/probe-jobs" BOILER_CPUS=3 BLOOD_JOBS=6 wrapper check
 wrapper build --dev probe.main -o "$sandbox/result file"
 "$sandbox/result file"

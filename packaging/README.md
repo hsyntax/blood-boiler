@@ -14,7 +14,7 @@ Each component is a standalone Blood workspace. From the checkout root, run the 
 
 ```sh
 (
-  export BLOOD_REMOTE=never
+  export BOILER_REMOTE=never
   for component in controller worker cache wrapper; do
     (cd "$component" && blood pkg fetch && blood test src/ && blood check src/ && blood lint src/) || exit 1
   done
@@ -30,7 +30,7 @@ export BLOOD_REAL="$HOME/.blood/bin/blood"
 for component in controller worker cache wrapper; do
   (cd "$component" && "$BLOOD_REAL" pkg fetch) || exit 1
 done
-(cd packaging && BLOOD_REMOTE=never "$BLOOD_REAL" run packaging.main)
+(cd packaging && BOILER_REMOTE=never "$BLOOD_REAL" run packaging.main)
 ```
 
 This produces `dist/blood` and `dist/cargo` (the clients), `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and `controller/bootstrap`. Build the Blood client separately on other supported client platforms as described in the [wrapper guide](../wrapper/README.md).
@@ -48,11 +48,11 @@ export BLOOD_CONTROLLER="$(terraform -chdir=infra output -raw controller_name)"
 export AWS_REGION=us-west-2  # Set this to your deployment region.
 export PATH="$PWD/dist:$PATH"
 cd /path/to/your/blood/project
-BLOOD_REMOTE=always blood check
-BLOOD_REMOTE=always blood test
-BLOOD_REMOTE=always blood build --dev myapp.main -o /tmp/myapp
+BOILER_REMOTE=always blood check
+BOILER_REMOTE=always blood test
+BOILER_REMOTE=always blood build --dev myapp.main -o /tmp/myapp
 ```
 
-The examples require a worker so a local fallback cannot mask a deployment failure. Omit the prefix for the default `auto` mode. Set `BLOOD_REMOTE=never` for local-only work. Unrecognized commands and flags, source edits, and Blood builds without explicit output stay local in all modes. The [client guide](../wrapper/README.md) details supported invocations and file selection. The wrapper never automatically replays a submitted job on the client.
+The examples require a worker so a local fallback cannot mask a deployment failure. Omit the prefix for the default `auto` mode. Set `BOILER_REMOTE=never` for local-only work. Unrecognized commands and flags, source edits, and Blood builds without explicit output stay local in all modes. The [client guide](../wrapper/README.md) details supported invocations and file selection. The wrapper never automatically replays a submitted job on the client.
 
 For Rust, install the [Cargo client](../wrapper/README.md#rust-and-cargo) and use a fresh worker after applying the launch template. In a trusted Cargo workspace with a lockfile, run `BOILER_REMOTE=always cargo check --locked` and `BOILER_REMOTE=always cargo build --release --locked`. The worker downloads checksum-pinned rustup and sccache at boot, then installs Rust toolchains and Clippy on demand. Use `BOILER_CACHE_STATS=1` to check the compiler cache.

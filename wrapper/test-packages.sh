@@ -16,9 +16,9 @@ unset BLOOD_OFFLINE
 exec loopback "$@"
 SH
 chmod 755 "$sandbox/bin/tailscale"
-unset BOILER_REMOTE BLOOD_DB BLOOD_OFFLINE
+unset BLOOD_DB BLOOD_OFFLINE
 
-export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_BOILER_HOST=loopback BLOOD_REMOTE=always
+export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_BOILER_HOST=loopback BOILER_REMOTE=always
 export PATH="$sandbox/bin:$PATH" BLOOD_PKG_CACHE="$sandbox/local-cache"
 mkdir -p "$sandbox/server" "$sandbox/client/app"
 git init -q "$sandbox/client"

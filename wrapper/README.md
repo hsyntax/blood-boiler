@@ -42,19 +42,19 @@ blood --version
 ```
 
 `command -v blood` should point to `~/.local/bin/blood`. The version check runs locally.
-To verify the worker, run `BLOOD_REMOTE=always blood check` in a trusted Blood project under Git and look for `Worker ready`.
+To verify the worker, run `BOILER_REMOTE=always blood check` in a trusted Blood project under Git and look for `Worker ready`.
 
 ## Operation
 
-Both clients use `BOILER_REMOTE`, falling back to `BLOOD_REMOTE` and then `auto`. No prefix is needed.
+Blood and Cargo use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
 
 | Example | What happens |
 | --- | --- |
 | `blood test` | Prefer the worker. Local fallback is possible before submission. |
 | `blood build --dev myapp.main -o /tmp/myapp` | Download the executable after a successful remote build. |
 | `blood run myapp.main -- arg` | On Linux x86-64, build remotely and run locally with your environment and arguments. |
-| `BLOOD_REMOTE=always blood check` | Fail if the worker is unavailable. |
-| `BLOOD_REMOTE=never blood test` | Run locally, useful for tests that need local services, credentials or ignored fixtures. |
+| `BOILER_REMOTE=always blood check` | Fail if the worker is unavailable. |
+| `BOILER_REMOTE=never blood test` | Run locally, useful for tests that need local services, credentials or ignored fixtures. |
 
 Read-only `lint`, `bench` and `profile` also support remote execution. Source edits, script runs,
 builds without `-o` and unsupported flags stay local even in `always` mode.
@@ -63,7 +63,7 @@ The shim never replays a submitted job locally.
 When the synced Blood workspace or package root contains `package.lock`, the worker runs
 `blood pkg fetch` there before each remote command. A successful fetch is silent.
 A failure prints the fetch diagnostics and stops the job. The worker never updates
-the lockfile or receives your local Git credentials. Use `BLOOD_REMOTE=never`
+the lockfile or receives your local Git credentials. Use `BOILER_REMOTE=never`
 for dependencies that require local access.
 
 `BLOOD_OFFLINE=1` on the client or worker makes the worker use `pkg fetch --offline`.
@@ -177,7 +177,7 @@ and uses the checkout's `std/`. Build into a separate directory to protect the s
 
 ```sh
 stage="$(mktemp -d)"
-BLOOD_REMOTE=always blood build --dev blood.drive.main -o "$stage/blood"
+BOILER_REMOTE=always blood build --dev blood.drive.main -o "$stage/blood"
 "$stage/blood" --version
 BLOOD_STD_STORE=0 "$stage/blood" build --std-store "$stage/std-store"
 ```
@@ -194,7 +194,7 @@ Set `current` and `stage` to absolute toolchain directories. The index includes 
 ```sh
 git init -q
 git add -f -- .
-BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BLOOD_REMOTE=always \
+BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BOILER_REMOTE=always \
   "$HOME/.local/blood-boiler/bin/blood" build blood.drive.main -o "$stage/blood"
 ```
 

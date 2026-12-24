@@ -121,7 +121,7 @@ priv fn cargo_command(root: str, ws: str, job: str, args: Vec<str>, settings: Ve
     if !rust_toolchain(version) { fail std.sys.io(.Invalid, "Rust release") }
     let cmd = std.sys.command("env")
     cmd.args = ["CARGO_HOME=$root/cargo", "CARGO_TARGET_DIR=$ws/target",
-        "TMPDIR=$job/tmp", "BOILER_REMOTE=never", "BLOOD_REMOTE=never"]
+        "TMPDIR=$job/tmp", "BOILER_REMOTE=never"]
     let jobs = cpus
     for setting in settings {
         if !valid_setting(setting) { fail std.sys.io(.Invalid, "unsupported Cargo environment") }
