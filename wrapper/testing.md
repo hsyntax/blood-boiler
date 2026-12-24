@@ -23,6 +23,19 @@ Run [`./wrapper/test-blood.sh`](test-blood.sh). Set `BLOOD_REAL` if your origina
 
 For the optional self-hosting test, run `./wrapper/test-blood.sh /absolute/path/to/blood`. The script archives the committed revision from that local Git checkout, builds the compiler through loopback and compares the remote seed with the local compiler. Allow time for a full compiler build.
 
+## Locked Blood dependencies
+
+Run `./wrapper/test-packages.sh` from the repository root. It creates a temporary Git dependency,
+locks it locally and invokes the real worker from a workspace member. It checks a cold offline
+failure, a successful build, a warm offline check with the dependency repository removed,
+unchanged lockfiles, and rejection of a malformed lockfile. It needs no AWS or network access.
+
+Run `(cd worker && "$HOME/.blood/bin/blood" test src/packages_tests.blood)` for the
+[fetch model](../worker/src/packages_tests.blood). It compares the actual worker command
+against 24 combinations of lockfile presence, client and worker offline settings, and
+fetch success, failure or cancellation. The cancellation case sets the marker before the
+fetch exits. The systemd check below covers stopping a running job.
+
 ## Linux concurrency and cancellation check
 
 Run [`./worker/test-slots.sh`](../worker/test-slots.sh) from the repository root with a working systemd user manager and a built `dist/worker`. Set `BLOOD_WORKER` to test another worker binary by absolute path.

@@ -205,7 +205,12 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
             fail std.sys.io(kind, problem)
         },
     }
-    let request = Request { toolchain: if cargo { "cargo" } else { "blood" }, cargo_env: p.cargo_env.clone(), args: p.args.clone(), cwd: std.path.relative(root, cwd) }
+    let offline = std.text.lower((std.sys.Env.var("BLOOD_OFFLINE") ?? "").trim())
+    let request = Request {
+        toolchain: if cargo { "cargo" } else { "blood" },
+        cargo_env: p.cargo_env.clone(), args: p.args.clone(), cwd: std.path.relative(root, cwd),
+        offline: !cargo && (offline == "1" || offline == "true" || offline == "on" || offline == "yes"),
+    }
     let submitted = false
     let result = run_session(s, path, request, mut output, p, seed, mut submitted) catch {
         Problem { message, code } => {

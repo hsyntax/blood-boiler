@@ -8,6 +8,7 @@ priv struct Request {
     priv cargo_env: Vec<str> = [],
     priv args: Vec<str>,
     priv cwd: str,
+    priv offline: bool = false,
 }
 
 priv struct Plan {

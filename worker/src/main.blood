@@ -8,6 +8,7 @@ priv struct Request {
     priv cargo_env: Vec<str> = [],
     priv args: Vec<str>,
     priv cwd: str,
+    priv offline: bool = false,
 }
 
 priv fn valid_id(s: str) -> bool {
@@ -94,13 +95,7 @@ priv fn build(root: str, ws: str, id: str, r: Request, pool: u64, slot: std.os.F
     let cmd = if r.toolchain == "cargo" {
         cargo_command(root, ws, job, r.args, r.cargo_env)?
     } else {
-        let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
-        let cmd = std.sys.command("env")
-        cmd.args = ["BLOOD_DB=$ws/store", "BLOOD_OBJ_CACHE=$root/cache/objects",
-            "BLOOD_PKG_CACHE=$root/cache/packages", "BLOOD_JOBS=7", "BLOOD_JOBSERVER_SLOTS=$pool", "TMPDIR=$job/tmp",
-            "BLOOD_REMOTE=never", bin.clone()]
-        for a in r.args { std.sys.arg(mut cmd, a) }
-        cmd
+        blood_command(root, ws, job, r, pool)?
     }
     let cache = std.sys.Fs.open("$root/cache.lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move cache)
