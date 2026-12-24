@@ -2,7 +2,9 @@ namespace worker;
 
 // One service round models ideal equal-weight sharing under sustained CPU demand.
 // A stopping scope may still have runnable children until the last process exits.
-// Four quarter-vCPU units per vCPU represent 15/3 and 15/4 exactly.
+// Twelfths represent any integer budget split among one to four slots exactly.
+priv const CPU_UNITS: u64 = 12
+
 @derive(Copy, Eq, Hash, Show)
 priv enum CpuLoad { Idle, Blood, Cargo, BloodBlocked, CargoBlocked, Stopping }
 
@@ -13,6 +15,7 @@ priv fn cpu_runnable(load: CpuLoad) -> bool {
 @derive(Eq, Hash)
 priv struct CpuState {
     priv loads: Vec<CpuLoad>,
+    priv caps: Vec<u64>,
     priv grants: Vec<u64> = [], // Empty between service rounds.
 }
 
@@ -24,6 +27,21 @@ priv struct CpuModel {
     priv limits: BuildLimits,
     priv bypass_cargo: bool = false,
     priv count_blocked: bool = false,
+    priv mixed_caps: bool = false,
+    priv ignore_caps: bool = false,
+}
+
+// Satisfy smaller requests first, then divide the remaining budget equally.
+priv fn fair_share(demand: Vec<u64>, budget: u64) -> u64 {
+    let ordered = demand.clone()
+    ordered.sort()
+    let remaining = budget
+    for i in 0..ordered.len() {
+        let share = remaining / (ordered.len() - i)
+        if ordered[i] >= share { return share }
+        remaining -= ordered[i]
+    }
+    budget
 }
 
 impl verify.Named<CpuEvent> for CpuModel {
@@ -32,12 +50,29 @@ impl verify.Named<CpuEvent> for CpuModel {
 
 impl verify.Model<CpuState, CpuEvent> for CpuModel {
     fn init(m: Self, mut out: Vec<CpuState>) {
+        if m.mixed_caps {
+            // One round for each ordered tuple of four effective caps.
+            // Zero represents either an idle or a blocked job.
+            for code in 0..4096 {
+                let s = CpuState { loads: [], caps: [] }
+                let digits = code
+                for i in 0..4 {
+                    let cap = digits % 8
+                    digits /= 8
+                    s.caps.push(cap)
+                    s.loads.push(if cap == 0 { .Idle } else if i % 2 == 0 { .Blood } else { .Cargo })
+                }
+                out.push(move s)
+            }
+            return
+        }
         let loads: Vec<CpuLoad> = []
         for _ in 0..m.limits.slots { loads.push(.Idle) }
-        out.push(CpuState { loads: move loads })
+        out.push(CpuState { loads: move loads, caps: [7, 7, 7, 7] })
     }
-    fn actions(_m: Self, s: CpuState, mut out: Vec<CpuEvent>) {
+    fn actions(m: Self, s: CpuState, mut out: Vec<CpuEvent>) {
         out.push(.Tick)
+        if m.mixed_caps { return }
         for slot in 0..s.loads.len() {
             let load = s.loads[slot]
             if load is .Idle {
@@ -58,44 +93,53 @@ impl verify.Model<CpuState, CpuEvent> for CpuModel {
         }
     }
     fn step(m: Self, s: CpuState, a: CpuEvent) -> Option<CpuState> {
-        let n = CpuState { loads: s.loads.clone() }
+        let n = CpuState { loads: s.loads.clone(), caps: s.caps.clone() }
         if a is .Change { slot, next } {
             n.loads[slot] = next
             return .Some(move n)
         }
-        let contenders: u64 = 0
-        for load in s.loads {
-            if cpu_runnable(load) || (m.count_blocked && !(load is .Idle)) { contenders += 1 }
+        let demand: Vec<u64> = []
+        for i in 0..s.loads.len() {
+            let load = s.loads[i]
+            let cap = if m.ignore_caps { 7 } else { s.caps[i] }
+            let active = cpu_runnable(load) || (m.count_blocked && !(load is .Idle))
+            demand.push(if active { cap * CPU_UNITS } else { 0 })
         }
-        let share = std.num.min(7 * 4, m.limits.pool * 4 / std.num.max(1, contenders))
-        for load in s.loads {
+        let share = fair_share(demand, m.limits.pool * CPU_UNITS)
+        for i in 0..s.loads.len() {
+            let load = s.loads[i]
             let units = if !cpu_runnable(load) { 0 }
-                else if m.bypass_cargo && load is .Cargo { 7 * 4 }
-                else { share }
+                else if m.bypass_cargo && load is .Cargo { 7 * CPU_UNITS }
+                else { std.num.min(demand[i], share) }
             n.grants.push(units)
         }
         .Some(move n)
     }
     fn check(_m: Self, s: CpuState, mut broken: Vec<verify.FailureId>) {
         if s.grants.is_empty() { return }
-        let runnable: u64 = 0
+        let requested: u64 = 0
         let largest: u64 = 0
         let total: u64 = 0
         for i in 0..s.loads.len() {
-            let cap: u64 = if cpu_runnable(s.loads[i]) { 7 * 4 } else { 0 }
+            let cap: u64 = if cpu_runnable(s.loads[i]) { s.caps[i] * CPU_UNITS } else { 0 }
             if s.grants[i] > cap {
                 broken.push(verify.FailureId.invariant("cpu", .Custom("invalid scope grant")))
             }
-            if cap > 0 { runnable += 1 }
+            requested += cap
             largest = std.num.max(largest, s.grants[i])
             total += s.grants[i]
         }
-        if total > 15 * 4 {
+        if total > 15 * CPU_UNITS {
             broken.push(verify.FailureId.invariant("cpu", .Custom("slice exceeded")))
-        } else if total < std.num.min(runnable * 7 * 4, 15 * 4) {
+        } else if total < std.num.min(requested, 15 * CPU_UNITS) {
             broken.push(verify.FailureId.invariant("cpu", .Custom("capacity stranded")))
-        } else if largest * runnable != total {
-            broken.push(verify.FailureId.invariant("cpu", .Custom("unequal grants")))
+        } else {
+            // Every runnable slot gets either its full cap or the largest grant.
+            for i in 0..s.loads.len() {
+                if cpu_runnable(s.loads[i]) && s.grants[i] != std.num.min(s.caps[i] * CPU_UNITS, largest) {
+                    broken.push(verify.FailureId.invariant("cpu", .Custom("unequal grants")))
+                }
+            }
         }
     }
 }
@@ -116,7 +160,8 @@ impl verify.Temporal<CpuState, CpuEvent, u64, bool> for CpuModel {
 }
 
 test "four Blood and Cargo slots share the CPU budget and make progress" {
-    let limits = provide { std.sys.MemFs } {
+    let limits = provide { std.sys.MemFs, std.sys.Env.Test } {
+        mock_host("/proc", 16, 31549)?
         std.sys.Fs.make_dir_all("/root")?
         std.sys.write_text("/root/use-systemd", "4 15 7503\n")?
         build_limits("/root")?
@@ -126,11 +171,16 @@ test "four Blood and Cargo slots share the CPU budget and make progress" {
     // Every ordered mix of the six loads occurs both before and after a tick.
     assert graph.states_len() == 2 * 6 * 6 * 6 * 6
     spec.liveness(graph, .{ name: "cpu service" })
+    let mixed = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits, mixed_caps: true })
+    assert mixed.explore(.{ name: "mixed CPU caps" }).states_len() == 2 * 4096
     let service: Vec<verify.Property<u64>> = [.AlwaysEventually { pred: 0 }]
     let no_fairness: Vec<verify.Fairness<bool>> = []
     let escaped = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits, bypass_cargo: true })
     let stranded = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits, count_blocked: true })
+    let uncapped = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits, mixed_caps: true, ignore_caps: true })
     verify.assert_all_break([
+        verify.breaks("ignore per-job limits", uncapped.try_explore(.{ name: "uncapped" }).verdict,
+            op: .Some("cpu"), kind: .Some(.Custom("invalid scope grant"))),
         verify.breaks("scheduler never runs", spec.try_liveness_of(graph, service, no_fairness, .{ name: "unfair" }),
             kind: .Some(.Liveness)),
         verify.breaks("Cargo escapes slice", escaped.try_explore(.{ name: "unscoped Cargo" }).verdict,

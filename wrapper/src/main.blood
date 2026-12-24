@@ -134,6 +134,14 @@ priv fn may_fallback(mode: str, clean: bool, submitted: bool, code: u8) -> bool 
     mode == "auto" && !clean && !submitted && code == 75
 }
 
+priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
+    let .Some(value) = std.sys.Env.var(name) else { return 7 }
+    if value.len() != 1 || value.byte(0) < '1' || value.byte(0) > '7' {
+        fail Problem { message: "$name must be an integer from 1 to 7" }
+    }
+    std.num.parse_u64(value) ?? fail Problem { message: "invalid $name" }
+}
+
 priv fn run(cargo: bool, args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals }
     fails { std.sys.IoError, Problem }
@@ -159,6 +167,11 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
         if mode == "auto" { return local(cargo, args, "no remote controller configured")? }
         fail Problem { message: "set BLOOD_CONTROLLER or configure a remote worker" }
     }
+
+    // Invalid resource settings must fail before connecting to the worker.
+    let cpus = remote_limit("BOILER_CPUS")?
+    let blood_jobs = if cargo { 7u64 } else { remote_limit("BLOOD_JOBS")? }
+    if cargo && p.cargo_jobs is .None { let _ = remote_limit("CARGO_BUILD_JOBS")? }
 
     // A failed remote clean must never delete local artifacts as a fallback.
     let fallback = may_fallback(mode, clean, false, 75)
@@ -208,6 +221,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     let offline = std.text.lower((std.sys.Env.var("BLOOD_OFFLINE") ?? "").trim())
     let request = Request {
         toolchain: if cargo { "cargo" } else { "blood" },
+        cpus, blood_jobs,
         cargo_env: p.cargo_env.clone(), args: p.args.clone(), cwd: std.path.relative(root, cwd),
         offline: !cargo && (offline == "1" || offline == "true" || offline == "on" || offline == "yes"),
     }

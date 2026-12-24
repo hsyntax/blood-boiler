@@ -19,6 +19,18 @@ cd "$sandbox/client"
 echo 'Package { name: "probe" }' > package.blood
 echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
 touch .env untracked later-ignored
+# Capture the effective job count directly in the worker's compiler process.
+cat > "$sandbox/probe-jobs" <<'EOF'
+#!/bin/sh
+set -eu
+test "$BLOOD_JOBS" = "$EXPECTED_JOBS"
+test -n "$BLOOD_DB"
+EOF
+chmod +x "$sandbox/probe-jobs"
+if BOILER_CPUS=0 wrapper check; then exit 1; fi
+if BLOOD_JOBS=8 wrapper check; then exit 1; fi
+EXPECTED_JOBS=2 BLOOD_REAL="$sandbox/probe-jobs" BLOOD_JOBS=2 wrapper check
+EXPECTED_JOBS=3 BLOOD_REAL="$sandbox/probe-jobs" BOILER_CPUS=3 BLOOD_JOBS=6 wrapper check
 wrapper build --dev probe.main -o "$sandbox/result file"
 "$sandbox/result file"
 wrapper run probe.main -- "two words"

@@ -69,6 +69,21 @@ for dependencies that require local access.
 `BLOOD_OFFLINE=1` on the client or worker makes the worker use `pkg fetch --offline`.
 This requires a warm package cache. The client still contacts the worker.
 
+### Per-run CPU and job limits
+
+The default remote build can use seven compiler jobs and up to seven vCPUs of CPU time. Set `BOILER_CPUS` to limit CPU time for the whole remote build scope, including tests and child processes. Each limit accepts a single digit from 1 through 7.
+
+| Example | Remote behavior |
+| --- | --- |
+| `BLOOD_JOBS=2 blood check` | Use two compiler workers. Keep the default CPU quota. |
+| `BOILER_CPUS=3 blood test` | Limit the scope to three vCPUs and the compiler to three workers. |
+| `CARGO_BUILD_JOBS=2 cargo build` | Use two Cargo build jobs. Keep the default CPU quota. |
+| `BOILER_CPUS=3 cargo build -j 6` | Limit both CPU time and build parallelism to three. |
+
+Cargo's `-j` or `--jobs` takes precedence over `CARGO_BUILD_JOBS`. The worker caps either compiler's parallelism at `BOILER_CPUS`. The job settings alone leave the CPU quota unchanged. Shared capacity can reduce the CPU time a build receives. See [worker limits](../docs/worker.md#build-limits).
+
+These limits apply to remote jobs. A local fallback or a downloaded program started by `run` executes under the client's own resource limits. Unsupported flags, including out-of-range Cargo job flags, still take the local route.
+
 <details>
 <summary>Why did a command run locally?</summary>
 

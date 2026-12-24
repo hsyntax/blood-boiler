@@ -82,3 +82,42 @@ test "validate rustup channels before SSH and limit forwarded environment" {
         assert (try cargo_environment()).is_err()
     }
 }
+
+test "Cargo job options override the environment before the test delimiter" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CARGO_BUILD_JOBS", "6")
+        for flag in ["-j3", "-j=3", "--jobs=3"] {
+            let .Some(p) = cargo_plan(["test", flag.clone(), "--", "-j4"]) else { assert false; return }
+            assert p.args == ["test", "--", "-j4"]
+            assert cargo_environment(p.cargo_jobs)? == ["CARGO_BUILD_JOBS=3"]
+        }
+        for flag in ["-j", "--jobs"] {
+            let .Some(p) = cargo_plan(["run", flag.clone(), "2", "--", "-j4"]) else { assert false; return }
+            assert p.args == ["build"] && p.program == .Some(["-j4"])
+            assert cargo_environment(p.cargo_jobs)? == ["CARGO_BUILD_JOBS=2"]
+        }
+        std.sys.Env.Test.set("CARGO_BUILD_JOBS", "16")
+        assert (try cargo_environment()).is_err()
+        assert cargo_environment(.Some("3"))? == ["CARGO_BUILD_JOBS=3"]
+    }
+    for flag in ["-j0", "-j8", "-j=03", "--jobs=-1", "--jobs=", "--jobs=9"] {
+        assert cargo_plan(["build", flag.clone()]) is .None
+    }
+    assert cargo_plan(["build", "-j2", "--jobs=4"]) is .None
+}
+
+test "remote CPU and Blood worker settings accept one through seven" {
+    provide { std.sys.Env.Test } {
+        for name in ["BOILER_CPUS", "BLOOD_JOBS"] {
+            assert remote_limit(name)? == 7
+            for count in 1..8 {
+                std.sys.Env.Test.set(name, "$count")
+                assert remote_limit(name)? == count
+            }
+            for invalid in ["", "-1", "0", "8", "01", "3 ", "4.5", "1;echo"] {
+                std.sys.Env.Test.set(name, invalid)
+                assert (try remote_limit(name)).is_err()
+            }
+        }
+    }
+}

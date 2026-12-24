@@ -1,0 +1,66 @@
+namespace worker;
+
+@derive(Copy)
+priv enum ScopeMode { Local, Shared }
+
+@derive(Copy)
+priv struct BuildLimits {
+    priv mode: ScopeMode,
+    priv slots: u64,
+    priv pool: u64,
+    priv memory_mib: u64 = 14336,
+}
+
+/// Count the per-CPU records, excluding the aggregate "cpu" line.
+priv fn online_cpus(proc: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = 0u64
+    for line in read("$proc/stat")?.lines() {
+        if !line.starts_with("cpu") { continue }
+        let key = line.split(" ")[0]
+        if key == "cpu" { continue }
+        let _ = std.num.parse_u64(key[3..key.len()]) ?? fail std.sys.io(.Invalid, "$proc/stat")
+        count += 1
+    }
+    count
+}
+
+priv fn host_memory_mib(proc: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$proc/meminfo"
+    for line in read(path)?.lines() {
+        if line.starts_with("MemTotal:") && line.ends_with(" kB") {
+            let kb = std.num.parse_u64(line[9..line.len() - 3].trim()) ?? fail std.sys.io(.Invalid, path)
+            return kb / 1024
+        }
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+priv fn installed_root(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    root == "/srv/blood" || std.sys.Fs.resolve(root)? == "/srv/blood"
+}
+
+/// Derive the expected cloud-init profile from the host itself. The marker
+/// must agree exactly, including the 1.5 GiB reserve and whole-MiB rounding.
+priv fn build_limits(root: str) -> BuildLimits needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/use-systemd"
+    let deployed = installed_root(root)?
+    if !deployed && !std.sys.Fs.exists(path)? { return BuildLimits { mode: .Local, slots: 4, pool: 28 } }
+    let marker = read(path)?.trim()
+    // Integration tests use a temporary root and a synthetic Linux host.
+    let proc = if deployed { "/proc" } else { std.sys.Env.var("BLOOD_BOILER_PROC") ?? "/proc" }
+    let cpus = online_cpus(proc)?
+    let total = host_memory_mib(proc)?
+    if total <= 1536 { fail std.sys.io(.Invalid, "$proc/meminfo") }
+    let limits = match cpus {
+        16 => BuildLimits { mode: .Shared, slots: 4, pool: 15, memory_mib: (total - 1536) / 4 },
+        32 => BuildLimits { mode: .Shared, slots: 4, pool: 28 },
+        64 => BuildLimits { mode: .Shared, slots: 8, pool: 56 },
+        _ => fail std.sys.io(.Invalid, "unsupported worker CPU count $cpus"),
+    }
+    if limits.memory_mib == 0 || limits.memory_mib > 14336 || limits.slots * limits.memory_mib > total - 1536 {
+        fail std.sys.io(.Invalid, "worker memory budget")
+    }
+    let expected = "${limits.slots} ${limits.pool} ${limits.memory_mib}"
+    if marker != expected { fail std.sys.io(.Invalid, "$path (expected $expected)") }
+    limits
+}

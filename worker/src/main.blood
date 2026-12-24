@@ -5,6 +5,8 @@ namespace worker;
 @derive(std.Json)
 priv struct Request {
     priv toolchain: str = "blood",
+    priv cpus: u64 = 7,
+    priv blood_jobs: u64 = 7,
     priv cargo_env: Vec<str> = [],
     priv args: Vec<str>,
     priv cwd: str,
@@ -20,8 +22,10 @@ priv fn valid_id(s: str) -> bool {
 }
 
 priv fn valid_request(r: Request) -> bool {
+    if r.cpus < 1 || r.cpus > 7 || r.blood_jobs < 1 || r.blood_jobs > 7 { return false }
     if r.args.is_empty() || r.cwd.is_empty() || r.cwd.starts_with("/") || r.cwd.split("/").contains("..") { return false }
     if r.toolchain == "cargo" {
+        if !canonical_cargo_jobs(r.args) { return false }
         if r.args[0] == "clean" { return clean_args(r.args) }
         return r.args[0] == "check" || r.args[0] == "test" || r.args[0] == "build" || r.args[0] == "clippy"
     }
@@ -61,56 +65,35 @@ priv fn manager(program: str) -> std.sys.Command needs { std.sys.Process } fails
         "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus", program.clone(), "--user"])
 }
 
-/// PID ownership can change when SSH disappears. Query the named scope and
-/// fail closed if its manager cannot confirm that the cgroup is empty.
-priv fn scope_active(id: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn unit_property(root: str, unit: str, property: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = manager("systemctl")?
-    for arg in ["show", "--property=ActiveState", "--value", "blood-job-$id.scope"] { std.sys.arg(mut cmd, arg) }
+    for arg in ["show", "--property=$property", "--value", unit.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, root)
     cmd.stdout = .Capture
     std.sys.timeout(mut cmd, 3_000_000_000)
     let response = std.sys.Process.run_status(cmd)?
     if !(response.status is .Code { code: 0 }) || response.stdout.trim().is_empty() {
-        fail std.sys.io(.Invalid, "cannot inspect job scope")
+        fail std.sys.io(.Invalid, "cannot inspect $unit $property")
     }
-    let state = response.stdout.trim()
+    response.stdout.trim()
+}
+
+/// An SSH launcher can exit while its scope is still running or stopping.
+priv fn scope_active(root: str, id: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let state = unit_property(root, "blood-job-$id.scope", "ActiveState")?
     state != "inactive" && state != "failed"
 }
 
 priv fn stop_scope(root: str, id: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists("$root/use-systemd")? || !scope_active(id)? { return }
+    if !std.sys.Fs.exists("$root/use-systemd")? && !installed_root(root)? { return }
+    if !scope_active(root, id)? { return }
     let cmd = manager("systemctl")?
     std.sys.arg(mut cmd, "stop")
     std.sys.arg(mut cmd, "blood-job-$id.scope")
     std.sys.timeout(mut cmd, 8_000_000_000)
     let _ = std.sys.Process.run_status(cmd)?
-    if scope_active(id)? { fail std.sys.io(.WouldBlock, "job scope still active") }
-}
-
-@derive(Copy)
-priv enum ScopeMode { Local, Legacy, Shared }
-
-@derive(Copy)
-priv struct BuildLimits {
-    priv mode: ScopeMode,
-    priv slots: u64,
-    priv pool: u64,
-    priv memory_mib: u64 = 14336,
-}
-
-/// Cloud-init writes "slots aggregate-vcpus memory-mib" at boot. Older hosts
-/// only record the slot count and have no shared systemd slice.
-priv fn build_limits(root: str) -> BuildLimits needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "$root/use-systemd"
-    if !std.sys.Fs.exists(path)? { return BuildLimits { mode: .Local, slots: 4, pool: 28 } }
-    let fields = read(path)?.trim().split(" ")
-    if fields.len() != 1 && fields.len() != 3 { fail std.sys.io(.Invalid, path) }
-    let slots = std.num.parse_u64(fields[0]) ?? fail std.sys.io(.Invalid, path)
-    if slots != 4 && slots != 8 { fail std.sys.io(.Invalid, path) }
-    if fields.len() == 1 { return BuildLimits { mode: .Legacy, slots, pool: slots * 7 } }
-    let pool = std.num.parse_u64(fields[1]) ?? fail std.sys.io(.Invalid, path)
-    let memory_mib = std.num.parse_u64(fields[2]) ?? fail std.sys.io(.Invalid, path)
-    if pool == 0 || pool > slots * 7 || memory_mib == 0 || memory_mib > 14336 { fail std.sys.io(.Invalid, path) }
-    BuildLimits { mode: .Shared, slots, pool, memory_mib }
+    if scope_active(root, id)? { fail std.sys.io(.WouldBlock, "job scope still active") }
 }
 
 priv fn build(root: str, ws: str, id: str, r: Request, limits: BuildLimits, slot: std.os.Fd) -> u8
@@ -120,7 +103,7 @@ priv fn build(root: str, ws: str, id: str, r: Request, limits: BuildLimits, slot
     let src = std.sys.Fs.resolve("$ws/src")?
     if !valid_request(r) || !(cwd == src || cwd.starts_with("$src/")) { return 2 }
     let cmd = if r.toolchain == "cargo" {
-        cargo_command(root, ws, job, r.args, r.cargo_env)?
+        cargo_command(root, ws, job, r.args, r.cargo_env, r.cpus)?
     } else {
         blood_command(root, ws, job, r, limits.pool)?
     }
@@ -133,21 +116,20 @@ priv fn build(root: str, ws: str, id: str, r: Request, limits: BuildLimits, slot
     if r.toolchain != "cargo" || r.args[0] != "clean" {
         std.sys.write_text("$root/dirty", "1")?
     }
-    if !(limits.mode is .Local) {
+    if limits.mode is .Shared {
         let scoped = manager("systemd-run")?
-        if limits.mode is .Shared { std.sys.arg(mut scoped, "--slice=boiler.slice") }
+        std.sys.arg(mut scoped, "--slice=boiler.slice")
         // Keep cache and job locks in the scope if SSH takes the launcher down.
         // A delayed spawn after a cancellation cannot open the deleted job path.
         for a in ["--scope", "--quiet", "--unit=blood-job-$id.scope", "-p", "RuntimeMaxSec=6h",
-            "-p", "TimeoutStopSec=5s", "-p", "CPUQuota=700%", "-p", "MemoryMax=${limits.memory_mib}M",
+            "-p", "TimeoutStopSec=5s", "-p", "CPUQuota=${r.cpus}00%", "-p", "MemoryMax=${limits.memory_mib}M",
             "--", "flock", "-n", "$job/owner", "flock", "-s", "$root/cache.lock", "env"] {
             std.sys.arg(mut scoped, a)
         }
         for a in cmd.args { std.sys.arg(mut scoped, a) }
-        // systemd-run --scope executes in the caller's process tree. Pass the
-        // locked file description through exec so launcher death cannot free a
-        // running job's slot. Only this spawn inherits it. schedule closes the
-        // launcher's copy immediately after build returns, including on error.
+        // Keep the slot locked across exec and scope registration, even if the
+        // launcher dies. After registration, claim_scope_slot also checks for
+        // surviving children that closed their inherited descriptors.
         let _ = std.os.Libc.fcntl(slot.borrow().raw_fd(), std.os.F_SETFD, 0) catch {
             std.os.Errno { code } => fail std.sys.io_of(code, "inherit build slot"),
         }
@@ -169,17 +151,41 @@ priv fn expired(job: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { st
     std.sys.Clock.wall().ns - std.sys.Fs.stat("$job/live")?.modified.ns > 90_000_000_000i64
 }
 
+/// Called under the slot lock. Record the owner before launching so even a
+/// compiler crash with surviving, descriptor-free children cannot lose the
+/// association. A stale record is reusable only after systemd confirms exit.
+priv fn claim_scope_slot(root: str, index: u64, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$root/slot-$index.scope"
+    if std.sys.Fs.exists(path)? {
+        let prior = read(path)?
+        if !valid_id(prior) { fail std.sys.io(.Invalid, path) }
+        if scope_active(root, prior)? { return false }
+    }
+    // Renaming a complete record leaves the previous owner intact on error.
+    let tmp = "$root/jobs/$id/slot"
+    std.sys.write_text(tmp, id)?
+    std.sys.Fs.rename(tmp, path)?
+    true
+}
+
 priv fn schedule(root: str, ws: str, id: str) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let job = "$root/jobs/$id"
     let r = std.json.decode<Request>(read("$job/request.json")?) ?? fail std.sys.io(.Invalid, "request.json")
     let limits = build_limits(root)?
+    if limits.mode is .Shared {
+        // systemd can create a slice without a backing unit or a CPU limit.
+        let quota = unit_property(root, "boiler.slice", "CPUQuotaPerSecUSec")?
+        if quota != "${limits.pool}s" { fail std.sys.io(.Invalid, "unexpected boiler.slice CPU quota: $quota") }
+    }
     loop {
         if expired(job)? { return 130 }
         for i in 0..limits.slots {
             let slot = std.sys.Fs.open("$root/slot-$i", .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move slot)
             if take_lock(slot)? {
+                if limits.mode is .Shared && !claim_scope_slot(root, i, id)? { continue }
                 return build(root, ws, id, r, limits, slot)?
             }
         }

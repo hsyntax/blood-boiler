@@ -29,17 +29,19 @@ Ten minutes before the maximum lifetime, the worker stops admitting jobs and wai
 
 Cargo and Blood have separate workspace IDs even at the same path. The worker serializes first-use toolchain and Clippy installation under a lock. For Cargo, rsync stamps changed files on arrival so restored or backdated edits invalidate local build fingerprints.
 
-Deploy the worker and wrapper together. The wrapper renews its reservation every 20 seconds directly over Tailscale. After 90 seconds without renewal the worker can stop the named systemd scope and reclaim the workspace on the next heartbeat or reservation. Interrupting a job requests cancellation immediately. One worktree runs one command at a time. Competing jobs wait for a free slot. The scoped command inherits the locked slot descriptor, so losing the SSH launcher cannot free the slot while the build continues.
+Deploy the worker and wrapper together. The wrapper renews its reservation every 20 seconds directly over Tailscale. After 90 seconds without renewal the worker can stop the named systemd scope and reclaim the workspace on the next heartbeat or reservation. Interrupting a job requests cancellation immediately. One worktree runs one command at a time. Competing jobs wait for a free slot. The worker records the owning scope under the slot lock before launch. The scoped command inherits that lock through startup. Before reusing a slot, the worker checks the previous scope with systemd. Even a surviving child that closed all inherited descriptors keeps the slot occupied until its scope exits.
 
 ## Build limits
 
-Each command runs in its own systemd scope for up to six hours. Blood and Cargo default to seven parallel jobs. Each scope can use up to seven vCPUs of CPU time. All scopes share the `boiler.slice` CPU quota with equal weights. The Blood jobserver also uses the shared CPU budget as its slot count.
+Each command runs in its own systemd scope for up to six hours. Blood and Cargo default to seven parallel jobs. Each scope can use up to seven vCPUs of CPU time. [Per-run limits](../wrapper/README.md#per-run-cpu-and-job-limits) let you lower the CPU cap with `BOILER_CPUS` or reduce compiler parallelism with `BLOOD_JOBS`, `CARGO_BUILD_JOBS` or Cargo's `-j`. The worker caps compiler parallelism at the requested CPU limit. All scopes share the `boiler.slice` CPU quota with equal weights. The Blood jobserver also uses the shared CPU budget as its slot count.
 
 | Instance type | Concurrent slots | Shared vCPU limit | Memory limit per slot |
 | --- | ---: | ---: | ---: |
 | `c8id.4xlarge` (default) | 4 | 15 | (Linux `MemTotal` − 1.5 GiB) ÷ 4, rounded down to MiB |
 | `c8id.8xlarge` | 4 | 28 | 14 GiB |
 | `c8id.16xlarge` | 8 | 56 | 14 GiB |
+
+At startup, cloud-init writes the slot count, shared vCPU limit and memory limit in MiB to `/srv/blood/use-systemd`. The worker checks these values against the host’s online CPU count and memory, then checks the configured `boiler.slice` quota before scheduling. A missing or mismatched profile, including a legacy slot count alone, prevents builds. Replace older workers with a fresh cloud-init instance when deploying the new wrapper and worker.
 
 On the default worker, two CPU-bound builds can each use seven vCPUs. Four equally busy builds can each use about 3.75 vCPUs. When a build blocks or finishes, the others can use the available CPU time up to their individual limits. Each slot keeps its own hard memory limit throughout the build.
 

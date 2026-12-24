@@ -19,7 +19,7 @@ Start in the repository root. The loopback fixture acts as both the AWS CLI and
 the Tailscale SSH transport for this test only. It runs the real worker, rsync
 and Blood compiler locally. No credentials or cloud resources are required.
 
-Run [`./wrapper/test-blood.sh`](test-blood.sh). Set `BLOOD_REAL` if your original compiler is outside `~/.blood/bin`.
+Run [`./wrapper/test-blood.sh`](test-blood.sh). Set `BLOOD_REAL` if your original compiler is outside `~/.blood/bin`. Both loopback scripts check the compiler job counts under `BOILER_CPUS`. The [systemd check](#linux-concurrency-and-cancellation-check) exercises the Linux quota.
 
 For the optional self-hosting test, run `./wrapper/test-blood.sh /absolute/path/to/blood`. The script archives the committed revision from that local Git checkout, builds the compiler through loopback and compares the remote seed with the local compiler. Allow time for a full compiler build.
 
@@ -38,6 +38,6 @@ fetch exits. The systemd check below covers stopping a running job.
 
 ## Linux concurrency and cancellation check
 
-Run [`./worker/test-slots.sh`](../worker/test-slots.sh) from the repository root with a working systemd user manager and a built `dist/worker`. Set `BLOOD_WORKER` to test another worker binary by absolute path.
+Run [`./worker/test-slots.sh`](../worker/test-slots.sh) from the repository root with Python 3, a working systemd user manager, cgroup v2 and a built `dist/worker`. Set `BLOOD_WORKER` to test another worker binary by absolute path. Use a test account with no configured `boiler.slice` or active builds. The script temporarily installs a runtime slice and reloads the user manager.
 
-The script fills four slots with stand-ins for Blood and Cargo and checks the slice, per-job limits and compiler job counts. The Cargo stand-in dies with a child still running. The script queues a fifth job and kills the first Blood launcher. Both surviving scopes must keep their slots locked until cleanup. Cancelling the first job must admit the queued job, and releasing the failed Cargo job must stop its surviving child. The script uses temporary files and local systemd scopes.
+The script checks that the worker rejects an unlimited parent slice, then verifies the configured 15-vCPU budget in the kernel. It fills four slots with stand-ins for Blood and Cargo and checks the per-job limits and compiler job counts. The Cargo stand-in dies with a child that closed its inherited descriptors. The script queues a fifth job and kills the first Blood launcher. Both surviving scopes must keep their slots occupied until cleanup. Cancelling the first job must admit the queued job, and releasing the failed Cargo job must stop its surviving child.
