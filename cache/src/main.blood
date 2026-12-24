@@ -8,8 +8,7 @@ priv struct Manifest {
 
 priv fn load_manifest(prefix: str, scratch: str) -> Manifest needs { Bucket, std.sys.Fs } fails { std.sys.IoError } {
     let path = "$scratch/latest.json"
-    // An empty prefix is the only case where publishing without a prior generation
-    // is safe. A permissions or transport failure must leave the manifest alone.
+    // Only a confirmed missing manifest permits a fresh start. A failed read must abort.
     if !Bucket.has_manifest(prefix)? { return Manifest { current: "", previous: "" } }
     Bucket.copy("$prefix/latest.json", path)?
     let json = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid, "cache manifest")
@@ -61,7 +60,6 @@ priv fn snapshot(root: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Pro
 }
 
 priv fn next_manifest(old: Manifest, good: str, sum: str) -> Option<Manifest> {
-    // Only a fresh prefix or a locally verified generation can be advanced.
     // A killed or failed cold restore must not evict either usable snapshot.
     if !old.current.is_empty() && (good.is_empty() || good != old.current && good != old.previous) {
         return .None

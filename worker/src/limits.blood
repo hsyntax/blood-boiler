@@ -11,7 +11,6 @@ priv struct BuildLimits {
     priv memory_mib: u64 = 14336,
 }
 
-/// Count the per-CPU records, excluding the aggregate "cpu" line.
 priv fn online_cpus(proc: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let count = 0u64
     for line in read("$proc/stat")?.lines() {
@@ -39,8 +38,7 @@ priv fn installed_root(root: str) -> bool needs { std.sys.Fs } fails { std.sys.I
     root == "/srv/blood" || std.sys.Fs.resolve(root)? == "/srv/blood"
 }
 
-/// Derive the expected cloud-init profile from the host itself. The marker
-/// must agree exactly, including the 1.5 GiB reserve and whole-MiB rounding.
+/// Match cloud-init's 1.5 GiB reserve and whole-MiB rounding.
 priv fn build_limits(root: str) -> BuildLimits needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let path = "$root/use-systemd"
     let deployed = installed_root(root)?

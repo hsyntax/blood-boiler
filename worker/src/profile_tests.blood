@@ -80,7 +80,7 @@ priv fn check_launch(m: Machine, marker: str, tool: str, wrong_quota: str = "")
 test "both compilers launch within the shared CPU and memory budgets of each profile" {
     provide { std.sys.Host, std.os.Libc } {
         for tool in ["blood", "cargo"] {
-            // The deployed host reports 31549 MiB, leaving one MiB after rounding.
+            // One MiB remains after rounding down the per-slot limit.
             check_launch(Machine { cpus: 16, slice: 15, total_mib: 31549 }, "4 15 7503\n", tool)?
             check_launch(Machine { cpus: 32, slice: 28, total_mib: 65536 }, "4 28 14336\n", tool)?
             check_launch(Machine { cpus: 64, slice: 56, total_mib: 131072 }, "8 56 14336\n", tool)?

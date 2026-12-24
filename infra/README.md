@@ -1,6 +1,6 @@
 # Builder infrastructure
 
-Use one deployment per trusted team. Terraform owns the launch template. The controller owns the EC2 instances created from it. Applying Terraform creates persistent resources and starts the minute timer. The first client request starts billable compute.
+Use one deployment per trusted team. Terraform provisions the launch template and starts the watchdog. The controller launches EC2 instances on demand, outside Terraform state.
 
 ## Prerequisites
 
@@ -77,11 +77,11 @@ aws s3api head-bucket --bucket "$statebucket" --expected-bucket-owner "$account"
   terraform init -backend-config="bucket=$statebucket" -backend-config="region=$AWS_REGION"
 ```
 
-On a new machine use the plain command above. Check `terraform state list` and `terraform output` before making changes. If an existing deployment appears empty, stop and verify the account, bucket, key and workspace. Leave local state files and `.terraform/` on the original machine.
+Check `terraform state list` and `terraform output` before making changes. If an existing deployment appears empty, stop and verify the account, bucket, key and workspace. Leave local state files and `.terraform/` on the original machine.
 
 ### Recover deployment inputs on a new machine
 
-Reading state needs only backend access. For a plan or apply, also set up provider credentials, restore your custom variables and supply the deployment artifacts. To reuse the deployed versions in a fresh checkout, run this from `infra/` with read access to the artifact bucket. It reconstructs the region, image digest and idle interval. Supply any other overrides separately.
+Reading state needs only backend access. To plan or apply from a fresh checkout, configure provider credentials and restore your overrides. This script recovers the region, image digest and idle interval from state and downloads the deployed artifacts from S3 with read access to the builder bucket.
 
 ```bash
 (
@@ -139,25 +139,25 @@ Attach the policy identified by `terraform output -raw client_policy_arn` to you
 
 ## Operation and cleanup
 
-The controller starts in the first eligible zone. After a definitive `InsufficientInstanceCapacity` response it records the next subnet and tries it in the same invocation. An ambiguous launch stays in its recorded subnet because [EC2 client tokens are zonal when you specify a subnet](https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-idempotency.html). Wait for pending launches and live workers to clear before replacing subnets. The original subnet uses `10.67.0.0/24`. Fallback subnets use a secondary `10.67.1.0/24` VPC range and share the same internet route, S3 gateway endpoint and worker security group.
+After `InsufficientInstanceCapacity`, the controller tries the next eligible zone immediately. An ambiguous launch stays in its recorded subnet because [EC2 client tokens are zonal when you specify a subnet](https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-idempotency.html). Wait for pending launches and live workers to clear before replacing [subnets](network.tf).
 
-Each deployment spans eligible zones in one region. [EC2–S3 transfers within the region are free](https://aws.amazon.com/s3/faqs/), even when workers start in different zones. S3 requests and storage are still billed. Another region needs its own infrastructure and tailnet identity configuration. Independent stacks have separate leases and caches, and automatic cross-region failover is not implemented.
+[Regional EC2–S3 transfers are free](https://aws.amazon.com/s3/faqs/), even across zones. S3 requests and storage are still billed. Each region needs its own deployment, tailnet identity, lease and caches. There is no automatic cross-region failover.
 
 On a quick restart, EC2 can still count the previous instance against the regional vCPU quota. For the first 90 seconds after a launch request, the controller treats `VcpuLimitExceeded` and a capacity rejection from every eligible zone as pending. The next client poll retries with the original EC2 client token. After a capacity shortage it starts again at the first zone. Persistent errors appear in the Lambda logs and fail the acquisition.
 
-The default idle interval is 600 seconds from the last acquisition or busy heartbeat. Draining starts on the first idle heartbeat after that threshold. Allow additional time for the final cache upload and EC2 termination. The hard lifetime limit defaults to 21,600 seconds, including active jobs. Configure `idle_seconds` and `max_seconds` before deployment.
+Set `idle_seconds` (default 600) and `max_seconds` (default 21,600) before deployment. The first heartbeat starts the idle clock. Acquisitions and busy heartbeats reset it. Allow time for the next idle heartbeat, final upload and termination. The [hard lifetime limit](../docs/worker.md#shutdown-and-recovery) can interrupt active jobs.
 
 To verify a restart, record the worker instance ID and wait for EC2 to report `terminated`. Read `current` from the matching cache prefix's `latest.json` in S3. Start another build and check the new instance ID. Before its first checkpoint, `/srv/blood/restored` on the new worker should contain that digest. A successful checkpoint also updates this file.
 
 If startup fails, inspect the Lambda log group and the EC2 console output. For a running instance an administrator can inspect the cloud-init output and the `blood-tailnet` and `blood-worker` systemd journals. Check that `/srv/blood` is a mount and that the worker's user manager exposes CPU and memory controllers. As `builder`, inspect `cat /srv/blood/use-systemd` for the slot count, shared CPU budget and memory limit per slot in MiB. During a build, `systemctl --user show boiler.slice -p CPUQuotaPerSecUSec` should report `15s` on the default worker.
 
-As an independent backstop, cloud-init arms `blood-lifetime.timer` before formatting disks or installing packages. At `max_seconds + 120` seconds after boot it powers off the instance. The launch template makes guest shutdown terminate the instance. Verify with `systemctl list-timers blood-lifetime.timer`. This requires the guest to reach cloud-init and systemd to remain functional. An instance reboot starts a new guest timer. The scheduled controller separately checks for orphaned instances. Check the `<name>-controller-errors` CloudWatch alarm for Lambda errors including failed watchdog invocations. The alarm has no outbound notification action by default.
+Verify the independent shutdown timer with `systemctl list-timers blood-lifetime.timer`. Cloud-init arms it before provisioning. If systemd remains functional, the guest powers off `max_seconds + 120` seconds after boot and EC2 terminates the instance. Rebooting resets the timer. Check the `<name>-controller-errors` CloudWatch alarm for Lambda errors, including failed watchdog invocations. The alarm sends no notifications by default.
 
-Use `ami_id` to pin a Canonical Ubuntu 24.04 amd64 image in the selected region. The default picks the latest matching AMI at deployment. Package repositories can still supply newer builds during startup. The S3 cache scope covers the AMI ID, toolchain archive, cache helper, installed package versions, and hashes of clang and ld.lld. Changes to these inputs start a fresh cache. This fingerprint is computed once during provisioning, so avoid in-place package upgrades on a running worker.
+Use `ami_id` to pin a Canonical Ubuntu 24.04 amd64 image. The default selects the latest matching AMI at deployment. Even with a pin, newer packages at boot can change the [snapshot cache key](../docs/worker.md#s3-snapshots). Avoid in-place upgrades because the worker computes the key only during provisioning.
 
-The worker only formats the one device identified as Amazon EC2 NVMe Instance Storage. It fails startup when that disk is missing or ambiguous. The disposable 20 GiB root volume is encrypted and deleted on termination. Avoid stopping and restarting workers because the instance store will be erased. Cache objects expire after 30 days by object age. Incomplete uploads expire after one day. The bucket's bootstrap artifacts and ECR images remain billable between builds. The log group retains seven days of logs.
+Startup formats exactly one Amazon EC2 NVMe Instance Storage disk and fails if it is missing or ambiguous. Stopping the worker erases that disk, and termination also deletes the encrypted 20 GiB root volume. Cache objects expire after 30 days. Bootstrap artifacts and ECR images remain billable between builds. Logs expire after seven days.
 
-Before destroying the stack, stop issuing builds, let the controller drain the worker and verify in EC2 that there are no live instances tagged `Project=<name>` and `Role=worker`. The Terraform state cannot terminate a worker launched by Lambda. Detach client policies first. The bucket and ECR repository deliberately refuse deletion while nonempty. When decommissioning, remove the disposable `cache/` prefix in the stack bucket and the stack's controller images after confirming no consumers remain. Terraform manages the bootstrap objects and removes them during destroy. Remove any dedicated tailnet policy entries separately.
+Before destroying the stack, stop issuing builds, let the controller drain the worker and verify in EC2 that there are no live instances tagged `Project=<name>` and `Role=worker`. Terraform cannot terminate workers launched by Lambda. Detach client policies first. The bucket and ECR repository deliberately refuse deletion while nonempty. When decommissioning, remove the disposable `cache/` prefix in the stack bucket and the stack's controller images after confirming no consumers remain. Terraform manages the bootstrap objects and removes them during destroy. Remove any dedicated tailnet policy entries separately.
 
 ## Offline validation
 

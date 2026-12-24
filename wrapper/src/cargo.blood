@@ -72,7 +72,6 @@ priv fn clean_plan(mut p: Plan, args: Vec<str>) -> bool {
     !value
 }
 
-/// Only lint levels and names may follow Clippy's delimiter.
 priv fn lint_args(args: Vec<str>) -> bool {
     let flags: Vec<str> = ["-D", "-W", "-A", "-F", "--deny", "--warn", "--allow", "--forbid"]
     let value = false
@@ -348,7 +347,6 @@ priv struct CargoMessage {
     priv success: Option<bool>,
 }
 
-/// Only accept top-level binaries under the worker-assigned target directory.
 /// Never use arbitrary paths from build output as local destinations or SSH arguments.
 priv fn binary_names(messages: str, remote_dir: str) -> Vec<str> fails { Problem } {
     let names: Vec<str> = []

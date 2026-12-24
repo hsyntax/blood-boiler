@@ -124,15 +124,13 @@ priv fn advance(mut lease: Lease, event: Event, now: u64, token: str, cfg: Confi
         return .Terminate
     }
     if silence >= 90 { return .Wait }
-    // Stop new admissions while existing jobs finish. Only a worker holding
-    // the admission lock can confirm it is safe to take the final snapshot.
+    // Both drain paths require an idle heartbeat under the worker's admission
+    // lock. A tick could race a newly queued job.
     if cfg.maximum - age <= 600 {
         if !report || event.busy { return .Retire }
         lease.draining = now
         return .Drain
     }
-    // Only a fresh empty worker report holds the admission lock, so a tick
-    // cannot race a newly queued job into a premature drain.
     if report && !event.busy && elapsed(now, lease.activity) >= cfg.idle {
         lease.draining = now
         return .Drain

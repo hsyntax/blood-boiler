@@ -1,6 +1,6 @@
 # Blood and Cargo clients
 
-Use `blood` or [`cargo`](#rust-and-cargo) as usual. The shim sends supported commands to your worker and logs its choice on stderr.
+The Blood and [Cargo](#rust-and-cargo) shims share a controller configuration. Install each shim separately.
 
 ## Install or update
 
@@ -42,19 +42,19 @@ blood --version
 ```
 
 `command -v blood` should point to `~/.local/bin/blood`. The version check runs locally.
-To verify the worker, run `BLOOD_REMOTE=always blood check` in a trusted Blood project under Git and look for `Worker ready`.
+To verify the worker, run `BOILER_REMOTE=always blood check` in a trusted Blood project under Git and look for `Worker ready`.
 
 ## Operation
 
-Both clients use `BOILER_REMOTE`, falling back to `BLOOD_REMOTE` and then `auto`. No prefix is needed.
+Both clients use `BOILER_REMOTE`, falling back to `BLOOD_REMOTE` and then `auto`.
 
 | Example | What happens |
 | --- | --- |
 | `blood test` | Prefer the worker. Local fallback is possible before submission. |
 | `blood build --dev myapp.main -o /tmp/myapp` | Download the executable after a successful remote build. |
 | `blood run myapp.main -- arg` | On Linux x86-64, build remotely and run locally with your environment and arguments. |
-| `BLOOD_REMOTE=always blood check` | Fail if the worker is unavailable. |
-| `BLOOD_REMOTE=never blood test` | Run locally, useful for tests that need local services, credentials or ignored fixtures. |
+| `BOILER_REMOTE=always blood check` | Fail if the worker is unavailable. |
+| `BOILER_REMOTE=never blood test` | Run locally, useful for tests that need local services, credentials or ignored fixtures. |
 
 Read-only `lint`, `bench` and `profile` also support remote execution. Source edits, script runs,
 builds without `-o` and unsupported flags stay local even in `always` mode.
@@ -63,7 +63,7 @@ The shim never replays a submitted job locally.
 When the synced Blood workspace or package root contains `package.lock`, the worker runs
 `blood pkg fetch` there before each remote command. A successful fetch is silent.
 A failure prints the fetch diagnostics and stops the job. The worker never updates
-the lockfile or receives your local Git credentials. Use `BLOOD_REMOTE=never`
+the lockfile or receives your local Git credentials. Use `BOILER_REMOTE=never`
 for dependencies that require local access.
 
 `BLOOD_OFFLINE=1` on the client or worker makes the worker use `pkg fetch --offline`.
@@ -71,7 +71,7 @@ This requires a warm package cache. The client still contacts the worker.
 
 ### Per-run CPU and job limits
 
-The default remote build can use seven compiler jobs and up to seven vCPUs of CPU time. Set `BOILER_CPUS` to limit CPU time for the whole remote build scope, including tests and child processes. Each limit accepts a single digit from 1 through 7.
+Remote builds default to seven compiler jobs and seven vCPUs. `BOILER_CPUS` caps CPU time for the whole build, including tests and child processes. Each limit accepts a single digit from 1 through 7.
 
 | Example | Remote behavior |
 | --- | --- |
@@ -80,17 +80,17 @@ The default remote build can use seven compiler jobs and up to seven vCPUs of CP
 | `CARGO_BUILD_JOBS=2 cargo build` | Use two Cargo build jobs. Keep the default CPU quota. |
 | `BOILER_CPUS=3 cargo build -j 6` | Limit both CPU time and build parallelism to three. |
 
-Cargo's `-j` or `--jobs` takes precedence over `CARGO_BUILD_JOBS`. The worker caps either compiler's parallelism at `BOILER_CPUS`. The job settings alone leave the CPU quota unchanged. Shared capacity can reduce the CPU time a build receives. See [worker limits](../docs/worker.md#build-limits).
+Cargo's `-j` or `--jobs` takes precedence over `CARGO_BUILD_JOBS`. The worker caps either compiler's parallelism at `BOILER_CPUS`. Shared capacity can reduce the CPU time a build receives. See [worker limits](../docs/worker.md#build-limits).
 
-These limits apply to remote jobs. A local fallback or a downloaded program started by `run` executes under the client's own resource limits. Unsupported flags, including out-of-range Cargo job flags, still take the local route.
+Local fallback and downloaded programs use the client's resource limits. Out-of-range Cargo job flags cause local execution.
 
 <details>
 <summary>Why did a command run locally?</summary>
 
-Check stderr for the reason. Compiler stdout and exit codes pass through unchanged. Diagnostics may show remote paths.
+Check stderr for the routing decision. Diagnostics may show remote paths.
 
 - **Configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the AWS CLI region. Without a target, `auto` runs locally.
-- **Project.** Use a Git working tree with an enclosing Blood workspace or package, Git, rsync 3.1+, a POSIX shell and `sha256sum`. For ordinary builds, the local and deployed compiler digests must match.
+- **Project.** Use a Blood workspace or package in a Git working tree with rsync 3.1+, a POSIX shell and `sha256sum`. For ordinary builds, the local and deployed compiler digests must match.
 - **Command.** Absolute source paths, explicit stores, frozen queries, extra output files and [client-specific settings](src/main.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. See the [supported flags](src/plan.blood).
 - **Worker.** In `auto`, acquisition failures, tracked exclusions and compiler mismatches can trigger fallback. For `run`, your temporary directory must allow execution.
 
@@ -101,17 +101,17 @@ Check stderr for the reason. Compiler stdout and exit codes pass through unchang
 
 `BLOOD_BOILER_TIMING=1 blood check` splits source sync into Git file selection and rule preparation, then rsync including SSH and checksums. The total excludes worker startup, reservation, compiler transfer and compilation.
 
-The hostname, user and absolute project path identify a workspace. Commands in one workspace queue through upload, execution and download. Different worktrees can [build concurrently](../docs/worker.md#concurrency-and-storage).
+Commands queue through upload, execution and download for the same tool, hostname, user and absolute project path. Different worktrees can [build concurrently](../docs/worker.md#concurrency-and-storage).
 
-Ctrl-C, TERM and HUP request cancellation. The shim renews the job every 20 seconds and cancels after two failed renewals. After 90 seconds without renewal, the worker can reclaim the job. Disconnected jobs cannot resume. The six-hour limit can interrupt active builds.
+Ctrl-C, TERM, HUP or two consecutive failed lease renewals trigger cancellation. Disconnected jobs cannot resume. The [worker lifetime limit](../docs/worker.md#shutdown-and-recovery) can interrupt active builds.
 
 </details>
 
 ## Rust and Cargo
 
-Install the Cargo shim separately on Linux x86-64. It shares the controller configuration and PATH setup above. Keep the rustup proxies in `~/.cargo/bin` or set `CARGO_REAL` to the absolute path of the real Cargo proxy alongside `rustc`. Keep the installed filename `cargo`, since the wrapper uses the executable name to select the toolchain.
+On Linux x86-64, keep the rustup proxies in `~/.cargo/bin` or set `CARGO_REAL` to the absolute path of the real Cargo proxy alongside `rustc`. Keep the installed filename `cargo`, since the wrapper uses the executable name to select the toolchain.
 
-From the repository root, after packaging and deploying the new worker, run the following with `~/.local/bin` ahead of `~/.cargo/bin` on PATH. The link command leaves an existing installation untouched.
+Use the [same controller configuration](#enable-for-shells-scripts-and-agents) and put `~/.local/bin` ahead of `~/.cargo/bin` on PATH. Run these commands from the repository root. The link command leaves an existing installation untouched.
 
 ```sh
 install -Dm755 dist/cargo "$HOME/.local/blood-boiler/bin/cargo"
@@ -120,7 +120,7 @@ command -v cargo
 cargo --version
 ```
 
-To update, repeat the install command. To uninstall, remove the symlink you created and its target. Leave the shared configuration in place if you use the Blood client.
+To update, repeat the install command. To uninstall, remove the symlink you created and its target. See [Uninstall](#uninstall) for shared configuration cleanup.
 
 | Command | Behavior |
 | --- | --- |
@@ -136,11 +136,11 @@ To update, repeat the install command. To uninstall, remove the symlink you crea
 
 The client uses local `cargo metadata --no-deps` to locate the workspace and select the binary for `run`. A single binary or a package's `default-run` works without `--bin`. The active rustup toolchain must target `x86_64-unknown-linux-gnu`. Stable releases, beta and nightly are supported, including project pins and leading `+toolchain` selectors. Prefer dated channels because rolling channels can differ between machines. The worker installs missing toolchains on first use. The full `rustc -vV` output must match before source upload. Downloaded programs need compatible system libraries on the client.
 
-Only Git-selected workspace files are sent. Cargo excludes `target` directories and credential files. Use a committed, current `Cargo.lock` and `--locked` for reproducible builds. Changes the worker makes to a lockfile stay remote. Workers share [cached Rust compilations and registry downloads](../docs/worker.md#rust-compilation-cache) through S3. Each workspace has its own target directory on NVMe.
+Use a committed, current `Cargo.lock` and `--locked` for reproducible builds. Changes the worker makes to a lockfile stay remote. Workers share [cached Rust compilations and registry downloads](../docs/worker.md#rust-compilation-cache) through S3. Each workspace has its own target directory on NVMe.
 
 With a remote configured, `cargo clean` clears that workspace's remote target directory. Use `-p NAME`, `--release` or `--profile NAME` to narrow the cleanup. A failed remote clean never triggers local cleanup. Shared caches and downloaded client binaries remain in place. Use `BOILER_REMOTE=never cargo clean` to remove local artifacts.
 
-The client accepts relative `--manifest-path` values within the workspace, named profiles, and up to seven jobs. It forwards only validated values of `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (1–7), `CARGO_INCREMENTAL` and `BOILER_CACHE_STATS` (0 or 1), `RUST_BACKTRACE` (0, 1 or full) and `CARGO_TERM_COLOR` (auto, always or never).
+Use a relative `--manifest-path` within the workspace. The client forwards only validated values of `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (1–7), `CARGO_INCREMENTAL` and `BOILER_CACHE_STATS` (0 or 1), `RUST_BACKTRACE` (0, 1 or full) and `CARGO_TERM_COLOR` (auto, always or never).
 
 Unsupported commands and flags stay local, including `fmt`, `publish`, cross targets, clean with `--target-dir` and custom message formats. Workspace `.cargo/config` or `.cargo/config.toml`, ignored lockfiles, external path dependencies, custom target directories and detected client-specific compiler settings cause local fallback in `auto` for non-clean jobs and fail in `always`. Home-directory configuration, registry credentials and arbitrary environment variables are never forwarded. Use `BOILER_REMOTE=never` for private registries, local configuration, custom linkers, unsupported native libraries or builds requiring Git metadata.
 
@@ -152,11 +152,11 @@ Exclusions cannot catch every secret.
 | Direction | Files |
 | --- | --- |
 | To the worker | Tracked files with local edits, plus untracked files allowed by Git ignore rules |
-| Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout |
+| Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout. Cargo also excludes `target` directories, `.cargo/config` and `.cargo/config.toml`. |
 | Back to your machine | The requested Blood executable or selected Cargo binaries after successful builds |
 
-A tracked exclusion or a symlink with a non-UTF-8 name blocks remote execution.
-Avoid editing during sync. [Rsync](src/transport.blood) compares checksums, sends changes and removes stale files from the worker.
+A tracked file matching the [exclusion patterns](src/transport.blood) or a symlink with a non-UTF-8 name blocks remote execution.
+Avoid editing during sync. Rsync compares checksums, sends changes and removes stale files from the worker.
 
 ## Uninstall
 
@@ -164,11 +164,12 @@ Restore the original compiler link first. This leaves the AWS deployment and cac
 
 ```sh
 ln -sfnT "${BLOOD_REAL:-$HOME/.blood/bin/blood}" "$HOME/.local/bin/blood"
-rm -f "$HOME/.config/blood-boiler/remote.json"
 rm -f "$HOME/.local/blood-boiler/bin/blood"
 command -v blood
 blood --version
 ```
+
+Delete `~/.config/blood-boiler/remote.json` only when you no longer use either client.
 
 ## Build Blood from source
 
@@ -177,7 +178,7 @@ and uses the checkout's `std/`. Build into a separate directory to protect the s
 
 ```sh
 stage="$(mktemp -d)"
-BLOOD_REMOTE=always blood build --dev blood.drive.main -o "$stage/blood"
+BOILER_REMOTE=always blood build --dev blood.drive.main -o "$stage/blood"
 "$stage/blood" --version
 BLOOD_STD_STORE=0 "$stage/blood" build --std-store "$stage/std-store"
 ```
@@ -194,7 +195,7 @@ Set `current` and `stage` to absolute toolchain directories. The index includes 
 ```sh
 git init -q
 git add -f -- .
-BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BLOOD_REMOTE=always \
+BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BOILER_REMOTE=always \
   "$HOME/.local/blood-boiler/bin/blood" build blood.drive.main -o "$stage/blood"
 ```
 
@@ -204,4 +205,4 @@ BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BLOOD_REMOTE=always \
 
 <a id="offline-integration-test"></a>
 <a id="linux-concurrency-and-cancellation-check"></a>
-[Offline integration test](testing.md#offline-integration-test) · [Linux concurrency and cancellation check](testing.md#linux-concurrency-and-cancellation-check)
+[Offline integration test](testing.md#offline-integration-test) · [Cargo loopback](testing.md#cargo-loopback-test) · [Cache benchmark](testing.md#rust-cache-benchmark) · [Concurrency and cancellation](testing.md#linux-concurrency-and-cancellation-check)

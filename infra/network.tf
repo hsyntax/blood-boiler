@@ -16,8 +16,7 @@ data "aws_availability_zones" "available" {
 
 locals {
   zones = sort(tolist(setintersection(data.aws_ec2_instance_type_offerings.worker.locations, data.aws_availability_zones.available.names)))
-  # Keep subnet CIDRs stable if the offerings change. An explicit zone pins
-  # the entire deployment there, including launches retried after rejection.
+  # Index all available zones to keep fallback CIDRs stable when offerings change.
   fallback_zones = {
     for zone in local.zones : zone => index(sort(data.aws_availability_zones.available.names), zone)
     if var.availability_zone == null && zone != local.zones[0]
@@ -89,7 +88,7 @@ resource "aws_vpc_endpoint" "s3" {
   route_table_ids   = [aws_route_table.builder.id]
 }
 
-# Tailscale SSH travels over outbound connections. No inbound security group rules.
+# Tailscale SSH needs only outbound connections.
 resource "aws_security_group" "worker" {
   name_prefix = "${var.name}-"
   vpc_id      = aws_vpc.builder.id

@@ -7,7 +7,6 @@ export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 systemctl --user show-environment >/dev/null
 
-# Only install a temporary unit if the user has no configured slice or jobs.
 unit="$XDG_RUNTIME_DIR/systemd/user/boiler.slice"
 if [[ -n $(systemctl --user show boiler.slice --value -p FragmentPath -p DropInPaths | tr -d '\n') ]] ||
     [[ -n $(systemctl --user show boiler.slice --value -p ControlGroup) &&
