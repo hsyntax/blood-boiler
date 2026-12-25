@@ -62,37 +62,18 @@ test "exclusive lease spans sync, run and fetch without blocking unrelated workt
 }
 
 /// Exercise the shutdown protocol without invoking AWS or touching the tailnet.
-priv layer TestCommands: std.sys.Process needs { std.sys.Fs } {
+priv layer TestCommands: std.sys.Process needs { std.sys.Fs, aws.mock.Recorder } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let root = if cmd.program == "aws" { std.path.parent(cmd.args[8]) ?? fail std.sys.io(.Invalid, "test root") } else { cmd.cwd.clone() }
         let ok = std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
         if cmd.program == "tailscale" {
             ok.stdout = "100.64.0.3\n"
             return ok
         }
-        if cmd.program == "/usr/local/bin/blood-cache" {
-            std.sys.write_text("$root/${cmd.args[0]}", "called")?
-            return ok
-        }
-        if cmd.program != "aws" { fail std.sys.io(.Invalid, cmd.program) }
-        let report = std.json.decode<Report>(cmd.args[7]) ?? fail std.sys.io(.Invalid, "payload")
-        if report.instance != "i-test" || report.host != "100.64.0.3" || report.busy { fail std.sys.io(.Invalid, "report") }
-        if report.action == "heartbeat" && !std.sys.Fs.exists("$root/throttled")? {
-            std.sys.write_text("$root/throttled", "1")?
-            ok.status = .Code { code: 254u8 }
-            return ok
-        }
-        if report.action == "drained" && std.sys.Fs.exists("$root/save")? {
-            if !std.sys.Fs.exists("$root/first-ack")? {
-                std.sys.write_text("$root/first-ack", "1")?
-                ok.status = .Code { code: 1u8 }
-                return ok
-            }
-            std.sys.write_text(cmd.args[8], std.json.encode(Reply { state: "terminated", host: "" }))?
-            std.sys.write_text("$root/done", "1")?
-            return ok
-        }
-        std.sys.write_text(cmd.args[8], std.json.encode(Reply { state: "draining", host: "" }))?
+        if cmd.program != "/usr/local/bin/blood-cache" { fail std.sys.io(.Invalid, cmd.program) }
+        let action = cmd.args[0]
+        let count = aws.mock.Recorder.requests().len()
+        assert (action == "restore" && count == 0) || (action == "save" && count == 2)
+        std.sys.write_text("${cmd.cwd}/$action", "called")?
         ok
     }
     fn self_path() -> str fails { std.sys.IoError } { "/test" }
@@ -103,21 +84,101 @@ priv layer TestCommands: std.sys.Process needs { std.sys.Fs } {
 }
 
 test "worker restores before heartbeat and checkpoints before acknowledging a drain" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let t = std.r#test.TempDir.with_prefix("worker-drain")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
         std.sys.write_text("$root/dirty", "1")?
-        provide { std.sys.Env.Test, TestCommands } {
-            std.sys.Env.Test.set("BLOOD_BOILER_ROOT", root)
+        provide { std.sys.Env.Test, aws.mock.Backend([
+            aws.mock.text(429, r#"{"code":"TooManyRequestsException"}"#),
+            aws.mock.text(200, r#"{"state":"draining","host":""}"#),
+            .Err(aws.Error.Transport { detail: "request timed out" }),
+            aws.mock.text(200, r#"{"state":"terminated","host":""}"#),
+        ]), lambda.Live(), TestCommands } {
             std.sys.Env.Test.set("BLOOD_INSTANCE_ID", "i-test")
             std.sys.Env.Test.set("BLOOD_CONTROLLER", "test")
             assert serve(root)? == 0
+            let calls = aws.mock.Recorder.requests()
+            assert calls.len() == 4
+            for i in 0..calls.len() {
+                let req = calls[i]
+                assert req.method == "POST" && req.path == "/2015-03-31/functions/test/invocations"
+                assert aws.header_value(req.headers, "x-amz-invocation-type") == .Some("RequestResponse")
+                assert !req.retryable
+                let report = std.json.decode<Report>(std.text.from_utf8_slice(req.body.view_of())?)?
+                assert report.action == (if i < 2 { "heartbeat" } else { "drained" })
+                assert report.instance == "i-test" && report.host == "100.64.0.3" && !report.busy
+            }
         }
         assert std.sys.Fs.exists("$root/restore")?
         assert std.sys.Fs.exists("$root/draining")?
-        assert std.sys.Fs.exists("$root/done")?
+        assert std.sys.Fs.exists("$root/save")?
         assert !std.sys.Fs.exists("$root/saving")?
+        assert !std.sys.Fs.exists("$root/reply.json")?
+    }
+}
+
+test "worker stops after twelve unsuccessful drain acknowledgements" {
+    let replies: Vec<Result<aws.Response, aws.Error>> = [aws.mock.text(200, r#"{"state":"draining","host":""}"#)]
+    for i in 0..12 { replies.push(aws.mock.text(503, "{}")) }
+    replies.push(aws.mock.text(200, r#"{"state":"terminated","host":""}"#))
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Env.Test,
+        aws.mock.Backend(move replies), lambda.Live(), TestCommands } {
+        std.sys.Env.Test.set("BLOOD_INSTANCE_ID", "i-test")
+        std.sys.Env.Test.set("BLOOD_CONTROLLER", "test")
+        std.sys.Fs.make_dir_all("/worker/cache")?
+        assert serve("/worker")? == 1
+        assert aws.mock.Recorder.remaining() == 1
+    }
+}
+
+test "worker retries failed or malformed invocations even when the payload looks like a drain acknowledgement" {
+    let done = r#"{"state":"terminated","host":""}"#
+    let reporter = Reporter { controller: "test", instance: "i-test", host: "100.64.0.3" }
+    provide { std.sys.Stdio.Capture, aws.mock.Backend([
+        .Ok(aws.Response { status: 200, headers: [aws.Header { name: "x-amz-function-error", value: "Unhandled" }],
+            body: std.bytes.of_str(done) }),
+        aws.mock.text(202, done),
+        .Ok(aws.Response { status: 200, body: [255] }),
+        aws.mock.text(200, "{"),
+        .Err(aws.Error.Credentials { detail: "PRIVATE" }),
+        aws.mock.text(200, done),
+    ]), lambda.Live() } {
+        for i in 0..5 { assert invoke(reporter, "drained", false) == "retry" }
+        assert invoke(reporter, "drained", false) == "terminated"
+        assert aws.mock.Recorder.remaining() == 0
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("credentials unavailable") && !log.contains("PRIVATE")
+    }
+}
+
+test "worker rechecks activity on retry and never drains with an active lease" {
+    provide { std.sys.Host, std.os.Libc, aws.mock.Backend([
+        aws.mock.text(503, "{}"),
+        aws.mock.text(200, r#"{"state":"retiring","host":""}"#),
+        aws.mock.text(200, r#"{"state":"draining","host":""}"#),
+        aws.mock.text(200, r#"{"state":"draining","host":""}"#),
+    ]), lambda.Live() } {
+        let t = std.r#test.TempDir.with_prefix("worker-busy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/workspaces")?
+        let job = Job { workspace: "ws", id: "job" }
+        let reporter = Reporter { controller: "test", instance: "i-test", host: "100.64.0.3" }
+        assert heartbeat(root, reporter)? is .Retry
+        assert dispatch(root, "reserve", job)? == 0
+        assert heartbeat(root, reporter)? is .Continue
+        assert std.sys.Fs.exists("$root/retiring")?
+        assert heartbeat(root, reporter)? is .Continue
+        assert std.sys.Fs.exists("$root/draining")?
+        assert dispatch(root, "release", job)? == 0
+        assert heartbeat(root, reporter)? is .Drain
+        let calls = aws.mock.Recorder.requests()
+        assert calls.len() == 4
+        for i in 0..calls.len() {
+            let report = std.json.decode<Report>(std.text.from_utf8_slice(calls[i].body.view_of())?)?
+            assert report.busy == (i == 1 || i == 2)
+        }
     }
 }
 
