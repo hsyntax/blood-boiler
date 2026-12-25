@@ -26,5 +26,4 @@ MaxSessions 1
 LoginGraceTime 30
 ChannelTimeout session=5m
 UnusedConnectionTimeout 30
-# Keep the session in the foreground so it can disable PTY echo for signup.
-ForceCommand /usr/bin/timeout --foreground --kill-after=5s 7m /usr/local/bin/boiler-gateway session
+ForceCommand /usr/bin/timeout --kill-after=5s 7m /usr/local/bin/boiler-gateway session
