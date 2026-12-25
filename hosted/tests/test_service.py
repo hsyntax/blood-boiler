@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, unquote
 
 import boto3
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_ssh_public_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "hosted" / "api"))
@@ -188,6 +188,21 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Transport(unittest.TestCase):
+    def test_renewal_keeps_separate_expiry_and_instance_principals(self):
+        # Pin the signer behavior assumed by the Blood renewal model.
+        user, host = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        key = public()
+        replacement = "i-0123456789abcdef1"
+        for now, worker in [(1000, INSTANCE), (1450, INSTANCE), (1900, replacement)]:
+            result = issue(dict(instance=worker, type="user", key=key), user, host, now)
+            cert = load_ssh_public_identity(result["certificate"].encode())
+            cert.verify_cert_signature()
+            self.assertEqual(cert.signature_key().public_bytes(Encoding.Raw, PublicFormat.Raw),
+                             user.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+            self.assertEqual(cert.valid_principals, [worker.encode()])
+            self.assertEqual(cert.valid_after, now - 60)
+            self.assertEqual(cert.valid_before, now + 900)
+
     def test_certificates(self):
         user, host = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
         with tempfile.TemporaryDirectory() as tmp:

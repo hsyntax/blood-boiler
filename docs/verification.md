@@ -27,6 +27,7 @@ The [hosted suite](../hosted/README.md#verification) verifies the decisions used
 | [Network changes](../hosted/src/access_tests.blood) | Switching networks requires a stopped worker and closed public ingress. A failed private join cannot authorize a public grant. |
 | [Key changes](../hosted/src/account_model_tests.blood) | Racing promotions and revocations preserve an owner. Revocation cannot commit during locked issuance. |
 | [Certificate admission](../hosted/src/access_tests.blood) | A new credential requires a valid key and a ready worker with matching enrollment, tenant and network. Revocation does not invalidate credentials already delivered. |
+| [Certificate renewal](../hosted/src/renewal_model_tests.blood) | A request in flight must use the current enrollment and key. A replacement at the same address needs a certificate for its own instance ID. Renewing or revoking a key leaves the original certificate's expiry unchanged. |
 | [Metering](../hosted/src/ledger_tests.blood) | Repeated observations never double-charge a second or change the price of an earlier interval. |
 | [Quota](../hosted/src/ledger_tests.blood) | Exhaustion blocks acquisition. Running work eventually drains given fair controller calls and job completion, even during a persistent firewall outage. |
 | [Locking](../hosted/src/ledger_tests.blood) | A crashed invocation loses its lock after expiry. A delayed unlock cannot delete a successor's lock. |

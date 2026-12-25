@@ -1,0 +1,169 @@
+namespace control;
+
+// One address is reused by a new instance, possibly in another account.
+// Stack ownership never changes. Each provision is a fresh authorization.
+@derive(Copy, Eq, Hash)
+priv enum Assignment { Original, Unbound, Replacement, Foreign }
+
+@derive(Copy)
+priv struct GrantDecision {
+    priv worker: Assignment,
+    priv revoked: bool,
+    priv issued: bool,
+}
+
+// Exercise connect with a stale caller-supplied instance, the current controller
+// result and strongly consistent reads. Record only the outcome for exploration.
+priv fn observe_grant(worker: Assignment, revoked: bool) -> GrantDecision needs { IdentityCrypto } fails { aws.Error } {
+    let original = "i-00000000000000001"
+    let id = if worker == .Original { original.clone() } else { "i-00000000000000002" }
+    let owner = if worker == .Foreign { "other" } else { "alice" }
+    let enrollment = if worker == .Unbound { "{}" } else {
+        r#"{"Item":{"id":{"S":"instance/ID"},"network":{"S":"tailnet"},"account":{"S":"OWNER"}}}"#
+            .replace("ID", id).replace("OWNER", owner)
+    }
+    let key = r#"{"Item":{"id":{"S":"key/KID"},"account":{"S":"alice"},"role":{"S":"agent"}REVOKED}}"#
+        .replace("KID", EXAMPLE_KID).replace("REVOKED", if revoked { r#","revoked":{"N":"1"}"# } else { "" })
+    let signed = r#"{"certificate":"cert","host_ca":"authority"}"#
+    let stack = Stack { project: "project", r#region: "west", group: "g", worker_role: "r",
+        worker_role_id: "id", controller: "controller", template: "t", bucket: "b" }
+    let status = Status { state: "ready", instance: id.clone(), host: "100.64.0.1" }
+    let req = Request { action: "provision", key: EXAMPLE_KEY, instance: original.clone() }
+    provide { std.sys.Random.Fixed, dynamodb.Live(), ec2.Live(), lambda.Live(),
+            aws.mock.Backend([aws.mock.text(200, enrollment), aws.mock.text(200, key), aws.mock.text(200, signed)]) } {
+        let reply = connect(Config { table: "auth", signer: "sign" }, stack, "alice", req, "tailnet", status, 1000) catch {
+            Problem { message, .. } => {
+                assert message == "Worker unavailable"
+                ""
+            },
+            _ => ?,
+        }
+        let calls = aws.mock.Recorder.requests()
+        let issued = !reply.is_empty()
+        assert calls.len() == (if issued { 3u64 } else { 2u64 })
+        let binding = std.text.from_utf8(calls[0].body) ?? ""
+        let identity = std.text.from_utf8(calls[1].body) ?? ""
+        assert binding.contains("instance/$id") && identity.contains("key/$EXAMPLE_KID")
+        assert binding.contains(r#""ConsistentRead":true"#) && identity.contains(r#""ConsistentRead":true"#)
+        if issued {
+            let payload = std.text.from_utf8(calls[2].body) ?? ""
+            assert calls[2].service_name == "lambda" && payload.contains(r#""type":"user""#)
+            assert payload.contains("\"instance\":\"$id\"") && payload.contains(EXAMPLE_KEY)
+        }
+        GrantDecision { worker, revoked, issued }
+    }
+}
+
+// Start with a delivered certificate. Keep it after renewal so the model
+// can also try the old credential. Two 450-second ticks span one lifetime.
+@derive(Copy, Eq, Hash)
+priv struct RenewalState {
+    priv worker: Assignment = .Original,
+    priv revoked: bool = false,
+    priv pending: bool = false,
+    priv now: u64 = 0,
+    priv renewed: Option<(Assignment, u64)> = .None,
+    priv violation: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum RenewalFault { None, CachedKey, CachedEnrollment, ReuseAddress, ExtendOld, Inclusive, RevokeDelivered }
+
+priv struct Renewals {
+    priv decisions: Vec<GrantDecision>,
+    priv fault: RenewalFault = .None,
+}
+
+impl verify.Named<str> for Renewals {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<RenewalState, str> for Renewals {
+    fn init(_m: Self, mut out: Vec<RenewalState>) { out.push(RenewalState {}) }
+    fn actions(_m: Self, _s: RenewalState, mut out: Vec<str>) {
+        for a in ["request", "revoke", "replace", "enroll", "foreign", "renew", "tick", "use old", "use new"] {
+            out.push(a.clone())
+        }
+    }
+    fn step(m: Self, s: RenewalState, a: str) -> Option<RenewalState> {
+        let n = s
+        match a {
+            "request" => {
+                if s.revoked || s.pending || s.renewed.is_some() { return .None }
+                n.pending = true
+            },
+            "revoke" => n.revoked = true,
+            "replace" => {
+                if s.worker != .Original { return .None }
+                n.worker = .Unbound
+            },
+            "enroll" | "foreign" => {
+                if s.worker != .Unbound { return .None }
+                n.worker = if a == "enroll" { .Replacement } else { .Foreign }
+            },
+            "renew" => {
+                if !s.pending { return .None }
+                n.pending = false
+                let worker = if m.fault == .CachedEnrollment { Assignment.Original } else { s.worker }
+                let revoked = s.revoked && m.fault != .CachedKey
+                for decision in m.decisions {
+                    if decision.worker != worker || decision.revoked != revoked { continue }
+                    let allowed = !s.revoked && (s.worker == .Original || s.worker == .Replacement)
+                    n.violation = decision.issued != allowed || decision.issued && worker != s.worker
+                    if decision.issued { n.renewed = .Some((worker, s.now)) }
+                    return .Some(n)
+                }
+                return .None
+            },
+            "tick" => {
+                if s.now >= 1800 { return .None }
+                n.now += 450
+            },
+            "use old" | "use new" => {
+                // Model a fresh SSH handshake. The worker sees the principal
+                // and expiry, never the gateway's current revocation list.
+                let (principal, issued) = if a == "use old" { (Assignment.Original, 0u64) }
+                    else { s.renewed ?? return .None }
+                let expires = issued + 900
+                if a == "use old" && m.fault == .ExtendOld && s.renewed is .Some((_, time)) { expires = time + 900 }
+                if s.worker == .Unbound { return .None }
+                let matches = principal == s.worker || m.fault == .ReuseAddress
+                let accepted = matches && (s.now < expires || m.fault == .Inclusive && s.now == expires)
+                if m.fault == .RevokeDelivered && s.revoked { accepted = false }
+                n.violation = accepted != (s.worker == principal && s.now - issued < 900)
+            },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: RenewalState, mut broken: Vec<verify.FailureId>) {
+        if s.violation { broken.push(verify.FailureId.invariant("renewal", .Custom("invalid credential"))) }
+    }
+}
+
+test "renewal rechecks the key and worker without extending delivered credentials" {
+    let decisions = Vec.new<GrantDecision>()
+    for worker in [Assignment.Original, .Unbound, .Replacement, .Foreign] {
+        for revoked in [true, false] { decisions.push(provide { IdentityCrypto } { observe_grant(worker, revoked)? }) }
+    }
+    let model = Renewals { decisions }
+    let graph = verify.spec<Renewals, RenewalState, str>(model.clone()).explore(.{ name: "renewal", deadlock: false })
+    let replaced = false
+    let overlap = false
+    let raced = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.pending && s.revoked { raced = true }
+        if s.renewed is .Some((.Replacement, 900)) { replaced = true }
+        if s.worker == .Original && s.revoked && s.now == 900 && s.renewed is .Some((.Original, 450)) { overlap = true }
+    }
+    assert replaced && overlap && raced
+    for fault in [RenewalFault.CachedKey, .CachedEnrollment, .ReuseAddress, .ExtendOld, .Inclusive, .RevokeDelivered] {
+        model.fault = fault
+        let bad = verify.spec<Renewals, RenewalState, str>(model.clone())
+        verify.assert_all_break([
+            verify.breaks("incorrect credential lifetime or binding", bad.try_explore(.{ name: "renewal", deadlock: false }).verdict,
+                op: .Some("renewal"), kind: .Some(.Custom("invalid credential"))),
+        ])
+    }
+}
