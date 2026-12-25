@@ -1,6 +1,6 @@
 namespace control;
 
-priv extern service Transport {
+pub extern service Transport {
     priv fn request(action: std.ffi.CStr, body: [u8], mut out: [u8], mut status: u64) -> u64 = "boiler_request";
 }
 

@@ -8,7 +8,7 @@ Hosted mode provides SSH signup and on-demand workers for unrelated accounts. Th
 
 ## Architecture and trust boundaries
 
-OpenSSH verifies the client signature and runs a [Blood command handler](../gateway/src/main.blood). The gateway has no build shell or forwarding. A local socket service invokes the [Blood account API](src/main.blood) using the gateway's instance role. The API and scheduled sweeper run the same Blood container image. The gateway, control plane, worker and lifecycle controller pin [blood-aws v0.3.0-beta.1](https://github.com/hsyntax/blood-aws/tree/v0.3.0-beta.1) and use its curl transport. Python remains in the isolated [SSH signer](api/sign.py) and the [first-boot installer](infra/gateway.tftpl) that verifies the gateway binary. The [socket client](../gateway/src/socket.blood), worker enrollment and forced command run in Blood.
+OpenSSH verifies the client signature and runs a [Blood command handler](../gateway/src/main.blood). The gateway has no build shell or forwarding. A local socket service invokes the [Blood account API](src/main.blood) using the gateway's instance role. The API, scheduled sweeper and isolated [SSH signer](src/signer.blood) share one image. Only the signer Lambda runs the signing executable and has access to the CA keys. The gateway, control plane, worker and lifecycle controller pin [blood-aws v0.3.0-beta.1](https://github.com/hsyntax/blood-aws/tree/v0.3.0-beta.1) and use its curl transport. The [first-boot installer](infra/gateway.tftpl) uses Python to verify the gateway binary. The [socket client](../gateway/src/socket.blood), worker enrollment and forced command run in Blood.
 
 The Lambda Runtime API supplies the invoked ARN. The API accepts account operations only on its unqualified name. Each worker has access to one enrollment alias. The controller similarly restricts worker calls to its report alias. The two independently synced Blood workspaces each include a copy of the small C Runtime API adapter. CI compares the copies.
 
@@ -18,7 +18,7 @@ The gateway passes the instance's address, a 15-minute user certificate and the 
 
 ## Build and test
 
-Use Linux x86-64. Follow the [packaging guide](../packaging/README.md#build-and-deploy) to build the worker, controller, cache, compiler archive and clients. The hosted additions need libcurl and OpenSSL development headers, Docker Buildx, OpenSSH client and server, zip, Python 3.12, pip, boto3, cryptography with SSH certificate support, jq, rsync and Docker or Podman. From the repository root run
+Use Linux x86-64. Follow the [packaging guide](../packaging/README.md#build-and-deploy) to build the worker, controller, cache, compiler archive and clients. The hosted additions need libcurl and OpenSSL development headers, Docker Buildx, OpenSSH client and server, jq, rsync and Docker or Podman. The integration tests use Python 3, boto3 and cryptography with SSH certificate support. From the repository root run
 
 ```sh
 ./hosted/package.sh
@@ -29,9 +29,11 @@ Use Linux x86-64. Follow the [packaging guide](../packaging/README.md#build-and-
 ./hosted/test.sh
 ```
 
-The hosted package includes `dist/gateway`, `dist/control` and the Python signer bundle `dist/hosted.zip`. The build uses `blood` on PATH by default. Set `BLOOD_REAL` to select a particular compiler. The two SSH tests run as a regular user on loopback and mock the external service boundaries. The backend suite runs the release control binary through the Lambda Runtime API against disposable DynamoDB Local and loopback fixtures for the other AWS services. Set `PYTHON` if the test dependencies live outside the system Python. To reuse an existing local database set `DYNAMO_LOCAL=http://127.0.0.1:8000`. The tests create and delete randomly named tables.
+The hosted package includes three Blood executables, `dist/gateway`, `dist/control` and `dist/signer`. The [repository workspace](../workspace.blood) lets the hosted package import [blood-ssh](../blood-ssh/README.md) directly. The build uses `blood` on PATH by default. Set `BLOOD_REAL` to select a particular compiler. The two SSH tests run as a regular user on loopback and mock the external service boundaries. The backend suite runs the control and signer binaries through the Lambda Runtime API against disposable DynamoDB Local and loopback fixtures for the other AWS services. Set `PYTHON` if the test dependencies live outside the system Python. To reuse an existing local database set `DYNAMO_LOCAL=http://127.0.0.1:8000`. The tests create and delete randomly named tables.
 
 ## Verification
+
+The [signer models](src/signer_model_tests.blood) explore two concurrent CA creators, signing endpoint and CA selection, and 60 request combinations covering role, instance ID, key and time bounds. Ten deliberately broken variants must produce counterexamples. The models assume atomic secret creation and authentic Lambda invocation metadata. The [integration tests](tests/test_service.py) exercise the signer with loopback Secrets Manager and verify the resulting certificates using OpenSSH and Python cryptography.
 
 The [renewal model](src/renewal_model_tests.blood) follows a delivered certificate and one renewal across key revocation and worker replacement, including address reuse by another account. It runs the production connection checks with mock AWS responses and checks which instance and key reach the signer. A [signer test](tests/test_service.py) checks the principal and 15-minute lifetime on actual certificates. The model assumes that OpenSSH checks the exact instance principal and expiration on each new connection. It excludes established sessions.
 
@@ -73,7 +75,7 @@ terraform -chdir=hosted/infra init -backend-config="bucket=$STATE_BUCKET" \
 terraform -chdir=hosted/infra apply -target=aws_ecr_repository.control
 
 repo=$(terraform -chdir=hosted/infra output -raw control_repository_url)
-tag=$(sha256sum dist/control | cut -d' ' -f1)
+tag=$(sha256sum dist/control dist/signer hosted/Dockerfile | sha256sum | cut -d' ' -f1)
 aws ecr get-login-password | docker login --username AWS --password-stdin "${repo%%/*}"
 docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
   -f hosted/Dockerfile --push -t "$repo:$tag" dist
@@ -86,7 +88,7 @@ terraform -chdir=hosted/infra output -raw gateway_public_ip
 
 5. Point the SSH hostname at the gateway address. Distribute its host fingerprint out of band. Test with two accounts and distinct keys before opening signups. Check each account gets a distinct controller, group, instance and cache, and cannot use the other's worker certificate. Verify cancellation, revocation, idle termination, clean relaunch, expiry of public rules and failed tailnet enrollment in staging. Monitor Lambda failures and SES sending limits. The gateway exposes only the service account, so replace a failed gateway through Terraform.
 
-For subsequent deployments use a fresh immutable image tag for each build or reuse the existing digest. If upgrading from the earlier Python prototype, switching Lambda package types replaces the API and sweep functions. Schedule the rollout with workers stopped and review the Terraform plan before applying.
+For subsequent deployments use a fresh immutable image tag for each build or reuse the existing digest. When upgrading from an older Python deployment, switching a Lambda from ZIP to image packaging replaces that function. Remove any `lambda_zip` override. Schedule the change with workers stopped and review the plan for replacement of the signer and any older API or sweep functions. Keep the stack name and existing CA secrets unchanged so workers and clients retain their trust anchors.
 
 ## Staging validation
 
@@ -108,7 +110,7 @@ The service records a unique secret name in DynamoDB before creating a key. Publ
 
 Worker enrollment uses a tenant-specific Lambda alias and a write-once S3 object under the worker role session's [AWS user ID](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html). The API checks the host public key against that object, the current lease and the instance's EC2 tags and security group before issuing credentials. The worker can consume the enrollment only once. A failed signer or secret read, or a worker report of a lost response, marks that instance for shutdown on the next poll or sweep. Provisioning can then start a new instance. If both the request and failure report are lost, the controller’s startup timeout still applies.
 
-The SSH signing Lambda has a separate role. Its two Ed25519 CAs are created on first use and stored separately in Secrets Manager. Build users have no read permission on any of these secrets.
+The SSH signing Lambda has a separate role. It reads unencrypted Ed25519 OpenSSH keys from `<name>/ca/user` and `<name>/ca/host` in Secrets Manager. It creates a key only on an explicit missing-secret response. If another invocation wins creation, it reloads the stored key. An uncertain creation result fails the request. Both certificates use the instance ID as their only principal and allow 60 seconds of backdating. User certificates expire after 15 minutes and host certificates after seven hours. Build users have no read permission on any of these secrets.
 
 An optional operator-managed gateway already connected to a trusted tailnet can enable email-free signup. Put a root-owned `/etc/boiler-trusted-tailnet.json` on it with `{"tailnet":"STABLE_TAILNET_ID","users":["NUMERIC_USER_ID"]}`, allow the local API service to query Tailscale, and restart the gateway service to install its TUN ingress guard. This requires ordinary OpenSSH on the Tailscale interface, not Tailscale SSH. The gateway checks the destination, local tailnet ID, direct peer address and user ownership using the local daemon. Tagged devices, unlisted users and public sessions get no bypass. This creates a separate identity from email. The default public gateway has no tailnet membership. Customer worker auth keys never enroll the gateway. Public worker provisioning requires a gateway connection from the customer's public IPv4 address.
 

@@ -1,0 +1,248 @@
+namespace control;
+
+// Two cold starts can both see an absent key. Only one CreateSecret
+// commits. A lost reply can occur before or after that commit.
+@derive(Copy, Eq, Hash)
+priv enum InitPhase { Read, Create, Reload, Failed, Ready(u64) }
+
+@derive(Copy, Eq, Hash)
+priv struct CAState {
+    priv first: InitPhase = .Read,
+    priv second: InitPhase = .Read,
+    priv stored: u64 = 0,
+    priv uncertain: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum InitFault { None, UseLoser, AssumeSuccess }
+@derive(Copy)
+priv struct InitializeCA { priv fault: InitFault = .None }
+
+impl verify.Named<str> for InitializeCA {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<CAState, str> for InitializeCA {
+    fn init(_m: Self, mut out: Vec<CAState>) { out.push(CAState {}) }
+    fn actions(_m: Self, _s: CAState, mut out: Vec<str>) {
+        for a in ["A", "B", "A lost", "B lost", "A failed", "B failed"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: CAState, a: str) -> Option<CAState> {
+        let n = s
+        let left = a.starts_with("A")
+        let candidate = if left { 1u64 } else { 2u64 }
+        let phase = if left { s.first } else { s.second }
+        let lost = a.ends_with("lost")
+        let failed = a.ends_with("failed")
+        if phase != .Create && (lost || failed) { return .None }
+        let next: InitPhase = match phase {
+            .Read => if s.stored == 0 { InitPhase.Create } else { InitPhase.Ready(s.stored) },
+            .Reload => if s.stored == 0 { InitPhase.Failed } else { InitPhase.Ready(s.stored) },
+            .Create => {
+                let commit = s.stored == 0 && !failed
+                if commit { n.stored = candidate }
+                let decision = publication(commit && !lost, !commit && !lost && !failed)
+                match decision {
+                    .UseCandidate => InitPhase.Ready(candidate),
+                    .ReadWinner => if m.fault == .UseLoser { InitPhase.Ready(candidate) } else { InitPhase.Reload },
+                    .Abort => {
+                        if m.fault == .AssumeSuccess {
+                            InitPhase.Ready(candidate)
+                        } else { InitPhase.Failed }
+                    },
+                }
+            },
+            _ => return .None,
+        }
+        n.uncertain = (lost || failed) && next is .Ready(_)
+        if left { n.first = next } else { n.second = next }
+        .Some(n)
+    }
+    fn check(_m: Self, s: CAState, mut broken: Vec<verify.FailureId>) {
+        for phase in [s.first, s.second] {
+            if phase is .Ready(key) && (key != s.stored || key == 0 || s.uncertain) {
+                broken.push(verify.FailureId.invariant("CA", .Custom("unconfirmed key")))
+            }
+        }
+    }
+}
+
+test "concurrent CA initialization only returns the confirmed winner" {
+    let graph = verify.spec<InitializeCA, CAState, str>(InitializeCA {}).explore(.{ name: "CA", deadlock: false })
+    let raced = false
+    let recovered = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.first == .Reload && s.second == .Ready(2) { raced = true }
+        if s.first == .Failed && s.second == .Ready(1) { recovered = true }
+    }
+    assert raced && recovered
+    for fault in [InitFault.UseLoser, .AssumeSuccess] {
+        let bad = verify.spec<InitializeCA, CAState, str>(InitializeCA { fault })
+        verify.assert_all_break([
+            verify.breaks("trust a local candidate", bad.try_explore(.{ name: "CA", deadlock: false }).verdict,
+                op: .Some("CA"), kind: .Some(.Custom("unconfirmed key"))),
+        ])
+    }
+}
+
+// Cross both certificate kinds with the signer, two other functions,
+// a foreign deployment and the qualified worker enrollment endpoint.
+@derive(Copy, Eq, Hash)
+priv struct AuthorityState {
+    priv kind: ssh.Kind,
+    priv checked: bool = false,
+    priv denied: bool = false,
+    priv invalid: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum AuthorityFault { None, Alias, SharedKey, Swap, TrustSelf }
+@derive(Copy)
+priv struct AuthorityPolicy { priv fault: AuthorityFault = .None }
+
+impl verify.Named<str> for AuthorityPolicy {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<AuthorityState, str> for AuthorityPolicy {
+    fn init(_m: Self, mut out: Vec<AuthorityState>) {
+        for kind in [ssh.Kind.User, .Host] { out.push(AuthorityState { kind }) }
+    }
+    fn actions(_m: Self, s: AuthorityState, mut out: Vec<str>) {
+        if s.checked { return }
+        for a in ["p-sign", "p-api", "p-sweep", "other-sign", "p-api:worker", "p-sign:worker"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: AuthorityState, a: str) -> Option<AuthorityState> {
+        let n = s
+        n.checked = true
+        let arn = "arn:aws:lambda:us-west-2:123456789012:function:$a"
+        n.denied = !signer_invocation("p", arn) && !(m.fault == .Alias && a == "p-sign:worker")
+        n.invalid = n.denied != (a != "p-sign")
+        if !n.denied {
+            let kind = if m.fault == .Swap { peer_kind(s.kind) } else { s.kind }
+            let ca = authority_name("p", if m.fault == .SharedKey { ssh.Kind.User } else { kind })
+            let peer = authority_name("p", if m.fault == .TrustSelf { kind } else { peer_kind(kind) })
+            let user = s.kind == .User
+            n.invalid = n.invalid || ca != (if user { "p/ca/user" } else { "p/ca/host" }) ||
+                peer != (if user { "p/ca/host" } else { "p/ca/user" })
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: AuthorityState, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("authority", .Custom("wrong CA access"))) }
+    }
+}
+
+test "only the signing endpoint selects the correct CA and opposite trust key" {
+    let graph = verify.spec<AuthorityPolicy, AuthorityState, str>(AuthorityPolicy {}).explore(.{ name: "authority", deadlock: false })
+    assert graph.states_len() == 6
+    for fault in [AuthorityFault.Alias, .SharedKey, .Swap, .TrustSelf] {
+        let bad = verify.spec<AuthorityPolicy, AuthorityState, str>(AuthorityPolicy { fault })
+        verify.assert_all_break([
+            verify.breaks("misroute authority", bad.try_explore(.{ name: "authority", deadlock: false }).verdict,
+                op: .Some("authority"), kind: .Some(.Custom("wrong CA access"))),
+        ])
+    }
+}
+
+// Observe the actual JSON decoder, public key validation and Claims.timed.
+// Exclude random serials from the graph. The expected bounds are independent
+// of the signer's policy helpers.
+@derive(Copy, Eq, Hash)
+priv struct RequestCase {
+    priv index: u64,
+    priv checked: bool = false,
+    priv invalid: bool = false,
+}
+
+@derive(Copy)
+priv struct RequestObservation {
+    priv expected: Option<ssh.Kind>,
+    priv now: u64,
+    priv granted: Option<ssh.Kind> = .None,
+    priv start: u64 = 0,
+    priv end: u64 = 0,
+    priv bound: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum ClaimFault { None, DefaultUser, Extend, Rebind, OmitSkew }
+
+priv struct SignerPolicy {
+    priv samples: Vec<RequestObservation>,
+    priv fault: ClaimFault = .None,
+}
+
+impl verify.Named<str> for SignerPolicy {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<RequestCase, str> for SignerPolicy {
+    fn init(m: Self, mut out: Vec<RequestCase>) {
+        for i in 0..m.samples.len() { out.push(RequestCase { index: i }) }
+    }
+    fn actions(_m: Self, s: RequestCase, mut out: Vec<str>) {
+        if !s.checked { out.push("apply policy") }
+    }
+    fn step(m: Self, s: RequestCase, _a: str) -> Option<RequestCase> {
+        let sample = m.samples[s.index]
+        let n = s
+        n.checked = true
+        if m.fault == .DefaultUser && sample.granted.is_none() { sample.granted = .Some(.User) }
+        n.invalid = sample.granted != sample.expected
+        if sample.expected is .Some(kind) {
+            let lifetime = if kind == .User { 900u64 } else { 25200u64 }
+            if m.fault == .Extend && kind == .User && sample.now <= std.u64.MAX - 25200 { sample.end = sample.now + 25200 }
+            if m.fault == .Rebind { sample.bound = false }
+            if m.fault == .OmitSkew { sample.start = sample.now }
+            n.invalid = n.invalid || !sample.bound || sample.start != sample.now - 60 ||
+                sample.end != sample.now + lifetime
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: RequestCase, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("claims", .Custom("unsafe issuance"))) }
+    }
+}
+
+test "signer binds the requested subject and instance with exact role-specific lifetimes" {
+    let samples = Vec.new<RequestObservation>()
+    let id = "i-1234567890abcdef0"
+    provide { ssh.Crypto } {
+        for role in ["host", "user", "other"] {
+            for worker in [id.clone(), "i-1234567890abcdefG"] {
+                for key in [EXAMPLE_KEY, "ssh-ed25519 bad"] {
+                    let req = SignRequest { r#type: role.clone(), instance: worker.clone(), key: key.clone() }
+                    for now in [59u64, 60, 1000, std.u64.MAX - 900, std.u64.MAX] {
+                        let expected: Option<ssh.Kind> = .None
+                        if worker == id && key == EXAMPLE_KEY && now >= 60 {
+                            if role == "host" && now <= std.u64.MAX - 25200 { expected = .Some(.Host) }
+                            if role == "user" && now <= std.u64.MAX - 900 { expected = .Some(.User) }
+                        }
+                        let sample = RequestObservation { expected, now }
+                        let got: Option<(ssh.PublicKey, ssh.Claims)> = try certificate_request(std.json.encode(req), now)
+                        if got is .Some((subject, claims)) {
+                            sample.granted = .Some(claims.kind)
+                            sample.start = claims.valid_after
+                            sample.end = claims.valid_before
+                            sample.bound = claims.principal == id && claims.key_id == id && subject.encode() == key
+                        }
+                        samples.push(sample)
+                    }
+                }
+            }
+        }
+    }
+    let model = SignerPolicy { samples }
+    let graph = verify.spec<SignerPolicy, RequestCase, str>(model.clone()).explore(.{ name: "claims", deadlock: false })
+    assert graph.states_len() == 120
+    for fault in [ClaimFault.DefaultUser, .Extend, .Rebind, .OmitSkew] {
+        model.fault = fault
+        let bad = verify.spec<SignerPolicy, RequestCase, str>(model.clone())
+        verify.assert_all_break([
+            verify.breaks("incorrect claims", bad.try_explore(.{ name: "claims", deadlock: false }).verdict,
+                op: .Some("claims"), kind: .Some(.Custom("unsafe issuance"))),
+        ])
+    }
+}

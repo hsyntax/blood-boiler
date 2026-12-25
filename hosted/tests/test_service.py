@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -17,11 +16,11 @@ from urllib.parse import parse_qsl, unquote
 
 import boto3
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_ssh_public_identity
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, PublicFormat, PrivateFormat, NoEncryption, load_ssh_private_key, load_ssh_public_identity,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "hosted" / "api"))
-from sign import issue
 
 INSTANCE = "i-0123456789abcdef0"
 PUBLIC = "52.10.5.23"
@@ -86,8 +85,12 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         if self.path == "/2018-06-01/runtime/invocation/req/error":
             t.assertIsNone(self.headers.get("Authorization"))
-            t.assertEqual(json.loads(body)["errorType"], "SweepError")
-            self.server.result = dict(state="error", message="Sweep failed")
+            if self.server.function == "sign":
+                t.assertEqual(json.loads(body), dict(errorMessage="Signing failed", errorType="SigningError"))
+                self.server.result = dict(state="error", message="Signing failed")
+            else:
+                t.assertEqual(json.loads(body)["errorType"], "SweepError")
+                self.server.result = dict(state="error", message="Sweep failed")
             return self.reply({}, 202)
         if self.path == "/2018-06-01/runtime/invocation/req/response":
             t.assertIsNone(self.headers.get("Authorization"))
@@ -99,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
         target = self.headers.get("X-Amz-Target")
         if target:
             data = json.loads(body)
+            if self.server.function == "sign":
+                return self.authority(target, data)
             if target == "TrentService.GenerateMac":
                 t.assertEqual(data["MacAlgorithm"], "HMAC_SHA_256")
                 mac = hashlib.sha256(base64.b64decode(data["Message"])).digest()
@@ -130,6 +135,30 @@ class Handler(BaseHTTPRequestHandler):
         action = query["Action"]
         self.reply(f"<{action}Response>{self.ec2(query)}</{action}Response>")
 
+    def authority(self, target, data):
+        t = self.server.test
+        name = data.get("SecretId", data.get("Name"))
+        t.assertIn(name, ("boiler/ca/user", "boiler/ca/host"))
+        t.ca_calls.append((target, name))
+        arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:" + name + "-AbCdEf"
+        if target == "secretsmanager.GetSecretValue":
+            if t.deny_ca:
+                return self.reply({"__type": "AccessDeniedException"}, 400)
+            if name not in t.cas:
+                return self.reply({"__type": "ResourceNotFoundException"}, 400)
+            return self.reply(dict(ARN=arn, VersionId="1" * 32, SecretString=t.cas[name]))
+        t.assertEqual(target, "secretsmanager.CreateSecret")
+        if t.race_ca:
+            t.race_ca = False
+            t.cas[name] = private_key()
+            return self.reply({"__type": "ResourceExistsException"}, 400)
+        t.assertNotIn(name, t.cas)
+        t.cas[name] = data["SecretString"]
+        if t.lost_reply:
+            t.lost_reply = False
+            return self.reply({"__type": "InternalServiceError"}, 500)
+        return self.reply(dict(ARN=arn, Name=name, VersionId=data["ClientRequestToken"]))
+
     def invoke(self, name, data):
         t = self.server.test
         if name == "boiler-sign":
@@ -139,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({}, **{"X-Amz-Function-Error": "Unhandled"})
             if data["type"] == "user" and t.before_sign:
                 t.before_sign()
-            return self.reply(issue(data, t.user_ca, t.host_ca, int(time.time())))
+            return self.reply(t.invoke(data, "sign"))
         t.assertIn(name, t.pool)
         t.calls.append((name, data["action"]))
         if t.throttle:
@@ -187,37 +216,120 @@ class Handler(BaseHTTPRequestHandler):
         return "<return>true</return>"
 
 
-class Transport(unittest.TestCase):
-    def test_renewal_keeps_separate_expiry_and_instance_principals(self):
-        # Pin the signer behavior assumed by the Blood renewal model.
-        user, host = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
-        key = public()
-        replacement = "i-0123456789abcdef1"
-        for now, worker in [(1000, INSTANCE), (1450, INSTANCE), (1900, replacement)]:
-            result = issue(dict(instance=worker, type="user", key=key), user, host, now)
-            cert = load_ssh_public_identity(result["certificate"].encode())
-            cert.verify_cert_signature()
-            self.assertEqual(cert.signature_key().public_bytes(Encoding.Raw, PublicFormat.Raw),
-                             user.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
-            self.assertEqual(cert.valid_principals, [worker.encode()])
-            self.assertEqual(cert.valid_after, now - 60)
-            self.assertEqual(cert.valid_before, now + 900)
+def private_key():
+    return Ed25519PrivateKey.generate().private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()).decode()
 
-    def test_certificates(self):
-        user, host = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+
+class Runtime(unittest.TestCase):
+    def setUp(self):
+        self.cas, self.ca_calls = {}, []
+        self.race_ca = self.lost_reply = self.deny_ca = False
+
+    def invoke(self, event, function="api"):
+        # Separate Runtime API listeners let two Lambda invocations race on one database.
+        with Endpoint(("127.0.0.1", 0), Handler) as server:
+            server.event, server.function, server.test = event, function, self
+            server.timeout, server.done, server.result = 0.1, False, None
+            endpoint = "127.0.0.1:" + str(server.server_port)
+            env = dict(AWS_LAMBDA_RUNTIME_API=endpoint, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+                       AWS_SESSION_TOKEN="mock-token", AWS_REGION="us-east-1", PREFIX="boiler")
+            signer = function == "sign"
+            if not signer:
+                env.update(AWS_ENDPOINT_URL_DYNAMODB=ENDPOINT, PRICE=str(self.price), QUOTA=str(self.quota),
+                           TABLE=self.table, SIGNER="boiler-sign", OTP_KEY="alias/boiler", FROM_EMAIL="hello@example.org")
+            binary = ROOT / "dist" / ("signer" if signer else "control")
+            env.update({"AWS_ENDPOINT_URL_" + name: "http://" + endpoint for name in SERVICES})
+            with subprocess.Popen([binary], env=env, stderr=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 15
+                    while not server.done and process.poll() is None:
+                        if time.monotonic() > deadline:
+                            self.fail("Timed out waiting for hosted Lambda")
+                        server.handle_request()
+                    stderr = process.communicate(timeout=3)[1].decode()
+                    self.assertTrue(server.done, stderr)
+                    self.assertNotIn(TAILNET_KEY, stderr)
+                    self.assertNotIn("PRIVATE KEY", stderr)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        if server.result.get("state") == "error":
+            raise Denied(server.result.get("message", ""))
+        return server.result
+
+class Signer(Runtime):
+    def sign(self, kind="user", instance=INSTANCE):
+        key = public()
+        start = int(time.time())
+        reply = self.invoke(dict(instance=instance, type=kind, key=key), "sign")
+        end = int(time.time())
+        other = "host" if kind == "user" else "user"
+        self.assertEqual(set(reply), {"certificate", other + "_ca"})
+        cert = load_ssh_public_identity(reply["certificate"].encode())
+        cert.verify_cert_signature()
+
+        def public_line(k):
+            return k.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
+
+        def authority(role):
+            return public_line(load_ssh_private_key(self.cas["boiler/ca/" + role].encode(), None).public_key())
+
+        self.assertEqual(public_line(cert.signature_key()), authority(kind))
+        self.assertEqual(reply[other + "_ca"], authority(other))
+        self.assertEqual(public_line(cert.public_key()), key)
+        self.assertEqual(cert.key_id, instance.encode())
+        self.assertEqual(cert.valid_principals, [instance.encode()])
+        self.assertEqual((cert.extensions, cert.critical_options), ({}, {}))
+        self.assertTrue(start <= cert.valid_after + 60 <= end)
+        self.assertEqual(cert.valid_before - cert.valid_after, 60 + (900 if kind == "user" else 25200))
         with tempfile.TemporaryDirectory() as tmp:
-            for kind in ("user", "host"):
-                result = issue(dict(instance=INSTANCE, type=kind, key=public()), user, host, int(time.time()))
-                path = Path(tmp) / "key-cert.pub"
-                path.write_text(result["certificate"] + "\n")
-                read = subprocess.check_output(["ssh-keygen", "-L", "-f", str(path)], text=True)
-                self.assertIn(INSTANCE, read)
-                self.assertIn(kind + " certificate", read)
-                self.assertIn("Extensions: (none)", read)
+            path = Path(tmp) / "key-cert.pub"
+            path.write_text(reply["certificate"] + "\n")
+            read = subprocess.check_output(["ssh-keygen", "-L", "-f", str(path)], text=True)
+            self.assertIn(kind + " certificate", read)
+
+    def test_existing_authorities_and_renewal(self):
+        self.cas = {"boiler/ca/" + role: private_key() for role in ("user", "host")}
+        self.sign()
+        self.sign("host")
+        self.sign(instance="i-0123456789abcdef1")
+        self.assertEqual([op for op, _ in self.ca_calls], ["secretsmanager.GetSecretValue"] * 6)
+
+    def test_concurrent_creator_wins(self):
+        self.race_ca = True
+        self.sign()
+        self.sign("host")
+        self.assertEqual(self.ca_calls[2], ("secretsmanager.GetSecretValue", "boiler/ca/user"))
+
+    def test_lost_create_reply_fails_closed_and_retry_loads_winner(self):
+        self.lost_reply = True
+        with self.assertRaises(Denied):
+            self.sign()
+        self.assertEqual(len(self.ca_calls), 2)
+        self.sign()
+
+    def test_invalid_inputs_never_access_cas(self):
+        for change in [dict(type="admin"), dict(instance="i-abc"), dict(key="ssh-ed25519 bad")]:
+            with self.assertRaises(Denied):
+                self.invoke(dict(type="user", instance=INSTANCE, key=public()) | change, "sign")
+        self.assertEqual(self.ca_calls, [])
+
+    def test_invalid_or_inaccessible_authority_is_never_regenerated(self):
+        self.deny_ca = True
+        with self.assertRaises(Denied):
+            self.sign()
+        self.deny_ca = False
+        self.cas["boiler/ca/user"] = "malformed"
+        with self.assertRaises(Denied):
+            self.sign()
+        self.cas["boiler/ca/user"] = self.cas["boiler/ca/host"] = private_key()
+        with self.assertRaises(Denied):
+            self.sign()
+        self.assertTrue(all(op == "secretsmanager.GetSecretValue" for op, _ in self.ca_calls))
 
 
 @unittest.skipUnless(ENDPOINT, "Run hosted/test.sh with DynamoDB Local")
-class LambdaFixture(unittest.TestCase):
+class LambdaFixture(Runtime):
     @classmethod
     def setUpClass(cls):
         if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", ENDPOINT):
@@ -226,6 +338,7 @@ class LambdaFixture(unittest.TestCase):
                              aws_secret_access_key="test", region_name="us-east-1")
 
     def setUp(self):
+        super().setUp()
         name = "boiler" + secrets.token_hex(8)
         self.db.create_table(TableName=name, BillingMode="PAY_PER_REQUEST",
             KeySchema=[dict(AttributeName="id", KeyType="HASH")],
@@ -239,7 +352,6 @@ class LambdaFixture(unittest.TestCase):
                              bucket="bucket-" + p, template="lt-" + p, worker_role="role-" + p,
                              worker_role_id="ROLE" + p) for p in ("aaa", "bbb")}
         self.db.put_item(TableName=name, Item={"id": {"S": "pool"}, "config": {"S": json.dumps(self.pool)}})
-        self.user_ca, self.host_ca = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
         self.status = dict(state="terminated")
         self.calls, self.writes, self.issued = [], [], []
         self.mail, self.rules = {}, {}
@@ -249,34 +361,6 @@ class LambdaFixture(unittest.TestCase):
         self.throttle = self.drop_acquire = self.fail_sign = False
         self.proof = public()
         self.mismatch = None
-
-    def invoke(self, event, function="api"):
-        # Separate Runtime API listeners let two Lambda invocations race on one database.
-        with Endpoint(("127.0.0.1", 0), Handler) as server:
-            server.event, server.function, server.test = event, function, self
-            server.timeout, server.done, server.result = 0.1, False, None
-            endpoint = "127.0.0.1:" + str(server.server_port)
-            env = dict(AWS_LAMBDA_RUNTIME_API=endpoint, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
-                       AWS_SESSION_TOKEN="mock-token", AWS_REGION="us-east-1", AWS_ENDPOINT_URL_DYNAMODB=ENDPOINT,
-                       PREFIX="boiler", PRICE=str(self.price), QUOTA=str(self.quota), TABLE=self.table,
-                       SIGNER="boiler-sign", OTP_KEY="alias/boiler", FROM_EMAIL="hello@example.org")
-            env.update({"AWS_ENDPOINT_URL_" + name: "http://" + endpoint for name in SERVICES})
-            with subprocess.Popen([ROOT / "dist/control"], env=env, stderr=subprocess.PIPE) as process:
-                try:
-                    deadline = time.monotonic() + 15
-                    while not server.done and process.poll() is None:
-                        if time.monotonic() > deadline:
-                            self.fail("Timed out waiting for hosted Lambda")
-                        server.handle_request()
-                    stderr = process.communicate(timeout=3)[1].decode()
-                    self.assertTrue(server.done, stderr)
-                    self.assertNotIn(TAILNET_KEY, stderr)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-        if server.result["state"] == "error":
-            raise Denied(server.result.get("message", ""))
-        return server.result
 
     def call(self, key, action, **args):
         return self.invoke(dict(key=key, ip=IP, action=action, **args))

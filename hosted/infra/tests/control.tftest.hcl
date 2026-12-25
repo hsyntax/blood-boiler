@@ -12,7 +12,6 @@ variables {
   gateway_subnet_id       = "subnet-12345678901234567"
   gateway_host_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:host-123456"
   gateway_binary          = "../../gateway/src/main.blood"
-  lambda_zip              = "../api/sign.py"
   control_image_digest    = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   tenants = {
     "tenant-a" = {
@@ -31,9 +30,9 @@ variables {
 run "isolated_enrollment" {
   command = plan
   assert {
-    condition = alltrue([for fn in [aws_lambda_function.api, aws_lambda_function.sweep] :
-    fn.package_type == "Image" && fn.timeout < 100]) && aws_lambda_function.sign.runtime == "python3.12"
-    error_message = "Only the signer uses Python. Both Blood functions must exit before the account lock expires."
+    condition = alltrue([for fn in [aws_lambda_function.api, aws_lambda_function.sweep, aws_lambda_function.sign] :
+    fn.package_type == "Image" && fn.timeout < 100])
+    error_message = "The Blood functions must exit before the account lock expires."
   }
   assert {
     condition     = aws_lambda_alias.enroll["tenant-a"].name == "tenant-a" && aws_lambda_function.api.publish
@@ -55,5 +54,39 @@ run "isolated_enrollment" {
   assert {
     condition     = aws_vpc_security_group_ingress_rule.gateway_ssh.from_port == 22 && aws_instance.gateway.metadata_options[0].http_tokens == "required"
     error_message = "Expose only the SSH gateway and require IMDSv2."
+  }
+}
+
+run "isolated_signer" {
+  command = apply
+  plan_options {
+    target = [aws_lambda_function.sign, aws_lambda_function.api]
+  }
+  override_resource {
+    target = aws_iam_role.service["sign"]
+    values = { arn = "arn:aws:iam::123456789012:role/boiler-sign" }
+  }
+  override_resource {
+    target = aws_iam_role.service["api"]
+    values = { arn = "arn:aws:iam::123456789012:role/boiler-api" }
+  }
+  assert {
+    condition = (
+      one(aws_lambda_function.sign.image_config).entry_point[0] == "/var/runtime/signer" &&
+      aws_lambda_function.sign.image_uri == aws_lambda_function.api.image_uri &&
+      aws_lambda_function.sign.role == aws_iam_role.service["sign"].arn &&
+      aws_lambda_function.sign.role != aws_lambda_function.api.role &&
+      aws_lambda_function.sign.environment[0].variables == tomap({ PREFIX = var.name })
+    )
+    error_message = "The signer must use its own executable and role with only the CA prefix."
+  }
+  assert {
+    condition = (
+      strcontains(aws_iam_role_policy.sign.policy, "/ca/*") &&
+      !strcontains(aws_iam_role_policy.api.policy, "/ca/") &&
+      !strcontains(aws_iam_role_policy.sign.policy, "/tailnet/") &&
+      !strcontains(aws_iam_role_policy.sign.policy, "DeleteSecret")
+    )
+    error_message = "CA access must stay isolated from the account API and tailnet secrets."
   }
 }

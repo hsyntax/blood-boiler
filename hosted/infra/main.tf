@@ -91,12 +91,6 @@ output "control_repository_url" {
   value = aws_ecr_repository.control.repository_url
 }
 
-variable "lambda_zip" {
-  description = "Python SSH signer bundle."
-  type        = string
-  default     = "../../dist/hosted.zip"
-}
-
 provider "aws" {
   region = var.region
 }
@@ -209,14 +203,22 @@ resource "aws_iam_role_policy" "api" {
 }
 
 resource "aws_lambda_function" "sign" {
-  function_name    = "${var.name}-sign"
-  filename         = var.lambda_zip
-  source_code_hash = filebase64sha256(var.lambda_zip)
-  role             = aws_iam_role.service["sign"].arn
-  handler          = "sign.handler"
-  runtime          = "python3.12"
-  timeout          = 15
-  memory_size      = 512
+  function_name = "${var.name}-sign"
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.control.repository_url}@${var.control_image_digest}"
+  architectures = ["x86_64"]
+  role          = aws_iam_role.service["sign"].arn
+  image_config {
+    entry_point = ["/var/runtime/signer"]
+  }
+  lifecycle {
+    precondition {
+      condition     = var.control_image_digest != ""
+      error_message = "Bootstrap the control ECR repository and push the Blood runtime first."
+    }
+  }
+  timeout     = 15
+  memory_size = 512
   environment { variables = { PREFIX = var.name } }
   depends_on = [aws_iam_role_policy.sign]
 }
