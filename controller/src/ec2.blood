@@ -1,115 +1,59 @@
 namespace controller;
 
-priv struct Worker {
-    priv id: str = "",
-    priv token: str = "",
-    priv started: str = "",
+priv fn launch(cfg: Config, token: str, subnet: str) -> str needs { ec2.Client } fails { aws.Error } {
+    let result = ec2.Client.run_instances(ec2.RunInstancesInput {
+        launch_template_id: cfg.template.clone(), client_token: .Some(token.clone()),
+        subnet_id: .Some(subnet.clone()), security_group_ids: [cfg.group.clone()],
+        associate_public_ip: .Some(true), delete_on_termination: .Some(true),
+    })?
+    if result.instances.len() != 1 { fail aws.Error.InvalidResponse { detail: "expected one launched instance" } }
+    result.instances[0].instance_id.clone()
 }
 
-priv struct Page {
-    priv workers: Vec<Worker> = [],
-    priv next: str = "",
-    priv error: str = "",
+priv fn terminate(id: str) needs { ec2.Client } fails { Problem } {
+    let result = try ec2.Client.terminate_instances(ec2.TerminateInstancesInput { instance_ids: [id.clone()] })
+    if result is .Err(err) {
+        if ec2.TerminateInstancesError.classify(err) is .Some(.InvalidInstanceIDNotFound) { return }
+        fail problem("TerminateInstances", err)
+    }
 }
 
-/// Read only direct children of the instance record. Network interfaces
-/// and unrelated nested elements can contain similarly named fields.
-priv fn parse_ec2(raw: str, root: str) -> Page fails { Problem } {
-    let scan = xml.Scanner.new()
-    scan.push(std.bytes.of_str(raw))
-    scan.finish()
-    let page = Page {}
-    let path: Vec<str> = []
-    let worker = Worker {}
-    let item = if root == "RunInstancesResponse" { "$root/instancesSet/item" }
-        else { "$root/reservationSet/item/instancesSet/item" }
-    let seen = false
+/// Restrict inventory and recovery to this controller's launch template.
+priv fn describe(cfg: Config, token: Option<str>) -> Vec<ec2.Instance> needs { ec2.Client } fails { Problem } {
+    let input = ec2.DescribeInstancesInput {}
+    input.filters.push(ec2.Filter {
+        name: "instance-state-name", values: ["pending", "running", "stopping", "stopped"],
+    })
+    if token is .Some(t) { input.filters.push(ec2.Filter { name: "client-token", values: [t.clone()] }) }
+    input.filters.push(ec2.Filter { name: "tag:Project", values: [cfg.project.clone()] })
+    input.filters.push(ec2.Filter { name: "tag:Role", values: ["worker"] })
+    input.filters.push(ec2.Filter { name: "tag:aws:ec2launchtemplate:id", values: [cfg.template.clone()] })
+    let workers: Vec<ec2.Instance> = []
     loop {
-        let step = scan.next() ?? fail Problem { message: "invalid EC2 XML" }
-        if step is .Eof { break }
-        let .Token { token } = step else { fail Problem { message: "truncated EC2 XML" } }
-        let buf = scan.buffer()
-        if token.kind is .Text {
-            let key = std.text.join(path, "/")
-            let value = xml.decode(token.content(buf))
-            if key == "$item/instanceId" { worker.id.push(value) }
-            if key == "$item/clientToken" { worker.token.push(value) }
-            if key == "$item/launchTime" { worker.started.push(value) }
-            if key == "$root/nextToken" { page.next.push(value) }
-            if key == "Response/Errors/Error/Code" { page.error.push(value) }
-        } else if token.kind is .StartTag || token.kind is .EmptyTag {
-            let name = xml.decode(token.local(buf))
-            if path.is_empty() {
-                if seen || name != root { fail Problem { message: "unexpected EC2 response" } }
-                seen = true
-            }
-            if path.len() >= 64 { fail Problem { message: "EC2 XML nesting limit" } }
-            if token.kind is .StartTag { path.push(name) }
-        } else if token.kind is .EndTag {
-            if std.text.join(path, "/") == item {
-                if !worker.id.starts_with("i-") { fail Problem { message: "invalid EC2 instance id" } }
-                page.workers.push(worker.clone())
-                worker = Worker {}
-            }
-            let name = path.pop() ?? fail Problem { message: "unbalanced EC2 XML" }
-            if name != xml.decode(token.local(buf)) { fail Problem { message: "unmatched EC2 tag" } }
-        }
+        let page = ec2.Client.describe_instances(input) catch { e => fail problem("DescribeInstances", e) }
+        for worker in page.instances { workers.push(worker.clone()) }
+        let next = input.next_page(page) catch { e => fail problem("DescribeInstances", e) }
+        let .Some(request) = next else { return workers }
+        input = request
     }
-    if !seen || !path.is_empty() { fail Problem { message: "incomplete EC2 response" } }
-    page
 }
 
-priv fn escape(value: str) -> str {
-    let out = ""
-    std.url.encode_component(mut out, value)
-    out
-}
-
-priv fn ec2(action: str, params: str) -> Page needs { Api } fails { Problem } {
-    let reply = Api.request(action, "Action=$action&Version=2016-11-15&$params")?
-    if reply.status != 200 {
-        let error = parse_ec2(reply.body, "Response") ?? fail Problem { message: "$action HTTP ${reply.status}" }
-        fail Problem { message: "$action HTTP ${reply.status} (${error.error})", code: error.error }
-    }
-    parse_ec2(reply.body, "${action}Response")?
-}
-
-priv fn launch(cfg: Config, token: str, subnet: str) -> str needs { Api } fails { Problem } {
-    let params = "MinCount=1&MaxCount=1&LaunchTemplate.LaunchTemplateId=${escape(cfg.template)}&ClientToken=${escape(token)}"
-    params.push("&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.SubnetId=${escape(subnet)}")
-    params.push("&NetworkInterface.1.SecurityGroupId.1=${escape(cfg.group)}")
-    params.push("&NetworkInterface.1.AssociatePublicIpAddress=true&NetworkInterface.1.DeleteOnTermination=true")
-    let page = ec2("RunInstances", params)?
-    if page.workers.len() != 1 { fail Problem { message: "expected one launched instance" } }
-    page.workers[0].id.clone()
-}
-
-priv fn terminate(id: str) needs { Api } fails { Problem } {
-    let _ = ec2("TerminateInstances", "InstanceId.1=${escape(id)}")?
-}
-
-priv fn describe(filters: str) -> Vec<Worker> needs { Api } fails { Problem } {
-    let params = "Filter.1.Name=instance-state-name&Filter.1.Value.1=pending&Filter.1.Value.2=running&Filter.1.Value.3=stopping&Filter.1.Value.4=stopped&$filters"
-    let workers: Vec<Worker> = []
-    let next = ""
-    loop {
-        let page = if next.is_empty() { ec2("DescribeInstances", params)? }
-            else { ec2("DescribeInstances", "$params&NextToken=${escape(next)}")? }
-        for worker in page.workers { workers.push(worker.clone()) }
-        if page.next.is_empty() { break }
-        if page.next == next { fail Problem { message: "repeated EC2 page token" } }
-        next = page.next
-    }
-    workers
-}
-
-priv fn recover(cfg: Config, token: str) -> str needs { Api } fails { Problem } {
-    let filters = "Filter.2.Name=client-token&Filter.2.Value.1=${escape(token)}"
-    filters.push("&Filter.3.Name=tag%3AProject&Filter.3.Value.1=${escape(cfg.project)}")
-    filters.push("&Filter.4.Name=tag%3ARole&Filter.4.Value.1=worker")
-    filters.push("&Filter.5.Name=tag%3Aaws%3Aec2launchtemplate%3Aid&Filter.5.Value.1=${escape(cfg.template)}")
-    let workers = describe(filters)?
+priv fn recover(cfg: Config, token: str) -> str needs { ec2.Client } fails { Problem } {
+    let workers = describe(cfg, .Some(token.clone()))?
     if workers.is_empty() { return "" }
     if workers.len() > 1 { fail Problem { message: "multiple instances for client token" } }
-    workers[0].id.clone()
+    workers[0].instance_id.clone()
+}
+
+/// A lost lease must not disable the cost ceiling. Give new instances time to appear.
+priv fn reconcile(cfg: Config, active: Lease, now: u64, grace: u64) needs { ec2.Client } fails { Problem } {
+    for w in describe(cfg, .None)? {
+        if w.instance_id == active.instance { continue }
+        if active.instance.is_empty() && !active.token.is_empty() && w.client_token == .Some(active.token.clone()) {
+            continue
+        }
+        let started = w.launch_time ?? fail Problem { message: "missing worker launch time" }
+        let start = std.time.parse_rfc3339(started) ?? fail Problem { message: "invalid worker launch time" }
+        if elapsed(now, start.ns.to_u64() / 1_000_000_000u64) >= grace { terminate(w.instance_id)? }
+    }
 }

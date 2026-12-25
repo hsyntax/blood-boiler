@@ -1,0 +1,63 @@
+namespace control;
+
+priv fn parse_reply(reply: lambda.InvokeOutput) -> str fails { Problem } {
+    require(reply.status_code == 200 && reply.function_error.is_none(), "Service unavailable")?
+    std.text.from_utf8(reply.payload) ?? fail Problem { message: "Invalid Lambda response" }
+}
+
+priv fn invoke(name: str, payload: str) -> str needs { lambda.Client } fails { aws.Error, Problem } {
+    let reply = lambda.Client.invoke(lambda.InvokeInput {
+        function_name: name.clone(), payload: std.bytes.of_str(payload),
+    })?
+    parse_reply(reply)?
+}
+
+// Only a definite rejection before execution permits retrying a command.
+priv fn controller(stack: Stack, action: str) -> Status
+    needs { lambda.Client, std.sys.Clock } fails { aws.Error, Problem } {
+    let delay = 100u64
+    loop {
+        let payload = "{\"action\":\"$action\"}"
+        let response = try lambda.Client.invoke(lambda.InvokeInput {
+            function_name: stack.controller.clone(), payload: std.bytes.of_str(payload),
+        })
+        let .Ok(reply) = response else {
+            if response is .Err(err) {
+                if delay >= 6400 || !(lambda.InvokeError.classify(err) is .Some(.TooManyRequestsException)) { fail err }
+            }
+            std.sys.Clock.sleep(std.time.millis((delay + std.sys.Clock.now() % delay).to_i64()))
+            delay *= 2
+            continue
+        }
+        let body = parse_reply(reply)?
+        let status = std.json.decode<Status>(body) ?? fail Problem { message: "Invalid controller response" }
+        require(status.state == "starting" || status.state == "terminated" || status.state == "ready" || status.state == "draining", "Worker unavailable")?
+        return status
+    }
+}
+
+@derive(std.Json)
+priv struct Certificate {
+    priv certificate: str,
+    priv host_ca: str = "",
+    priv user_ca: str = "",
+}
+
+priv fn sign(cfg: Config, kind: str, instance: str, key: str) -> Certificate
+    needs { lambda.Client } fails { Problem, aws.Error } {
+    let payload = "{\"type\":\"$kind\",\"instance\":${std.json.encode(instance)},\"key\":${std.json.encode(key)}}"
+    let body = invoke(cfg.signer, payload)?
+    let cert = std.json.decode<Certificate>(body) ?? fail Problem { message: "Signer unavailable" }
+    require(!cert.certificate.is_empty() && (if kind == "user" { !cert.host_ca.is_empty() }
+        else { !cert.user_ca.is_empty() }), "Invalid signing response")?
+    cert
+}
+
+priv fn proof(stack: Stack, instance: str) -> str needs { s3.Client } fails { Problem, aws.Error } {
+    let result = s3.Client.get_object(s3.GetObjectInput { bucket: stack.bucket.clone(),
+        key: "enroll/${stack.worker_role_id}:$instance/host", max_response_bytes: 512 })?
+    let raw = std.text.from_utf8(result.body) ?? fail Problem { message: "Invalid worker proof" }
+    let parts = raw.trim().split(" ")
+    require(parts.len() >= 2, "Invalid worker proof")?
+    "${parts[0]} ${parts[1]}"
+}

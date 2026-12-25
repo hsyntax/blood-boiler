@@ -1,0 +1,49 @@
+namespace gateway;
+
+test "only direct allowlisted peers on the configured Tailscale interface may enroll without email" {
+    let policy = TrustedTailnet { tailnet: "ts-test", users: ["42"] }
+    let status = r#"{"BackendState":"Running","TailscaleIPs":["100.64.0.2"],"CurrentTailnet":{"StableID":"ts-test"}}"#
+    let who = r#"{"UserProfile":{"ID":42},"Node":{"User":42,"Addresses":["100.64.0.1/32"]}}"#
+    let source = "100.64.0.1"
+    let destination = "100.64.0.2"
+    assert verified_peer(source, destination, policy, status, who)? == "ts-test/42"
+    assert verified_peer(source, destination, policy, status, who.replace("\"User\":", "\"Tags\":null,\"User\":"))? == "ts-test/42"
+    for bad in [who.replace("/32", "/24"), who.replace("0.1/32", "0.3/32"),
+            who.replace("42", "43"), who.replace("\"User\":42", "\"User\":1"),
+            who.replace("\"User\":", "\"Tags\":[\"tag:builder\"],\"User\":")] {
+        assert verified_peer(source, destination, policy, status, bad)?.is_empty()
+    }
+    for bad in [status.replace("Running", "Stopped"), status.replace("ts-test", "ts-other"),
+            status.replace("0.2", "0.3")] {
+        assert verified_peer(source, destination, policy, bad, who)?.is_empty()
+    }
+    assert verified_peer(source, "10.0.0.2", policy, status, who)?.is_empty()
+    assert verified_peer("100.128.0.1", destination, policy, status, who)?.is_empty()
+    assert (try verified_peer(source, destination, policy, status, "{}")).is_err()
+}
+
+test "socket service forwards only an unqualified, single-attempt invocation with local trust decisions" {
+    let settings = std.json.decode<BridgeConfig>(r#"{"region":"us-west-1","function":"boiler-api"}"#)?
+    let cfg = bridge_config(settings)?
+    assert cfg.r#region == "us-west-1" && cfg.max_attempts == 1 && cfg.timeout_ms == 90000
+    let forged = r#"{"action":"whoami","key":"test","ip":"1.2.3.4","trusted_peer":"forged/42","destination":"100.64.0.2","function":"other","project":"tenant"}"#
+    let answer = r#"{"state":"unknown"}"#
+    let failed = aws.Response { status: 200, body: std.bytes.of_str("hidden"),
+        headers: [aws.Header { name: "X-Amz-Function-Error", value: "Unhandled" }] }
+    provide { std.sys.Host, aws.mock.Backend([aws.mock.text(200, answer), .Ok(move failed)]), lambda.Live() } {
+        let req = bridge_request(forged)?
+        assert req.trusted_peer.is_empty()
+        for invalid in ["", "boiler-api:tenant", "arn:aws:lambda:us-west-1:123:function:api", "api?Qualifier=x", "api/tenant"] {
+            let result: Option<str> = try invoke_api(invalid, req)
+            assert result.is_none()
+        }
+        assert invoke_api(settings.r#function, req)? == answer
+        let failure: Option<str> = try invoke_api(settings.r#function, req)
+        assert failure.is_none()
+        let sent = aws.mock.Recorder.requests()
+        assert sent.len() == 2 && !sent[0].retryable && sent[0].query.is_empty()
+        assert sent[0].path == "/2015-03-31/functions/boiler-api/invocations"
+        let payload = std.text.from_utf8(sent[0].body)?
+        assert !payload.contains("forged") && !payload.contains("project") && !payload.contains("destination")
+    }
+}

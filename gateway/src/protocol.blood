@@ -23,13 +23,18 @@ priv fn signed_key(info: str) -> Option<str> {
 priv fn peer(connection: str) -> Option<str> {
     let fields = connection.split(" ")
     if fields.len() != 4 { return .None }
-    let parts = fields[0].split(".")
-    if parts.len() != 4 { return .None }
-    for part in parts {
-        let n = std.num.parse_u64(part) ?? return .None
-        if n > 255 || "$n" != part { return .None }
-    }
+    if !canonical_ip(fields[0]) { return .None }
     .Some(fields[0].clone())
+}
+
+priv fn canonical_ip(ip: str) -> bool {
+    let parts = ip.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return false
+        if n > 255 || "$n" != part { return false }
+    }
+    true
 }
 
 priv fn identifier(id: str, size: u64) -> bool {

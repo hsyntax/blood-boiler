@@ -12,7 +12,8 @@ variables {
   gateway_subnet_id       = "subnet-12345678901234567"
   gateway_host_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:host-123456"
   gateway_binary          = "../boiler-api"
-  lambda_zip              = "../api/service.py"
+  lambda_zip              = "../api/sign.py"
+  control_image_digest    = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   tenants = {
     "tenant-a" = {
       project        = "tenant-a"
@@ -29,6 +30,11 @@ variables {
 
 run "isolated_enrollment" {
   command = plan
+  assert {
+    condition = alltrue([for fn in [aws_lambda_function.api, aws_lambda_function.sweep] :
+    fn.package_type == "Image" && fn.timeout < 100]) && aws_lambda_function.sign.runtime == "python3.12"
+    error_message = "Only the signer uses Python. Both Blood functions must exit before the account lock expires."
+  }
   assert {
     condition     = aws_lambda_alias.enroll["tenant-a"].name == "tenant-a" && aws_lambda_function.api.publish
     error_message = "A worker must have its own qualified enrollment endpoint."

@@ -1,0 +1,107 @@
+namespace control;
+
+priv const EXAMPLE_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+priv const EXAMPLE_KID: str = "66402c9468c58941dd19ffd650bf2b42f9226f83d3bd06ad515d0e5104a77020"
+
+test "account key and principal validation preserves the existing wire identities" {
+    provide { IdentityCrypto } {
+        assert fingerprint(EXAMPLE_KEY)? == EXAMPLE_KID
+        for invalid in [EXAMPLE_KEY.replace("AAAAC", "AAAAA"), EXAMPLE_KEY.replace("AAAAC", "A!AAC"),
+                        "ssh-rsa AAAA", "$EXAMPLE_KEY comment"] {
+            assert (try fingerprint(invalid)).is_err()
+        }
+        assert IdentityCrypto.equal("same", "same") == 1
+        assert IdentityCrypto.equal("same", "samE") == 0
+        assert IdentityCrypto.equal("same", "same!") == 0
+    }
+    assert valid_email("User.name+mail@host.example.net")
+    for email in ["@x.org", "a@test", "é@example.net", "a@x..org", "b@example.org\n", "a@@x.org"] {
+        assert !valid_email(email)
+    }
+    assert valid_peer("private-tail_net/123456")
+    assert !valid_peer("/123") && !valid_peer("private/") && !valid_peer("private/8/4")
+    assert plan_change(.Owner, .Owner, true, false, 1, 1, 1).is_none()
+    assert plan_change(.Agent, .Agent, false, true, 1, 1, 1).is_none()
+}
+
+priv fn account_empty() -> Result<aws.Response, aws.Error> { aws.mock.text(200, "{}") }
+
+priv fn account_mac() -> Result<aws.Response, aws.Error> {
+    aws.mock.text(200, r#"{"KeyId":"test","MacAlgorithm":"HMAC_SHA_256","Mac":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#)
+}
+
+test "an email challenge consumes three quotas, persists only the verifier, then sends once" {
+    let cfg = Config { table: "accounts", otp_key: "alias/otp", from_email: "test@example.net" }
+    let sent = aws.mock.text(200, "<SendEmailResponse><SendEmailResult><MessageId>msg</MessageId></SendEmailResult></SendEmailResponse>")
+    let req = Request { key: EXAMPLE_KEY, action: "login start", email: "User@EXAMPLE.net", ip: "18.10.1.2" }
+    provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
+            aws.mock.Backend([account_empty(), account_empty(), account_empty(), account_empty(), account_mac(), account_empty(), sent]) } {
+        let result = authenticate(cfg, req, 600)?
+        assert result is .Reply(json) && json.contains("challenge")
+        let calls = aws.mock.Recorder.requests()
+        assert calls.len() == 7
+        assert std.text.from_utf8(calls[1].body)?.contains("rate/ip/1/")
+        assert std.text.from_utf8(calls[2].body)?.contains("rate/email/1/")
+        assert std.text.from_utf8(calls[3].body)?.contains("rate/key/1/")
+        assert calls[4].service_name == "kms" && !calls[4].retryable
+        let stored = std.text.from_utf8(calls[5].body)?
+        assert stored.contains("user@example.net") && stored.contains(EXAMPLE_KID)
+        assert stored.contains("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        assert !stored.contains("\"code\"") && stored.contains("attribute_not_exists(id)")
+        assert !calls[6].retryable && std.text.from_utf8(calls[6].body)?.contains("user%40example.net")
+    }
+    let limit = aws.mock.text(400, r#"{"__type":"ConditionalCheckFailedException"}"#)
+    provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
+            aws.mock.Backend([account_empty(), limit]) } {
+        let result = authenticate(cfg, req, 600) catch { Problem { message, .. } => Auth.Reply(message.clone()), _ => ? }
+        assert result is .Reply(message) && message.starts_with("Rate limit")
+        assert aws.mock.Recorder.requests().len() == 2
+    }
+}
+
+test "the last OTP attempt is reserved before KMS and consumed atomically with registration" {
+    let cfg = Config { table: "accounts", otp_key: "alias/otp" }
+    let ticket = "00000000000000000000000000000000"
+    let req = Request { key: EXAMPLE_KEY, action: "login finish", challenge: ticket.clone(), code: "12345678" }
+    let raw = r#"{"Item":{"id":{"S":"otp/00000000000000000000000000000000"},"rev":{"N":"5"},"attempts":{"N":"4"},"expires":{"N":"900"},"email":{"S":"test@example.org"},"key":{"S":"KEY"},"proof":{"S":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}}"#.replace("KEY", EXAMPLE_KID)
+    provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
+            aws.mock.Backend([account_empty(), aws.mock.text(200, raw), account_empty(), account_mac(), account_empty(), account_empty()]) } {
+        let result = authenticate(cfg, req, 899)?
+        assert result is .Reply(json) && json.contains("owner")
+        let calls = aws.mock.Recorder.requests()
+        assert calls.len() == 6 && calls[3].service_name == "kms"
+        assert std.text.from_utf8(calls[2].body)?.contains(r#""attempts":{"N":"5"}"#)
+        let commit = std.text.from_utf8(calls[5].body)?
+        assert commit.contains("rev = :v AND expires > :now AND attempts <= :limit")
+        assert commit.contains("email/test@example.org") && commit.contains("key/$EXAMPLE_KID")
+        assert commit.contains("user/") && commit.contains("otp/$ticket")
+    }
+    for bad in [raw.clone(), raw.replace(EXAMPLE_KID, "different"), raw.replace("\"4\"", "\"5\"")] {
+        let now = if bad == raw { 900u64 } else { 899u64 }
+        provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
+                aws.mock.Backend([account_empty(), aws.mock.text(200, bad)]) } {
+            let result = authenticate(cfg, req, now) catch { Problem { message, .. } => Auth.Reply(message.clone()), _ => ? }
+            assert result is .Reply(message) && message.starts_with("Invalid or expired")
+            assert aws.mock.Recorder.requests().len() == 2
+        }
+    }
+}
+
+test "a key mutation atomically checks the caller and the issuance lock" {
+    let cfg = Config { table: "accounts" }
+    let owner = r#"{"Item":{"id":{"S":"key/KEY"},"account":{"S":"owner"},"rev":{"N":"2"},"role":{"S":"owner"}}}"#.replace("KEY", EXAMPLE_KID)
+    let user = r#"{"Item":{"id":{"S":"user/owner"},"active":{"BOOL":true},"keys":{"L":[{"S":"other"}]},"rev":{"N":"4"}}}"#
+    let other = r#"{"Item":{"id":{"S":"key/other"},"account":{"S":"owner"},"rev":{"N":"1"},"role":{"S":"agent"}}}"#
+    for action in ["keys approve", "keys revoke"] {
+        let req = Request { key: EXAMPLE_KEY, action: action.clone(), target: "other" }
+        provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
+                aws.mock.Backend([aws.mock.text(200, owner), aws.mock.text(200, user), aws.mock.text(200, other), account_empty()]) } {
+            let result = authenticate(cfg, req, 600)?
+            assert result is .Reply(reply) && reply.contains("ok")
+            let commit = std.text.from_utf8(aws.mock.Recorder.requests()[3].body)?
+            assert commit.contains("rev = :rev AND attribute_not_exists(revoked)") && commit.contains("key/$EXAMPLE_KID")
+            assert commit.contains("lock/owner") && commit.contains("attribute_not_exists(id) OR expires < :now")
+            assert commit.contains("user/owner") && commit.contains("key/other")
+        }
+    }
+}

@@ -72,9 +72,29 @@ variable "tenants" {
   }
 }
 
+variable "control_image_digest" {
+  description = "Immutable digest of the hosted Blood runtime in the control repository."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.control_image_digest == "" || can(regex("^sha256:[a-f0-9]{64}$", var.control_image_digest))
+    error_message = "Use a sha256 image digest."
+  }
+}
+
+resource "aws_ecr_repository" "control" {
+  name                 = "${var.name}-control"
+  image_tag_mutability = "IMMUTABLE"
+}
+
+output "control_repository_url" {
+  value = aws_ecr_repository.control.repository_url
+}
+
 variable "lambda_zip" {
-  type    = string
-  default = "../../dist/hosted.zip"
+  description = "Python SSH signer bundle."
+  type        = string
+  default     = "../../dist/hosted.zip"
 }
 
 provider "aws" {
@@ -180,15 +200,20 @@ resource "aws_lambda_function" "sign" {
 }
 
 resource "aws_lambda_function" "api" {
-  function_name    = "${var.name}-api"
-  filename         = var.lambda_zip
-  source_code_hash = filebase64sha256(var.lambda_zip)
-  role             = aws_iam_role.service["api"].arn
-  handler          = "service.handler"
-  runtime          = "python3.12"
-  timeout          = 85
-  memory_size      = 512
-  publish          = true
+  function_name = "${var.name}-api"
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.control.repository_url}@${var.control_image_digest}"
+  architectures = ["x86_64"]
+  role          = aws_iam_role.service["api"].arn
+  lifecycle {
+    precondition {
+      condition     = var.control_image_digest != ""
+      error_message = "Bootstrap the control ECR repository and push the Blood runtime first."
+    }
+  }
+  timeout     = 85
+  memory_size = 512
+  publish     = true
   environment { variables = local.parameters }
   depends_on = [aws_iam_role_policy.api, aws_dynamodb_table_item.pool]
 }
@@ -201,14 +226,19 @@ resource "aws_lambda_alias" "enroll" {
 }
 
 resource "aws_lambda_function" "sweep" {
-  function_name    = "${var.name}-sweep"
-  filename         = var.lambda_zip
-  source_code_hash = filebase64sha256(var.lambda_zip)
-  role             = aws_iam_role.service["api"].arn
-  handler          = "service.sweep"
-  runtime          = "python3.12"
-  timeout          = 85
-  memory_size      = 512
+  function_name = "${var.name}-sweep"
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.control.repository_url}@${var.control_image_digest}"
+  architectures = ["x86_64"]
+  role          = aws_iam_role.service["api"].arn
+  lifecycle {
+    precondition {
+      condition     = var.control_image_digest != ""
+      error_message = "Bootstrap the control ECR repository and push the Blood runtime first."
+    }
+  }
+  timeout     = 85
+  memory_size = 512
   environment { variables = local.parameters }
   depends_on = [aws_iam_role_policy.api, aws_dynamodb_table_item.pool]
 }

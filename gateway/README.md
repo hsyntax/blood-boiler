@@ -57,23 +57,24 @@ ssh -t -i "$BOILER_IDENTITY" -o IdentitiesOnly=yes "boiler@$BOILER_GATEWAY" tail
 
 ## Build and install
 
-From the repository root on Linux x86-64 with Blood 0.0.21, Python 3 and OpenSSH server installed, run the following as a regular user.
+From the repository root on Linux x86-64 with Blood 0.0.21, libcurl development headers, Python 3 and OpenSSH server installed, run the following as a regular user.
 
 ```sh
-export BOILER_REMOTE=never
 mkdir -p dist
 (
     cd gateway
-    "$HOME/.blood/bin/blood" pkg fetch &&
-    "$HOME/.blood/bin/blood" test src/ &&
-    "$HOME/.blood/bin/blood" check src/ &&
-    "$HOME/.blood/bin/blood" lint src/ &&
-    "$HOME/.blood/bin/blood" build --release gateway.main -o ../dist/gateway
+    blood pkg fetch &&
+    blood test src/ &&
+    blood check src/ &&
+    blood lint src/ &&
+    blood build --release gateway.main -o ../dist/gateway
 )
 ./gateway/test-sshd.sh
 ```
 
 The loopback test uses generated keys, binds an unprivileged SSH daemon to localhost, and passes the authorization helper's output to sshd as an authorized keys file. It exercises real SSH commands and hidden PTY prompts against a local fixture. Production uses [AuthorizedKeysCommand and ForceCommand](sshd_config) together. Never install the helper on an ordinary login account. It accepts new keys specifically because the dedicated daemon disallows general-purpose login.
+
+The [socket service](src/bridge.blood) runs `boiler-gateway invoke` as the dedicated `boiler-api` user. It uses the EC2 instance profile through IMDSv2 and calls only the configured unqualified API function through `blood-aws` with curl. It discards client trust claims. An optional local Tailscale policy can enable email-free signup for allowlisted peers. See the [operator guide](../hosted/README.md#network-modes) for setup.
 
 The [gateway Terraform configuration](../hosted/infra/gateway.tf) installs the binary and the [API adapter](../hosted/boiler-api) on a dedicated Ubuntu 24.04 x86-64 instance. Supply an existing public subnet, VPC, trusted AMI and the ARN of a regional Secrets Manager secret encrypted with the AWS managed key. The secret must contain an unencrypted OpenSSH Ed25519 private host key as its SecretString. Keep that private key out of Terraform state and operator logs. Distribute only the public host key or its fingerprint to clients.
 
@@ -85,4 +86,4 @@ The [enrollment models](src/enrollment_tests.blood) exercise two competing regis
 
 The challenge model checks the submitting key, challenge proof, five failed attempts, expiration at 300 seconds and single consumption. It assumes distinct proofs and uses the request timestamp even when an expired database row still exists. Each model also runs intentionally broken variants and requires a counterexample for each missing check.
 
-The models use the gateway's command permissions and represent the [backend's conditional writes](../hosted/api/accounts.py) as atomic transactions. They cover the admission decision at the quota boundary. They do not execute AWS services, test cryptographic primitives, or measure elapsed worker time.
+The models use the gateway's command permissions and represent the [backend's conditional writes](../hosted/src/accounts.blood) as atomic transactions. They cover the admission decision at the quota boundary. They do not execute AWS services, test cryptographic primitives, or measure elapsed worker time.

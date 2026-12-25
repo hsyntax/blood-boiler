@@ -1,0 +1,76 @@
+namespace control;
+
+priv fn setting(name: str) -> str needs { std.sys.Env } fails { Problem } {
+    let value = std.sys.Env.var(name) ?? ""
+    require(!value.is_empty(), "Invalid configuration")?
+    value
+}
+
+priv fn config() -> Config needs { std.sys.Env } fails { Problem } {
+    let invalid = Problem { message: "Invalid configuration" }
+    Config { table: setting("TABLE")?, prefix: setting("PREFIX")?, otp_key: setting("OTP_KEY")?,
+        from_email: setting("FROM_EMAIL")?, signer: setting("SIGNER")?,
+        rate: std.num.parse_u64(setting("PRICE")?) ?? fail invalid,
+        quota: std.num.parse_u64(setting("QUOTA")?) ?? fail invalid }
+}
+
+priv fn handle(cfg: Config, body: str, arn: str, now: u64) -> str
+    needs { IdentityCrypto, aws.Transport, std.sys.Clock, std.sys.Random } fails { aws.Error, Problem } {
+    let denied = Problem { message: "Invalid request" }
+    let parts = arn.split(":")
+    if parts.len() < 7 || parts[2] != "lambda" || parts[5] != "function" { fail denied }
+    let req = std.json.decode<Request>(body) ?? fail denied
+    provide { dynamodb.Live(), lambda.Live(), kms.Live(), ses.Live(), secretsmanager.Live(), s3.Live(), ec2.Live() } {
+        let raw = text(db_get(cfg, "pool")?, "config")
+        let pool = std.json.decode<Map<str, Stack>>(raw) ?? fail Problem { message: "Invalid worker registry" }
+        if parts[6] == "${cfg.prefix}-sweep" && parts.len() == 7 {
+            let uid = text(db_get(cfg, "tenant/${req.project}")?, "account")
+            if uid.is_empty() { return state_reply("ok") }
+            return fleet(cfg, pool, uid, Request { action: "sweep" }, now)?
+        }
+        if parts[6] != "${cfg.prefix}-api" { fail denied }
+        if parts.len() == 8 { return enroll(cfg, pool, parts[7], req, now)? }
+        if parts.len() != 7 { fail denied }
+        match authenticate(cfg, req, now)? {
+            .Reply(json) => json,
+            .Fleet(uid) => fleet(cfg, pool, uid, req, now)?,
+        }
+    }
+}
+
+priv fn serve() needs { Transport, IdentityCrypto, aws.Transport, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Problem } {
+    let cfg = config()?
+    while true {
+        let raw = runtime("/next", "")?
+        let fields = raw.split("\u{001e}")
+        require(fields.len() == 3 && !fields[1].is_empty(), "Invalid Runtime API metadata")?
+        let id = fields[1]
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+        let route = "response"
+        let reply = handle(cfg, fields[0], fields[2], now) catch {
+            Problem { message, .. } => "{\"state\":\"error\",\"message\":${std.json.encode(message)}}",
+            _ => {
+                // Never log AWS error messages, request payloads or secrets.
+                std.sys.Stdio.eprintln("AWS request failed ($id)")
+                r#"{"state":"error","message":"Service unavailable"}"#
+            },
+        }
+        if fields[2].ends_with(":${cfg.prefix}-sweep") && reply.starts_with(r#"{"state":"error""#) {
+            route = "error"
+            reply = r#"{"errorMessage":"Sweep failed","errorType":"SweepError"}"#
+        }
+        let _ = runtime("/$id/$route", reply)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Transport, IdentityCrypto, aws.curl.Raw } {
+        let cfg = aws.runtime.from_env() ?? return 1u8
+        let env = aws.runtime.capture_credential_env()
+        provide { aws.runtime.Settings.Fixed(cfg, env), aws.curl.Backend } {
+            serve() catch { Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+        }
+        0u8
+    }
+}

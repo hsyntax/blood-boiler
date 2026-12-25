@@ -1,56 +1,53 @@
 namespace controller;
 
-priv fn decode_item(raw: str) -> str fails { Problem } {
-    let entry = std.json.Cursor.new(raw).get_field("Item") ?? fail Problem { message: "invalid GetItem response" }
-    let .Some(item) = entry else { return "" }
-    let payload = item.field("payload") ?? fail Problem { message: "missing lease payload" }
-    let value = payload.field("S") ?? fail Problem { message: "invalid lease type" }
-    let saved = value.as_str() ?? fail Problem { message: "invalid lease value" }
-    if saved.is_empty() { fail Problem { message: "empty lease" } }
-    saved
+/// Log the operation and service code, never untrusted AWS error text or payloads.
+priv fn problem(op: str, err: aws.Error) -> Problem {
+    let message = match err {
+        .Service { status, code, .. } => "$op HTTP $status ($code)",
+        .Transport { .. } => "$op transport error",
+        .InvalidResponse { .. } => "$op invalid response",
+        .Credentials { .. } => "$op missing credentials",
+        .Config { .. } => "$op invalid configuration",
+    }
+    Problem { message }
 }
 
-priv fn read_state(cfg: Config) -> str needs { Api } fails { Problem } {
-    let table = std.json.encode(cfg.table)
-    decode_item(dynamo("GetItem", "{\"TableName\":$table,\"Key\":{\"id\":{\"S\":\"builder\"}},\"ConsistentRead\":true}")?)?
+priv fn lease_key() -> Map<str, dynamodb.AttributeValue> {
+    let key = Map.new<str, dynamodb.AttributeValue>()
+    key.insert("id", .S("builder"))
+    key
+}
+
+priv fn read_state(cfg: Config) -> str needs { dynamodb.Client } fails { Problem } {
+    let reply = dynamodb.Client.get_item(dynamodb.GetItemInput {
+        table_name: cfg.table.clone(), key: lease_key(), consistent_read: true,
+    }) catch { e => fail problem("GetItem", e) }
+    let .Some(item) = reply.item else { return "" }
+    let .Some(.S(saved)) = item.lookup("payload") else { fail Problem { message: "invalid lease payload" } }
+    if saved.is_empty() { fail Problem { message: "empty lease" } }
+    saved.clone()
 }
 
 /// Compare-and-set on the exact previously read item, including when absent.
-priv fn commit(cfg: Config, previous: str, lease: Lease) -> str needs { Api } fails { Problem } {
+priv fn commit(cfg: Config, previous: str, lease: Lease) -> str needs { dynamodb.Client } fails { Problem } {
     let next = std.json.encode(lease)
     if next == previous { return next }
-    let payload = std.json.encode(next)
-    let item = "{\"id\":{\"S\":\"builder\"},\"payload\":{\"S\":$payload}}"
-    let condition = if previous.is_empty() { "\"ConditionExpression\":\"attribute_not_exists(id)\"" }
-        else {
-            let prior = std.json.encode(previous)
-            "\"ConditionExpression\":\"payload = :old\",\"ExpressionAttributeValues\":{\":old\":{\"S\":$prior}}"
-        }
-    let table = std.json.encode(cfg.table)
-    let _ = dynamo("PutItem", "{\"TableName\":$table,\"Item\":$item,$condition}")?
-    next
-}
-
-/// Reconcile only instances tagged by this launch template. A lost lease
-/// must not disable the cost ceiling. Give new instances time to appear.
-priv fn reconcile(cfg: Config, active: Lease, now: u64, grace: u64) needs { Api } fails { Problem } {
-    let project = escape(cfg.project)
-    let template = escape(cfg.template)
-    let filters = "Filter.2.Name=tag%3AProject&Filter.2.Value.1=$project&Filter.3.Name=tag%3ARole&Filter.3.Value.1=worker"
-    filters.push("&Filter.4.Name=tag%3Aaws%3Aec2launchtemplate%3Aid&Filter.4.Value.1=$template")
-    let workers = describe(filters)?
-    for w in workers {
-        if w.id == active.instance || (active.instance.is_empty() && !active.token.is_empty() && w.token == active.token) { continue }
-        let start = std.time.parse_rfc3339(w.started) ?? fail Problem { message: "invalid worker launch time" }
-        if elapsed(now, start.ns.to_u64() / 1_000_000_000u64) >= grace {
-            terminate(w.id)?
-        }
+    let item = lease_key()
+    item.insert("payload", .S(next.clone()))
+    let input = dynamodb.PutItemInput {
+        table_name: cfg.table.clone(), item, condition_expression: .Some("attribute_not_exists(id)"),
     }
+    if !previous.is_empty() {
+        input.condition_expression = .Some("payload = :old")
+        input.expression_attribute_values.insert(":old", .S(previous.clone()))
+    }
+    let _ = dynamodb.Client.put_item(input) catch { e => fail problem("PutItem", e) }
+    next
 }
 
 /// Record the zone and token before every attempt. Only a definitive
 /// capacity rejection can advance to another zone within this invocation.
-priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> Reply needs { Api } fails { Problem } {
+priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> Reply needs { dynamodb.Client, ec2.Client } fails { Problem } {
     let zones = cfg.subnets.split(",")
     if lease.subnet.is_empty() { lease.subnet = zones[0].clone() }
     if elapsed(now, lease.activity) > 90 { lease.born = now }
@@ -68,8 +65,9 @@ priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> 
                 let _ = commit(cfg, saved, lease)?
                 return worker_reply(lease, "starting")
             },
-            .Err(Problem { message, code }) => {
-                if code == "InsufficientInstanceCapacity" {
+            .Err(err) => {
+                let reason = ec2.RunInstancesError.classify(err)
+                if reason is .Some(.InsufficientInstanceCapacity) {
                     let next = ""
                     for i in 1..zones.len() {
                         if lease.subnet == zones[i - 1] { next = zones[i].clone(); break }
@@ -82,16 +80,16 @@ priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> 
                     // The next poll can retry all zones with the same token.
                     lease.subnet = zones[0].clone()
                 }
-                let transient = code == "VcpuLimitExceeded" || code == "InsufficientInstanceCapacity"
+                let transient = reason is .Some(.VcpuLimitExceeded) || reason is .Some(.InsufficientInstanceCapacity)
                 if transient && elapsed(now, lease.born) < 90 {
                     let _ = commit(cfg, saved, lease)?
                     return worker_reply(lease, "starting")
                 }
-                if transient || code == "UnauthorizedOperation" || code == "InvalidParameterValue" {
+                if transient || reason is .Some(.UnauthorizedOperation) || reason is .Some(.InvalidParameterValue) {
                     let _ = commit(cfg, saved, Lease {})?
                 }
                 // On a transport error the persisted lease still says attempting.
-                fail Problem { message, code }
+                fail problem("RunInstances", err)
             },
         }
     }
@@ -102,9 +100,9 @@ priv fn worker_reply(lease: Lease, state: str) -> Reply {
         host: if state == "ready" { lease.host.clone() } else { "" } }
 }
 
-priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs { Api } fails { Problem } {
+priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs { dynamodb.Client, ec2.Client } fails { Problem } {
     let previous = read_state(cfg) catch {
-        Problem { message, .. } => {
+        Problem { message } => {
             if event.action == "tick" { reconcile(cfg, Lease {}, now, cfg.maximum)? }
             fail Problem { message }
         },
@@ -142,11 +140,7 @@ priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs {
             let id = recover(cfg, lease.token)?
             if !id.is_empty() && id != lease.instance { fail Problem { message: "lease instance mismatch" } }
             // A stale Describe response does not invalidate the recorded ID.
-            terminate(lease.instance) catch {
-                Problem { message, code } => {
-                    if code != "InvalidInstanceID.NotFound" { fail Problem { message, code } }
-                },
-            }
+            terminate(lease.instance)?
         }
         let _ = commit(cfg, fenced, Lease {})?
         return Reply { state: "terminated" }

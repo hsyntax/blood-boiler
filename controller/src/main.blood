@@ -15,7 +15,7 @@ priv fn seconds(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { P
     n
 }
 
-priv fn serve() needs { std.sys.Env, Api, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+priv fn serve() needs { std.sys.Env, Transport, ec2.Client, dynamodb.Client, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let cfg = Config {
         table: setting("BLOOD_TABLE")?,
         template: setting("BLOOD_TEMPLATE")?,
@@ -36,7 +36,7 @@ priv fn serve() needs { std.sys.Env, Api, std.sys.Clock, std.sys.Stdio } fails {
         let route = "response"
         let reply = if parse_event(pair[0], cfg.hosted_arn, pair[2]) is .Some(event) {
             handle(cfg, event, now, id) catch {
-                Problem { message, .. } => {
+                Problem { message } => {
                     std.sys.Stdio.eprintln(message)
                     if event.action == "tick" { route = "error" }
                     Reply { state: "error" }
@@ -51,8 +51,19 @@ priv fn serve() needs { std.sys.Env, Api, std.sys.Clock, std.sys.Stdio } fails {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, Transport, Direct, std.sys.Clock.Live, std.sys.SystemStdio } {
-        serve() catch { Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+    provide { std.sys.Host, Transport, aws.curl.Raw } {
+        let cfg = aws.runtime.from_env() ?? {
+            std.sys.Stdio.eprintln("invalid AWS configuration")
+            return 1u8
+        }
+        // A lost launch response must go through token reconciliation before
+        // a capacity rejection can authorize a launch in another subnet.
+        cfg.max_attempts = 1
+        cfg.timeout_ms = 15000
+        let env = aws.runtime.capture_credential_env()
+        provide { aws.runtime.Settings.Fixed(cfg, env), aws.curl.Backend, ec2.Live(), dynamodb.Live() } {
+            serve() catch { Problem { message } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+        }
         0u8
     }
 }

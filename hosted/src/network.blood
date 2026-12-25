@@ -1,0 +1,152 @@
+namespace control;
+
+@derive(Copy, Eq, Hash)
+priv enum Network { Public, Tailnet, Invalid }
+
+priv fn network_mode(name: str) -> Network {
+    match name { "public" => .Public, "tailnet" => .Tailnet, _ => .Invalid }
+}
+
+// Accept only canonical dotted decimal addresses. No special-use blocks in a public grant.
+priv fn address_mode(address: str) -> Network {
+    let parts = address.split(".")
+    if parts.len() != 4 { return .Invalid }
+    let octets: Vec<u64> = []
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return .Invalid
+        if n > 255 || "$n" != part { return .Invalid }
+        octets.push(n)
+    }
+    let a = octets[0]
+    let b = octets[1]
+    let c = octets[2]
+    if a == 100 && b >= 64 && b < 128 { return .Tailnet }
+    if a == 0 || a == 10 || a == 127 || a >= 224 || (a == 169 && b == 254) ||
+        (a == 172 && b >= 16 && b < 32) || (a == 192 && (b == 168 || b == 0 && (c == 0 || c == 2) || b == 88 && c == 99)) ||
+        (a == 198 && (b == 18 || b == 19 || b == 51 && c == 100)) || (a == 203 && b == 0 && c == 113) { return .Invalid }
+    .Public
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Switch { Deny, Close, Commit }
+
+priv fn switch_step(stopped: bool, closed: bool) -> Switch {
+    if !stopped { return .Deny }
+    if !closed { return .Close }
+    .Commit
+}
+
+priv fn valid_secret(secret: str) -> bool {
+    if !secret.starts_with("tskey-auth-") || secret.len() < 21 || secret.len() > 267 { return false }
+    for c in secret.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn public_ip(stack: Stack, id: str) -> str needs { ec2.Client } fails { Problem, aws.Error } {
+    let page = ec2.Client.describe_instances(ec2.DescribeInstancesInput { instance_ids: [id.clone()] })?
+    let bad = "Worker identity mismatch"
+    require(page.next_token.is_none() && page.instances.len() == 1, bad)?
+    let worker = page.instances[0]
+    require(worker.instance_id == id && worker.state == .Some("running") &&
+        worker.security_groups == [ec2.GroupIdentifier { group_id: stack.group.clone() }] &&
+        worker.tags.contains(ec2.Tag { key: "Project", value: stack.project.clone() }) &&
+        worker.tags.contains(ec2.Tag { key: "Role", value: "worker" }) &&
+        worker.tags.contains(ec2.Tag { key: "aws:ec2launchtemplate:id", value: stack.template.clone() }), bad)?
+    let ip = worker.public_ip_address ?? ""
+    require(address_mode(ip) is .Public, bad)?
+    ip.clone()
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Ingress { Close, Sweep, Grant }
+
+priv fn firewall(group: str, now: u64, action: Ingress, address: str = "")
+    needs { ec2.Client } fails { Problem, aws.Error } {
+    let result = ec2.Client.describe_security_groups(ec2.DescribeSecurityGroupsInput { group_ids: [group.clone()] })?
+    let bad = "Unexpected worker ingress"
+    require(result.security_groups.len() == 1 && result.security_groups[0].group_id == group &&
+        result.next_token.is_none(), bad)?
+    let grant = 0u64
+    let count = 0u64
+    for rule in result.security_groups[0].ip_permissions {
+        require(rule.ip_protocol == "tcp" && rule.from_port == .Some(22) && rule.to_port == .Some(22) &&
+            rule.user_id_group_pairs.is_empty() && rule.ipv6_ranges.is_empty() && rule.prefix_list_ids.is_empty(), bad)?
+        for item in rule.ip_ranges {
+            let desc = item.description ?? ""
+            let cidr = item.cidr_ip
+            require(cidr.ends_with("/32") && desc.starts_with("boiler-"), bad)?
+            let expiry = std.num.parse_u64(desc[7..]) ?? fail Problem { message: bad }
+            if action is .Close || expiry <= now {
+                let _ = ec2.Client.revoke_security_group_ingress(ec2.RevokeSecurityGroupIngressInput {
+                    group_id: group.clone(), ip_protocol: "tcp", from_port: 22, to_port: 22, cidr_ip: cidr.clone(),
+                })?
+            } else {
+                count += 1
+                if cidr == "$address/32" { grant = expiry }
+            }
+        }
+    }
+    if !(action is .Grant) || grant > now + 840 { return }
+    require(grant > 0 || count < 16, "Too many active client addresses")?
+    require(address_mode(address) is .Public, "Connect from a public IPv4 address")?
+    let rule = ec2.IpPermission { ip_protocol: "tcp", from_port: 22, to_port: 22,
+        ip_ranges: [ec2.IpRange { cidr_ip: "$address/32", description: .Some("boiler-${now + 960}") }] }
+    if grant == 0 {
+        let _ = ec2.Client.authorize_security_group_ingress(ec2.AuthorizeSecurityGroupIngressInput {
+            group_id: group.clone(), ip_permissions: [rule],
+        })?
+    } else {
+        let _ = ec2.Client.update_security_group_rule_descriptions_ingress(ec2.UpdateSecurityGroupRuleDescriptionsIngressInput {
+            group_id: group.clone(), ip_permissions: [rule],
+        })?
+    }
+}
+
+priv fn remove_secret(id: str) needs { secretsmanager.Client } fails { aws.Error } {
+    if !id.is_empty() {
+        let _ = secretsmanager.Client.delete_secret(secretsmanager.DeleteSecretInput {
+            secret_id: id.clone(), force_delete_without_recovery: true,
+        })?
+    }
+}
+
+priv fn switch_network(cfg: Config, uid: str, user: Map<str, dynamodb.AttributeValue>, req: Request,
+    stack: Option<Stack>, stopped: bool, now: u64) -> str
+    needs { dynamodb.Client, secretsmanager.Client, ec2.Client, std.sys.Random } fails { Problem, aws.Error } {
+    match switch_step(stopped, stack.is_none()) {
+        .Deny => fail Problem { message: "Stop the worker before changing networks" },
+        .Close => {
+            let .Some(selected) = stack else { fail Problem { message: "Missing worker stack" } }
+            firewall(selected.group, now, .Close)?
+        },
+        .Commit => (),
+    }
+    let next = user.clone()
+    let old = text(user, "secret_id")
+    let _ = next.remove("secret_id")
+    let network = if req.action == "tailnet connect" { "tailnet" } else { "public" }
+    if network == "tailnet" {
+        require(valid_secret(req.secret), "Expected a Tailscale auth key")?
+        let suffix = random_id()?
+        let secret = secretsmanager.Client.create_secret(secretsmanager.CreateSecretInput {
+            name: "${cfg.prefix}/tailnet/$uid/$suffix", secret_string: req.secret.clone(),
+        })?
+        next.insert("secret_id", .S(secret.arn.clone()))
+    }
+    next.insert("network", .S(network.clone()))
+    // Only a definite transaction rejection allows removal of the new key.
+    // A timeout may mean that the new key is already referenced by the user.
+    db_save(cfg, [db_put(cfg, "user/$uid", next, number(user, "rev"))]) catch {
+        Problem { message, conflict } => {
+            if conflict { remove_secret(text(next, "secret_id"))? }
+            fail Problem { message, conflict }
+        },
+        _ => ?
+    }
+    remove_secret(old)?
+    "{\"state\":\"ok\",\"network\":\"$network\"}"
+}

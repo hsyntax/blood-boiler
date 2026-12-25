@@ -1,0 +1,29 @@
+Package {
+    name: "control"
+    src: "src"
+    entry: "control.main"
+    deps: [
+        Dep { name: "aws", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/core" } },
+        Dep { name: "dynamodb", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/dynamodb" } },
+        Dep { name: "ec2", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/ec2" } },
+        Dep { name: "s3", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/s3" } },
+        Dep { name: "lambda", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/lambda" } },
+        Dep { name: "kms", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/kms" } },
+        Dep { name: "ses", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/ses" } },
+        Dep { name: "secretsmanager", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/secretsmanager" }, caps: [.Random] },
+        Dep { name: "aws.runtime", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/runtime" }, caps: [.Env, .Clock, .Random, .Scheduler] },
+        Dep { name: "aws.curl", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/curl" }, caps: [.Env, .Clock, .Random, .Scheduler], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["boiler_request", "boiler_equal", "boiler_sha256"]
+        linux: Link {
+            c_sources: ["runtime.c", "identity.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["curl", "crypto"]
+        }
+    }
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+        Dep { name: "aws.mock", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/mock" } }
+    ]
+}

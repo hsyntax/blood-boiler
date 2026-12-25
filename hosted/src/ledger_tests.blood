@@ -1,0 +1,434 @@
+namespace control;
+
+test "metering charges elapsed time at the current rate exactly once" {
+    let first = accrue(Totals {}, 5, 65, 3600)?
+    assert first.seconds == 60 && first.amount / 3600 == 60
+    assert accrue(first, 5, 65, 3600)? == first
+    let second = accrue(first, 5, 75, 7200)?
+    assert second.seconds == 70 && second.amount / 3600 == 80
+    assert accrue(second, 100, 102, 0)?.seconds == 72
+    assert (try accrue(second, 100, 102, std.u64.MAX)).is_err()
+}
+
+// Two invocations read before either transaction commits. They may share
+// a user, a requested stack, or neither. Evaluate the actual transaction
+// conditions against the state at commit, including lost-response retries.
+@derive(Copy, Eq, Hash)
+priv struct Claims {
+    priv same_user: bool,
+    priv same_stack: bool,
+    priv left: bool = false,
+    priv right: bool = false,
+}
+
+@derive(Copy)
+priv struct Allocation {
+    priv ignore_stack: bool = false,
+    priv ignore_user: bool = false,
+}
+
+impl verify.Named<bool> for Allocation {
+    fn action_name(_m: Self, left: bool) -> str { if left { "claim left" } else { "claim right" } }
+}
+
+impl verify.Model<Claims, bool> for Allocation {
+    fn init(_m: Self, mut out: Vec<Claims>) {
+        for same_user in [true, false] {
+            for same_stack in [true, false] { out.push(Claims { same_user, same_stack }) }
+        }
+    }
+    fn actions(_m: Self, _s: Claims, mut out: Vec<bool>) {
+        out.push(true)
+        out.push(false)
+    }
+    fn step(m: Self, s: Claims, left: bool) -> Option<Claims> {
+        let uid = if left || s.same_user { "alice" } else { "bob" }
+        let name = if left || s.same_stack { "one" } else { "two" }
+        let stack = Stack { project: name.clone(), r#region: "west", group: "g", worker_role: "r",
+            worker_role_id: "id", controller: name.clone(), template: "t", bucket: "b" }
+        let user = db_key("user/$uid")
+        user.insert("rev", .N("7"))
+        let ops = claim_stack(Config { table: "table" }, uid, user, stack) ?? return .None
+        assert ops.len() == 2
+        let .Put(binding) = ops[0] else { return .None }
+        let .Put(account) = ops[1] else { return .None }
+        assert text(binding.item, "id") == "tenant/$name" && text(binding.item, "account") == uid
+        assert text(account.item, "id") == "user/$uid" && text(account.item, "project") == name
+        assert number(account.item, "rev") == 8
+        let own = if left { s.left } else { s.right }
+        let other = if left { s.right } else { s.left }
+        if !m.ignore_stack && binding.condition_expression == .Some("attribute_not_exists(id)") &&
+            (own || s.same_stack && other) { return .None }
+        let live = if own || s.same_user && other { 8u64 } else { 7u64 }
+        if !m.ignore_user && account.condition_expression == .Some("rev = :v") &&
+            number(account.expression_attribute_values, ":v") != live { return .None }
+        let n = s
+        if left { n.left = true } else { n.right = true }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Claims, mut broken: Vec<verify.FailureId>) {
+        if !s.left || !s.right { return }
+        if s.same_stack { broken.push(verify.FailureId.invariant("tenant", .Custom("shared stack"))) }
+        if s.same_user { broken.push(verify.FailureId.invariant("tenant", .Custom("two stacks"))) }
+    }
+}
+
+test "tenant and account writes make allocation one to one" {
+    let graph = verify.spec<Allocation, Claims, bool>(Allocation {}).explore(.{ name: "allocation", deadlock: false })
+    // Each of four initial states admits either winner. Both can win only
+    // when the two accounts and projects are independent.
+    assert graph.states_len() == 13
+    let stack = verify.spec<Allocation, Claims, bool>(Allocation { ignore_stack: true })
+    let user = verify.spec<Allocation, Claims, bool>(Allocation { ignore_user: true })
+    verify.assert_all_break([
+        verify.breaks("overwrite a stack", stack.try_explore(.{ name: "stack", deadlock: false }).verdict,
+            op: .Some("tenant"), kind: .Some(.Custom("shared stack"))),
+        verify.breaks("overwrite a user", user.try_explore(.{ name: "account", deadlock: false }).verdict,
+            op: .Some("tenant"), kind: .Some(.Custom("two stacks"))),
+    ])
+}
+
+// Four seconds, two possible worker start times and two hourly prices.
+// The independent oracle marks each individual second as billed, even
+// when samples arrive out of order or the clock goes backwards.
+@derive(Copy, Eq, Hash)
+priv struct Book {
+    priv totals: Totals = Totals {},
+    priv billed: u64 = 0,
+    priv cost: u64 = 0,
+    priv invalid: bool = false,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Observation { priv born: u64, priv now: u64, priv rate: u64 }
+
+@derive(Copy)
+priv struct Billing { priv forget: bool = false, priv reprice: bool = false }
+
+impl verify.Named<Observation> for Billing {
+    fn action_name(_m: Self, a: Observation) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Book, Observation> for Billing {
+    fn init(_m: Self, mut out: Vec<Book>) { out.push(Book {}) }
+    fn actions(_m: Self, _s: Book, mut out: Vec<Observation>) {
+        for born in [1u64, 3] {
+            for now in 1..=5 {
+                for rate in [1u64, 2] { out.push(Observation { born, now, rate }) }
+            }
+        }
+    }
+    fn step(m: Self, s: Book, a: Observation) -> Option<Book> {
+        if s.invalid { return .None }
+        let n = s
+        let previous = s.totals
+        if m.forget { previous.until = 0 }
+        n.totals = accrue(previous, a.born, a.now, a.rate) ?? return .None
+        if m.reprice { n.totals.amount = n.totals.seconds * a.rate }
+        let seconds = s.totals.seconds
+        for t in 1..5 {
+            if t < a.born || t < s.totals.until || t >= a.now { continue }
+            let bit = 1u64 << t
+            if n.billed & bit != 0 { n.invalid = true }
+            n.billed |= bit
+            seconds += 1
+            n.cost += a.rate
+        }
+        if n.totals.seconds != seconds || n.totals.amount != n.cost ||
+            n.totals.until < s.totals.until { n.invalid = true }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Book, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("usage", .Custom("incorrect charge"))) }
+    }
+}
+
+test "retries, worker changes and hourly price changes preserve earlier charges" {
+    let graph = verify.spec<Billing, Book, Observation>(Billing {}).explore(.{ name: "meter" })
+    let mixed = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.totals.seconds == 4 && s.totals.amount == 6 { mixed = true }
+    }
+    assert mixed
+    let forget = verify.spec<Billing, Book, Observation>(Billing { forget: true })
+    let reprice = verify.spec<Billing, Book, Observation>(Billing { reprice: true })
+    verify.assert_all_break([
+        verify.breaks("bill from start", forget.try_explore(.{ name: "replay" }).verdict,
+            op: .Some("usage"), kind: .Some(.Custom("incorrect charge"))),
+        verify.breaks("reprice past usage", reprice.try_explore(.{ name: "rate" }).verdict,
+            op: .Some("usage"), kind: .Some(.Custom("incorrect charge"))),
+    ])
+}
+
+// A delayed meter sample may cross the limit between two sweeps. The
+// controller can finish existing work. Only admission is denied immediately.
+@derive(Copy, Eq, Hash)
+priv struct Budget {
+    priv used: u64 = 0,
+    priv running: bool = false,
+    priv draining: bool = false,
+    priv granted_over_limit: bool = false,
+}
+
+@derive(Copy)
+priv struct Quotas { priv admit_equal: bool = false, priv skip_stop: bool = false }
+
+impl verify.Named<str> for Quotas {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Budget, str> for Quotas {
+    fn init(_m: Self, mut out: Vec<Budget>) { out.push(Budget {}) }
+    fn actions(_m: Self, _s: Budget, mut out: Vec<str>) {
+        for a in ["sample", "acquire", "sweep", "finish", "transient failure"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: Budget, a: str) -> Option<Budget> {
+        let n = s
+        let cfg = Config { table: "table", quota: 2 }
+        let usage = Usage { worker_seconds: s.used, estimated_usd_micros: 0,
+            hourly_usd_micros: 0, quota_seconds: cfg.quota }
+        let blocked = exhausted(cfg, usage) && !(m.admit_equal && s.used == 2)
+        match a {
+            "sample" => {
+                if !s.running || s.used == 3 { return .None }
+                n.used += 1
+            },
+            "acquire" | "sweep" => {
+                if blocked {
+                    if s.running && !m.skip_stop { n.draining = true }
+                } else if a == "acquire" && !s.draining {
+                    n.running = true
+                    n.granted_over_limit = s.used >= 2
+                }
+            },
+            "finish" => {
+                if !s.draining { return .None }
+                n.draining = false
+                n.running = false
+            },
+            _ => (),
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Budget, mut broken: Vec<verify.FailureId>) {
+        if s.granted_over_limit { broken.push(verify.FailureId.invariant("quota", .Custom("exhausted"))) }
+    }
+}
+
+impl verify.Temporal<Budget, str, bool, bool> for Quotas {
+    fn law_bit(_m: Self, law: bool) -> u8 { if law { 1 } else { 0 } }
+    fn law(_m: Self, a: str) -> Option<bool> {
+        match a { "sweep" => .Some(true), "finish" => .Some(false), _ => .None }
+    }
+    fn holds(_m: Self, limit: bool, s: Budget) -> bool {
+        if limit { s.used >= 2 } else { !s.running }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.LeadsTo { trigger: true, response: false })
+        // The sweep eventually runs successfully and draining eventually finishes.
+        for law in [true, false] { fair.push(.Weak { law }) }
+    }
+}
+
+test "quota closes admission at the boundary and fair sweeps eventually drain" {
+    let spec = verify.spec<Quotas, Budget, str>(Quotas {})
+    let graph = spec.explore(.{ name: "quota" })
+    let overrun = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.used == 3 && s.draining { overrun = true }
+    }
+    assert overrun
+    spec.liveness(graph, .{ name: "quota drain" })
+    let admit = verify.spec<Quotas, Budget, str>(Quotas { admit_equal: true })
+    let leak = verify.spec<Quotas, Budget, str>(Quotas { skip_stop: true })
+    let stuck = leak.explore(.{ name: "overrun" })
+    verify.assert_all_break([
+        verify.breaks("off by one", admit.try_explore(.{ name: "limit" }).verdict,
+            op: .Some("quota"), kind: .Some(.Custom("exhausted"))),
+        verify.breaks("skip drain", leak.try_liveness(stuck, .{ name: "no sweep" }),
+            kind: .Some(.Liveness)),
+    ])
+}
+
+// First invocation crashes. Its conditional delete can still be delayed
+// in flight. The successor contends before, at and after the TTL boundary.
+// Read the production requests, including the exact DynamoDB conditions.
+@derive(Copy, Eq, Hash)
+priv struct Contention {
+    priv now: u64 = 0,
+    priv owner: u64 = 1,
+    priv acquired: bool = false,
+    priv violation: bool = false,
+}
+
+@derive(Copy)
+priv struct Locks {
+    priv ignore_token: bool = false,
+    priv no_expiry: bool = false,
+    priv blind_write: bool = false,
+}
+
+impl verify.Named<str> for Locks {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Contention, str> for Locks {
+    fn init(_m: Self, mut out: Vec<Contention>) { out.push(Contention {}) }
+    fn actions(_m: Self, _s: Contention, mut out: Vec<str>) {
+        for a in ["time", "late delete", "claim", "retry"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: Contention, a: str) -> Option<Contention> {
+        let n = s
+        let cfg = Config { table: "table" }
+        let first = lock_request(cfg, "user", 0, "one")
+        let second = lock_request(cfg, "user", s.now, "two")
+        match a {
+            "time" => {
+                n.now = match s.now { 0 => 85, 85 => 100, 100 => 101, _ => return .None }
+            },
+            "late delete" => {
+                if s.owner == 0 { return .None }
+                let release = unlock_request(cfg, "user", "one")
+                let present = if s.owner == 1 { text(first.item, "token") } else { text(second.item, "token") }
+                assert text(release.key, "id") == text(first.item, "id")
+                if !m.ignore_token && release.condition_expression == .Some("#t = :token") &&
+                    release.expression_attribute_names.lookup("#t") == .Some("token") &&
+                    text(release.expression_attribute_values, ":token") != present { return .None }
+                if s.owner == 2 { n.violation = true }
+                n.owner = 0
+            },
+            "claim" => {
+                if s.acquired { return .None }
+                assert text(first.item, "id") == text(second.item, "id")
+                let expired = number(first.item, "expires") < number(second.expression_attribute_values, ":now")
+                if !m.blind_write && s.owner == 1 {
+                    if m.no_expiry || second.condition_expression != .Some("attribute_not_exists(id) OR expires < :now") ||
+                        !expired { return .None }
+                }
+                n.acquired = true
+                n.owner = 2
+                if s.owner == 1 && s.now <= 100 { n.violation = true }
+            },
+            _ => (),
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Contention, mut broken: Vec<verify.FailureId>) {
+        if s.violation { broken.push(verify.FailureId.invariant("lock", .Custom("lost ownership"))) }
+    }
+}
+
+impl verify.Temporal<Contention, str, bool, bool> for Locks {
+    fn law_bit(_m: Self, law: bool) -> u8 { if law { 1 } else { 0 } }
+    fn law(_m: Self, a: str) -> Option<bool> {
+        match a { "time" => .Some(true), "claim" => .Some(false), _ => .None }
+    }
+    fn holds(_m: Self, _p: bool, s: Contention) -> bool { s.acquired }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.Eventually { pred: true })
+        for law in [true, false] { fair.push(.Weak { law }) }
+    }
+}
+
+test "crash recovery needs no TTL cleanup and stale unlocks preserve the successor" {
+    let spec = verify.spec<Locks, Contention, str>(Locks {})
+    let graph = spec.explore(.{ name: "lock" })
+    spec.liveness(graph, .{ name: "crashed invocation" })
+    let steal = verify.spec<Locks, Contention, str>(Locks { blind_write: true })
+    let release = verify.spec<Locks, Contention, str>(Locks { ignore_token: true })
+    let leak = verify.spec<Locks, Contention, str>(Locks { no_expiry: true })
+    let stuck = leak.explore(.{ name: "leak" })
+    verify.assert_all_break([
+        verify.breaks("ignore holder", steal.try_explore(.{ name: "steal" }).verdict,
+            op: .Some("lock"), kind: .Some(.Custom("lost ownership"))),
+        verify.breaks("blind delete", release.try_explore(.{ name: "stale" }).verdict,
+            op: .Some("lock"), kind: .Some(.Custom("lost ownership"))),
+        verify.breaks("permanent lock", leak.try_liveness(stuck, .{ name: "no expiry" }),
+            kind: .Some(.Liveness)),
+    ])
+}
+
+test "only definite claim conflicts allow trying another stack" {
+    let cfg = Config { table: "table" }
+    let user = db_key("user/u")
+    user.insert("rev", .N("1"))
+    let pool: Map<str, Stack> = Map.new()
+    for name in ["two", "one"] {
+        pool.insert(name.clone(), Stack { project: name.clone(), controller: name.clone(),
+            r#region: "west", group: "g", worker_role: "r", worker_role_id: "id", template: "t", bucket: "b" })
+    }
+    let empty = aws.mock.text(200, "{}")
+    let conflict = aws.mock.text(400, r#"{"__type":"TransactionCanceledException"}"#)
+    let current = aws.mock.text(200, r#"{"Item":{"id":{"S":"user/u"},"rev":{"N":"1"}}}"#)
+    provide { dynamodb.Live(), aws.mock.Backend([empty.clone(), conflict, current, empty.clone(), empty.clone()]) } {
+        let selected = tenant(cfg, pool, "u", user, true)?
+        assert selected is .Some(stack) && stack.project == "two"
+        let calls = aws.mock.Recorder.requests()
+        assert calls.len() == 5
+        assert std.text.from_utf8(calls[1].body)?.contains("tenant/one")
+        assert std.text.from_utf8(calls[4].body)?.contains("tenant/two")
+    }
+    let unknown = aws.mock.text(500, r#"{"__type":"InternalServerError"}"#)
+    provide { dynamodb.Live(), aws.mock.Backend([empty, unknown]) } {
+        let rejected = try { let _ = tenant(cfg, pool, "u", user, true)?; false } catch {
+            aws.Error.Service { status: 500, .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert aws.mock.Recorder.requests().len() == 2
+    }
+    user.insert("project", .S("one"))
+    let changed = aws.mock.text(200, r#"{"Item":{"id":{"S":"tenant/one"},"account":{"S":"u"},"stack":{"M":{"group":{"S":"wrong"}}}}}"#)
+    provide { dynamodb.Live(), aws.mock.Backend([changed]) } {
+        let rejected = try { let _ = tenant(cfg, pool, "u", user, true)?; false } catch {
+            Problem { message: "Tenant configuration changed", .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert aws.mock.Recorder.requests().len() == 1
+    }
+}
+
+test "meter retries after uncertain writes leave settled charges intact" {
+    let cfg = Config { table: "table", quota: 60, rate: 3600 }
+    let status = Status { state: "ready", instance: "i-one", born: 10 }
+    let settled = aws.mock.text(200, r#"{"Item":{"id":{"S":"usage/u"},"rev":{"N":"1"},"seconds":{"N":"60"},"until":{"N":"70"},"microdollar_seconds":{"N":"216000"}}}"#)
+    let unknown = aws.mock.text(500, r#"{"__type":"InternalServerError"}"#)
+    let corrupt = aws.mock.text(200, r#"{"Item":{"id":{"S":"usage/u"},"rev":{"N":"2"},"seconds":{"N":"60"},"until":{"N":"70"}}}"#)
+    provide { dynamodb.Live(), aws.mock.Backend([aws.mock.text(200, "{}"), unknown, settled, corrupt]) } {
+        let rejected = try { let _ = meter(cfg, "u", status, 70)?; false } catch {
+            aws.Error.Service { status: 500, .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        let usage = meter(cfg, "u", status, 70)?
+        assert usage.worker_seconds == 60 && usage.estimated_usd_micros == 60 && exhausted(cfg, usage)
+        assert !exhausted(Config { table: "table" }, usage)
+        let invalid = try { let _ = meter(cfg, "u", status, 71)?; false } catch {
+            Problem { message: "Invalid metering record", .. } => true,
+            _ => ?,
+        }
+        assert invalid
+        let requests = aws.mock.Recorder.requests()
+        assert requests.len() == 4
+        let body = std.text.from_utf8(requests[1].body)?
+        assert body.contains("charge/u/i-one/10") && body.contains("usage/u") && body.contains("216000")
+    }
+}
+
+test "conditional lock conflict is distinct from uncertain writes" {
+    let cfg = Config { table: "table" }
+    let conflict = aws.mock.text(400, r#"{"__type":"ConditionalCheckFailedException"}"#)
+    let unknown = aws.mock.text(500, r#"{"__type":"InternalServerError"}"#)
+    provide { dynamodb.Live(), aws.mock.Backend([conflict, unknown, aws.mock.text(200, "{}"), aws.mock.text(200, "{}")]) } {
+        assert !lock(cfg, "u", 700, "first")?
+        let rejected = try { let _ = lock(cfg, "u", 701, "second")?; false } catch {
+            aws.Error.Service { status: 500, .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert lock(cfg, "u", 802, "third")?
+        unlock(cfg, "u", "third")?
+        assert aws.mock.Recorder.remaining() == 0
+    }
+}

@@ -1,0 +1,73 @@
+namespace control;
+
+priv fn state_reply(state: str) -> str { "{\"state\":${std.json.encode(state)}}" }
+
+priv fn dispatch(cfg: Config, pool: Map<str, Stack>, uid: str, req: Request, now: u64)
+    -> str needs { IdentityCrypto, dynamodb.Client, lambda.Client, secretsmanager.Client, ec2.Client, std.sys.Random, std.sys.Clock }
+    fails { Problem, aws.Error } {
+    let user = db_get(cfg, "user/$uid")?
+    let action = req.action
+    if action != "sweep" {
+        let kid = fingerprint(req.key)?
+        let key = db_get(cfg, "key/$kid")?
+        let role = key_role(key)
+        require(text(key, "account") == uid && !(role is .Revoked) && flag(user, "active"), "Access denied")?
+        require(role is .Owner || action == "provision" || action == "usage" || action == "status", "Access denied")?
+    }
+    let network = text(user, "network")
+    let mode = network_mode(network)
+    require(mode != .Invalid, "Unknown network")?
+    if action == "tailnet status" { return "{\"state\":\"ok\",\"network\":\"$network\"}" }
+    let selected = tenant(cfg, pool, uid, user, action == "provision")?
+    let status = if selected is .Some(t) { controller(t, "status")? } else { Status { state: "terminated" } }
+    let stopped = status.state == "terminated"
+    let usage = meter(cfg, uid, status, now)?
+    if mode is .Tailnet && status.state == "starting" && !status.instance.is_empty() {
+        let record = db_get(cfg, "instance/${status.instance}")?
+        if flag(record, "failed") && text(record, "account") == uid {
+            if selected is .Some(t) { let _ = controller(t, "stop")? }
+            require(action == "sweep" || action == "stop", "Tailnet enrollment failed")?
+            return state_reply("draining")
+        }
+    }
+    if action == "usage" { return std.json.encode(usage) }
+    if action == "status" {
+        return "{\"state\":\"${status.state}\",\"network\":\"$network\",\"instance\":${std.json.encode(status.instance)}}"
+    }
+    if action == "tailnet connect" || action == "tailnet disconnect" {
+        return switch_network(cfg, uid, user, req, selected, stopped, now)?
+    }
+    let .Some(stack) = selected else { return state_reply("terminated") }
+    if action == "stop" || exhausted(cfg, usage) || !flag(user, "active") {
+        firewall(stack.group, now, .Close)?
+        let result = controller(stack, "stop")?
+        require(action != "provision", "Worker quota exhausted")?
+        return state_reply(result.state)
+    }
+    if action == "sweep" {
+        firewall(stack.group, now, if stopped || mode is .Tailnet { Ingress.Close } else { .Sweep })?
+        return state_reply("ok")
+    }
+    require(action == "provision", "Access denied")?
+    if mode is .Public { require(address_mode(req.ip) is .Public, "Connect from a public IPv4 address")? }
+    if stopped { firewall(stack.group, now, .Close)? }
+    let result = controller(stack, "acquire")?
+    if result.state != "ready" {
+        return state_reply(if result.state == "terminated" { "draining" } else { result.state })
+    }
+    connect(cfg, stack, uid, req, network, result, now)?
+}
+
+priv fn fleet(cfg: Config, pool: Map<str, Stack>, uid: str, req: Request, now: u64)
+    -> str needs { IdentityCrypto, dynamodb.Client, lambda.Client, secretsmanager.Client, ec2.Client, std.sys.Random, std.sys.Clock }
+    fails { Problem, aws.Error } {
+    let token = random_id()?
+    if !lock(cfg, uid, now, token)? {
+        if req.action == "provision" || req.action == "sweep" { return state_reply("starting") }
+        fail Problem { message: "Account busy" }
+    }
+    errdefer { let _ = try unlock(cfg, uid, token) }
+    let result = dispatch(cfg, pool, uid, req, now)?
+    unlock(cfg, uid, token)?
+    result
+}

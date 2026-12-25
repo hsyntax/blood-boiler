@@ -1,0 +1,53 @@
+namespace control;
+
+priv struct Config {
+    priv table: str,
+    priv otp_key: str = "",
+    priv from_email: str = "",
+    priv prefix: str = "",
+    priv signer: str = "",
+    priv rate: u64 = 0,
+    priv quota: u64 = 0,
+}
+
+priv struct Problem { priv message: str, priv conflict: bool = false }
+
+priv fn require(ok: bool, message: str) fails { Problem } {
+    if !ok { fail Problem { message: message.clone() } }
+}
+
+@derive(std.Json)
+priv struct Request {
+    priv action: str = "",
+    priv key: str = "",
+    priv ip: str = "",
+    priv email: str = "",
+    priv target: str = "",
+    priv challenge: str = "",
+    priv code: str = "",
+    priv trusted_peer: str = "",
+    priv secret: str = "",
+    priv instance: str = "",
+    priv failed: bool = false,
+    priv project: str = "",
+}
+
+@derive(std.Json, Eq)
+priv struct Stack {
+    priv project: str,
+    priv r#region: str,
+    priv worker_role: str,
+    priv worker_role_id: str,
+    priv controller: str,
+    priv group: str,
+    priv template: str,
+    priv bucket: str,
+}
+
+@derive(std.Json)
+priv struct Status {
+    priv state: str,
+    priv instance: str = "",
+    priv born: u64 = 0,
+    priv host: str = "",
+}

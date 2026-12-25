@@ -93,7 +93,7 @@ runcmd:
     set -eu
     export DEBIAN_FRONTEND=noninteractive
     apt-get -o Acquire::Retries=4 update
-    apt-get -y --no-install-recommends install python3-boto3 openssh-server iptables
+    apt-get -y --no-install-recommends install python3-boto3 openssh-server iptables libcurl4t64
     # No local password, writable home, API credentials in user data, or
     # access to the operator's SSH account.
     install -d -o root -g root -m 0755 /var/empty/boiler

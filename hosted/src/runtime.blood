@@ -1,0 +1,17 @@
+namespace control;
+
+priv extern service Transport {
+    priv fn request(action: std.ffi.CStr, body: [u8], mut out: [u8], mut status: u64) -> u64 = "boiler_request";
+}
+
+priv fn runtime(path: str, body: str) -> str needs { Transport } fails { Problem } {
+    provide { std.mem.Arena } {
+        let op = std.ffi.CStr.from_str(path) ?? fail Problem { message: "invalid Runtime API path" }
+        let bytes = std.bytes.Bytes.zeroed(4194304)
+        let status = 0u64
+        let size = Transport.request(op, std.bytes.of_str(body), mut bytes.slice_mut(0, 4194304), mut status)
+        if status < 200 || status >= 300 { fail Problem { message: "Runtime API HTTP $status" } }
+        bytes.resize(size, 0u8)
+        bytes.to_str() ?? fail Problem { message: "invalid Runtime API response encoding" }
+    }
+}

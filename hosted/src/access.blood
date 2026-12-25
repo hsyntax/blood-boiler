@@ -1,0 +1,119 @@
+namespace control;
+
+priv fn valid_instance(id: str) -> bool {
+    id.len() == 19 && id.starts_with("i-") && account_digits(id[2..], true)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Admission { Deny, Public, Private }
+
+priv fn admit(mode: Network, actual: Network, ready: bool, bound: bool, valid_key: bool) -> Admission {
+    if !ready || !bound || !valid_key || mode != actual { return .Deny }
+    match mode { .Public => .Public, .Tailnet => .Private, .Invalid => .Deny }
+}
+
+priv fn can_enroll(active: bool, starting: bool, generation: bool, verified: bool, consumed: bool) -> bool {
+    active && starting && generation && verified && !consumed
+}
+
+// A revision change during the EC2 and S3 checks invalidates the snapshot.
+// Do not let a concurrent network switch release an obsolete tailnet key.
+priv fn reserve(cfg: Config, record: Map<str, dynamodb.AttributeValue>, uid: str, rev: u64, id: str)
+    -> Vec<dynamodb.TransactWriteItem> {
+    let values: Map<str, dynamodb.AttributeValue> = Map.new()
+    values.insert(":rev", .N("$rev"))
+    let current = dynamodb.ConditionCheck { table_name: cfg.table.clone(), key: db_key("user/$uid"),
+        condition_expression: "rev = :rev", expression_attribute_values: values }
+    [.ConditionCheck(current), db_put(cfg, "instance/$id", record, 0)]
+}
+
+@derive(std.Json)
+priv struct Enrollment {
+    priv state: str = "ok",
+    priv instance: str,
+    priv network: str,
+    priv certificate: str,
+    priv user_ca: str,
+    priv host: str = "",
+    priv secret: str = "",
+}
+
+// Only the qualified Lambda ARN selects a tenant. Never use project from the request.
+priv fn enroll(cfg: Config, pool: Map<str, Stack>, project: str, req: Request, now: u64) -> str
+    needs { IdentityCrypto, dynamodb.Client, s3.Client, ec2.Client, lambda.Client, secretsmanager.Client, std.sys.Clock }
+    fails { Problem, aws.Error } {
+    let denied = "Worker enrollment denied"
+    let stack = pool.lookup(project) ?? fail Problem { message: denied }
+    let uid = text(db_get(cfg, "tenant/$project")?, "account")
+    require(!uid.is_empty() && valid_instance(req.instance), denied)?
+    let user = db_get(cfg, "user/$uid")?
+    require(tenant(cfg, pool, uid, user, false)? == .Some(stack.clone()), denied)?
+    let network = text(user, "network")
+    let mode = network_mode(network)
+    require(mode != .Invalid, denied)?
+    let status = controller(stack, "status")?
+    let _ = fingerprint(req.key)?
+    let id = req.instance
+    let name = "instance/$id"
+    let record = db_get(cfg, name)?
+    let verified = status.instance == id && proof(stack, id)? == req.key
+    require(can_enroll(flag(user, "active"), status.state == "starting", status.instance == id,
+        verified, !req.failed && !record.is_empty()), denied)?
+    if req.failed {
+        require(mode is .Tailnet && text(record, "account") == uid && text(record, "network") == network, denied)?
+        record.insert("failed", .Bool(true))
+        db_save(cfg, [db_put(cfg, name, record, number(record, "rev"))])?
+        return r#"{"state":"ok"}"#
+    }
+    let ip = public_ip(stack, id)?
+    // The initial read does not reserve enrollment. Only the create-only
+    // transaction can win concurrent attempts. Ambiguous failures fail closed.
+    record.insert("account", .S(uid.clone()))
+    record.insert("network", .S(network.clone()))
+    record.insert("expires", .N("${now + 86400}"))
+    db_save(cfg, reserve(cfg, record, uid, number(user, "rev"), id))?
+    let signed = sign(cfg, "host", id, req.key)?
+    let reply = Enrollment { instance: id.clone(), network, certificate: signed.certificate.clone(),
+        user_ca: signed.user_ca.clone() }
+    if mode is .Tailnet {
+        let secret = secretsmanager.Client.get_secret_value(secretsmanager.GetSecretValueInput {
+            secret_id: text(user, "secret_id"),
+        })?
+        reply.secret = secret.secret_string.clone()
+    } else { reply.host = ip }
+    std.json.encode(reply)
+}
+
+@derive(std.Json)
+priv struct Connection {
+    priv state: str = "ready",
+    priv instance: str,
+    priv network: str,
+    priv host: str,
+    priv certificate: str,
+    priv host_ca: str,
+}
+
+// Key mutations condition their commit on the absence of the same account
+// lock. Read the authenticated key again under that lock before signing.
+priv fn connect(cfg: Config, stack: Stack, uid: str, req: Request, network: str, result: Status, now: u64) -> str
+    needs { IdentityCrypto, dynamodb.Client, ec2.Client, lambda.Client } fails { Problem, aws.Error } {
+    let id = result.instance
+    require(valid_instance(id), "Invalid worker")?
+    let enrolled = db_get(cfg, "instance/$id")?
+    let bound = text(enrolled, "account") == uid && text(enrolled, "network") == network && !flag(enrolled, "failed")
+    let kid = fingerprint(req.key)?
+    let key = db_get(cfg, "key/$kid")?
+    let valid = text(key, "account") == uid && !(key_role(key) is .Revoked)
+    match admit(network_mode(network), address_mode(result.host), result.state == "ready", bound, valid) {
+        .Deny => fail Problem { message: "Worker unavailable" },
+        .Public => {
+            require(result.host == public_ip(stack, id)?, "Worker address mismatch")?
+            firewall(stack.group, now, .Grant, req.ip)?
+        },
+        .Private => (),
+    }
+    let signed = sign(cfg, "user", id, req.key)?
+    std.json.encode(Connection { instance: id.clone(), network: network.clone(), host: result.host.clone(),
+        certificate: signed.certificate.clone(), host_ca: signed.host_ca.clone() })
+}

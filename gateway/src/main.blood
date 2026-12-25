@@ -12,6 +12,7 @@ priv struct Request {
     priv challenge: str = "",
     priv code: str = "",
     priv secret: str = "",
+    priv trusted_peer: str = "",
 }
 
 /// Only these fields may come from the client. In particular, the key and
@@ -167,6 +168,16 @@ priv fn reject(original: str, message: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "invoke" {
+            // Only the systemd socket service runs this path. Use the
+            // instance role directly, ignoring all credential overrides.
+            let raw = std.sys.Fs.read_text("/etc/boiler-gateway.json") ?? return 1u8
+            let settings = std.json.decode<BridgeConfig>(raw) ?? return 1u8
+            let cfg = bridge_config(settings) ?? return 1u8
+            provide { aws.curl.Raw, aws.runtime.Settings.Fixed(cfg, std.sys.EnvMap.empty()), aws.curl.Backend, lambda.Live() } {
+                return bridge(settings.r#function) ?? 1u8
+            }
+        }
         if args.len() == 3 && args[0] == "authorize" {
             let .Some(key) = public_key(args[1], args[2]) else { return 1u8 }
             // This lookup can run before proof of possession. No account

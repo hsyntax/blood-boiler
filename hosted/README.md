@@ -8,7 +8,9 @@ Hosted mode provides SSH signup and on-demand workers for unrelated accounts. Th
 
 ## Architecture and trust boundaries
 
-OpenSSH verifies the client signature and runs a [Blood command handler](../gateway/src/main.blood). The gateway has no build shell or forwarding. A local socket service invokes the [account API](api/service.py) using the gateway's instance role. Python Lambda functions handle DynamoDB transactions, KMS code verification, SES, Secrets Manager, certificate signing and AWS APIs. The existing Blood Lambda controller handles each worker's lifecycle.
+OpenSSH verifies the client signature and runs a [Blood command handler](../gateway/src/main.blood). The gateway has no build shell or forwarding. A local socket service invokes the [Blood account API](src/main.blood) using the gateway's instance role. The API and scheduled sweeper run the same Blood container image. The gateway, control plane and lifecycle controller pin [blood-aws v0.3.0-beta.1](https://github.com/hsyntax/blood-aws/tree/v0.3.0-beta.1) and use its curl transport. Only the isolated [SSH signer](api/sign.py) runs in a Python Lambda. The worker still uses Python for boot and command restriction.
+
+The Lambda Runtime API supplies the invoked ARN. The API accepts account operations only on its unqualified name. Each worker has access to one enrollment alias. The controller similarly restricts worker calls to its report alias. The two independently synced Blood workspaces each include a copy of the small C Runtime API adapter. CI compares the copies.
 
 The pool consists of independent deployments. Each has one lease, one security group, a private bucket, an IAM role and a launch template. The first provision request permanently binds a free deployment to the account in a DynamoDB transaction. Simultaneous launches go through that account's serialized controller. Empty stacks have no build instance. A full pool returns an error. Adding capacity requires registering more stacks. Never recycle one between customers or put a self-hosted deployment in the pool.
 
@@ -16,18 +18,24 @@ The gateway passes the instance's address, a 15-minute user certificate and the 
 
 ## Build and test
 
-Use Linux x86-64. Follow the [packaging guide](../packaging/README.md#build-and-deploy) to build the worker, controller, cache, compiler archive and clients. The hosted additions need OpenSSH client and server, zip, Python 3.12, pip, boto3, cryptography with SSH certificate support, jq, rsync and Docker or Podman. From the repository root run
+Use Linux x86-64. Follow the [packaging guide](../packaging/README.md#build-and-deploy) to build the worker, controller, cache, compiler archive and clients. The hosted additions need libcurl and OpenSSL development headers, Docker Buildx, OpenSSH client and server, zip, Python 3.12, pip, boto3, cryptography with SSH certificate support, jq, rsync and Docker or Podman. From the repository root run
 
 ```sh
-export BOILER_REMOTE=never BLOOD_REAL="$HOME/.blood/bin/blood"
 ./hosted/package.sh
-(cd gateway && "$BLOOD_REAL" test --dev src/)
+(cd gateway && blood test --dev src/)
+(cd hosted && blood test --dev src/)
 ./gateway/test-sshd.sh
 ./wrapper/test-hosted.sh
 ./hosted/test.sh
 ```
 
-The hosted package includes `dist/gateway` and `dist/hosted.zip`. The two SSH tests run as a regular user on loopback and mock the external service boundaries. The backend suite starts disposable DynamoDB Local and mocks email, credentials and compute. Set `PYTHON` if the test dependencies live outside the system Python. To reuse an existing local database set `DYNAMO_LOCAL=http://127.0.0.1:8000`. The tests create and delete randomly named tables.
+The hosted package includes `dist/gateway`, `dist/control` and the Python signer bundle `dist/hosted.zip`. The build uses `blood` on PATH by default. Set `BLOOD_REAL` to select a particular compiler. The two SSH tests run as a regular user on loopback and mock the external service boundaries. The backend suite runs the release control binary through the Lambda Runtime API against disposable DynamoDB Local and loopback fixtures for the other AWS services. Set `PYTHON` if the test dependencies live outside the system Python. To reuse an existing local database set `DYNAMO_LOCAL=http://127.0.0.1:8000`. The tests create and delete randomly named tables.
+
+## Verification
+
+The [account models](src/account_model_tests.blood) explore overlapping promotions and revocations. Key mutations check the caller, target, account revision and provisioning lock in the same transaction. A concurrent mutation may return a retryable conflict. Provisioning validates the key again while holding the lock. A crash can delay another operation until the 100-second lock expires. Both Lambda timeouts must stay below that lifetime.
+
+The [access models](src/access_tests.blood) exercise single-use enrollment, network changes and certificate admission. The [ledger models](src/ledger_tests.blood) cover tenant claims, non-overlapping metering intervals, quota enforcement and lock recovery. Each includes deliberate faults that must produce counterexamples. These bounded tests exercise production decisions and selected transaction conditions. They assume atomic conditional writes, valid AWS and SSH identities, and eventual successful cleanup for progress. Integration tests cover the SDK and service boundaries.
 
 ## Deployment
 
@@ -57,12 +65,34 @@ jq -es 'if length == 0 or (map(.project) | unique | length) != length
   /secure/tenants/*.json > hosted/infra/tenants.auto.tfvars.json
 terraform -chdir=hosted/infra init -backend-config="bucket=$STATE_BUCKET" \
   -backend-config="region=$AWS_REGION"
+# First deployment only, before the image exists
+terraform -chdir=hosted/infra apply -target=aws_ecr_repository.control
+
+repo=$(terraform -chdir=hosted/infra output -raw control_repository_url)
+tag=$(sha256sum dist/control | cut -d' ' -f1)
+aws ecr get-login-password | docker login --username AWS --password-stdin "${repo%%/*}"
+docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+  -f hosted/Dockerfile --push -t "$repo:$tag" dist
+export TF_VAR_control_image_digest=$(aws ecr describe-images --repository-name "${repo#*/}" \
+  --image-ids imageTag="$tag" --query 'imageDetails[0].imageDigest' --output text)
 terraform -chdir=hosted/infra plan -out=control.tfplan
 terraform -chdir=hosted/infra apply control.tfplan
 terraform -chdir=hosted/infra output -raw gateway_public_ip
 ```
 
 5. Point the SSH hostname at the gateway address. Distribute its host fingerprint out of band. Test with two accounts and distinct keys before opening signups. Check each account gets a distinct controller, group, instance and cache, and cannot use the other's worker certificate. Verify cancellation, revocation, idle termination, clean relaunch, expiry of public rules and failed tailnet enrollment in staging. Monitor Lambda failures and SES sending limits. The gateway exposes only the service account, so replace a failed gateway through Terraform.
+
+For subsequent deployments use a fresh immutable image tag for each build or reuse the existing digest. If upgrading from the earlier Python prototype, switching Lambda package types replaces the API and sweep functions. Schedule the rollout with workers stopped and review the Terraform plan before applying.
+
+## Staging validation
+
+Use two dedicated staging accounts and verify each email through SSH first. Pin the gateway host key, ensure both workers are stopped, and make both owner identities available to OpenSSH. Configure one account for a test tailnet and leave the other public to exercise both paths. Run the following only against a staging installation. It starts two billable workers, consumes quota and binds two stacks permanently.
+
+```sh
+./hosted/staging.sh --provision staging.example.org ~/.ssh/boiler-a ~/.ssh/boiler-b
+```
+
+The probe requires distinct owners, builds and runs a small program on the client using each remote worker, compares instance IDs and checks usage. It requests graceful shutdown on exit. Confirm both instances terminate and check firewall cleanup. This is separate from CI and requires the packaged Blood shim at `dist/blood`.
 
 ## Network modes
 

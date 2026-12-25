@@ -15,6 +15,21 @@
 | [Snapshot publication](../cache/src/model_tests.blood) | Interruptions and lost acknowledgements cannot leave a manifest pointing to a missing blob or discard the verified fallback. |
 | [Rust toolchains](../worker/src/rust_tests.blood) | Installation alone cannot establish readiness. The compiler probe must succeed, and Clippy requests also require a successful component check or install. |
 
+## Hosted control plane
+
+The [hosted suite](../hosted/README.md#verification) verifies the decisions used by the running API. Run `blood test --dev src/` from `hosted/`. The separate [gateway models](../gateway/src/enrollment_tests.blood) cover one-time codes, signup races and initial ownership.
+
+| Model | Property |
+| --- | --- |
+| [Tenant allocation](../hosted/src/ledger_tests.blood) | Concurrent assignments preserve a one-to-one binding between accounts and stacks. |
+| [Enrollment](../hosted/src/access_tests.blood) | Two calls may both validate the same worker. Only one can reserve enrollment and proceed to fetch a secret. A concurrent account update invalidates the snapshot. |
+| [Network changes](../hosted/src/access_tests.blood) | Switching networks requires a stopped worker and closed public ingress. A failed private join cannot authorize a public grant. |
+| [Key changes](../hosted/src/account_model_tests.blood) | Racing promotions and revocations preserve an owner. Revocation cannot commit during locked issuance. |
+| [Certificate admission](../hosted/src/access_tests.blood) | A new credential requires a valid key and a ready worker with matching enrollment, tenant and network. Revocation does not invalidate credentials already delivered. |
+| [Metering](../hosted/src/ledger_tests.blood) | Repeated observations never double-charge a second or change the price of an earlier interval. |
+| [Quota](../hosted/src/ledger_tests.blood) | Exhaustion blocks acquisition. Running work eventually drains given fair sweeps and job completion. |
+| [Locking](../hosted/src/ledger_tests.blood) | A crashed invocation loses its lock after expiry. A delayed unlock cannot delete a successor's lock. |
+
 ## The checkpoint race
 
 A timer can observe an idle worker just before a build starts. If the build marks the cache dirty before taking the shared lock, the timer can rotate the marker, pack the old cache and clear the last marker without capturing the build’s writes.
