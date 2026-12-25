@@ -3,6 +3,15 @@ namespace control;
 @derive(Copy, Eq, Hash)
 priv enum Network { Public, Tailnet, Invalid }
 
+// Accounts created by the standalone gateway have no worker settings.
+// Never infer public access for an existing assignment or tailnet secret.
+priv fn account_network(user: Map<str, dynamodb.AttributeValue>) -> str {
+    if !user.contains("network") && !user.contains("project") && !user.contains("secret_id") {
+        return "public"
+    }
+    text(user, "network")
+}
+
 priv fn network_mode(name: str) -> Network {
     match name { "public" => .Public, "tailnet" => .Tailnet, _ => .Invalid }
 }

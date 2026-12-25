@@ -434,6 +434,21 @@ class Integration(LambdaFixture):
         with self.assertRaisesRegex(Denied, "Invalid worker registry"):
             self.call(owner, "provision")
 
+    def test_standalone_account_gets_network_on_first_assignment(self):
+        key = public()
+        uid = self.login(key)["account"]
+        account = dict(TableName=self.table, Key={"id": {"S": "user/" + uid}})
+        remove = dict(UpdateExpression="REMOVE #n", ExpressionAttributeNames={"#n": "network"})
+        self.db.update_item(**account, **remove)
+        self.assertEqual(self.call(key, "tailnet status")["network"], "public")
+        self.assertNotIn("network", self.db.get_item(**account)["Item"])
+        self.call(key, "provision")
+        self.assertEqual(self.calls[-1], ("aaa", "acquire"))
+        self.assertEqual(self.db.get_item(**account)["Item"]["network"], {"S": "public"})
+        self.db.update_item(**account, **remove)
+        with self.assertRaisesRegex(Denied, "Unknown network"):
+            self.call(key, "provision")
+
     def test_invalid_first_provision_never_claims_a_stack(self):
         key = public()
         uid = self.login(key)["account"]

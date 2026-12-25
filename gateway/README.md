@@ -57,7 +57,7 @@ ssh -t -i "$BOILER_IDENTITY" -o IdentitiesOnly=yes "boiler@$BOILER_GATEWAY" tail
 
 ## Build and install
 
-From the repository root on Linux x86-64 with Blood 0.0.21, libcurl development headers, Python 3 and OpenSSH server installed, run the following as a regular user.
+From the repository root on Linux x86-64 with Blood 0.0.23, libcurl and OpenSSL development headers, Python 3 and OpenSSH server installed, run the following as a regular user.
 
 ```sh
 mkdir -p dist

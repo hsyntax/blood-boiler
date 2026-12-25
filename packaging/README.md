@@ -4,7 +4,7 @@ Run from the repository root.
 
 ## Requirements
 
-- Linux x86-64, Blood 0.0.21 with the sealed standard library, Clang 16+
+- Linux x86-64, Blood 0.0.23 with the sealed standard library, Clang 16+
 - GNU tar, zstd, GNU coreutils, Git, rsync 3.1+
 - libcurl headers and libraries for the controller and worker (`libcurl4-openssl-dev` on Ubuntu 24.04)
 

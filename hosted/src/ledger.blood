@@ -63,6 +63,7 @@ priv fn claim_stack(cfg: Config, uid: str, user: Map<str, dynamodb.AttributeValu
     binding.insert("account", .S(uid.clone()))
     binding.insert("stack", stack_value(stack))
     let assigned = user.clone()
+    assigned.insert("network", .S(account_network(user)))
     assigned.insert("project", .S(stack.project.clone()))
     [db_put(cfg, "tenant/${stack.project}", binding, 0), db_put(cfg, "user/$uid", assigned, rev)]
 }

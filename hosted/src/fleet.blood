@@ -28,7 +28,7 @@ priv fn dispatch(cfg: Config, uid: str, req: Request, now: u64)
         require(text(key, "account") == uid && !(role is .Revoked) && flag(user, "active"), "Access denied")?
         require(role is .Owner || action == "provision" || action == "usage" || action == "status", "Access denied")?
     }
-    let network = text(user, "network")
+    let network = account_network(user)
     let mode = network_mode(network)
     require(mode != .Invalid, "Unknown network")?
     if action == "tailnet status" { return "{\"state\":\"ok\",\"network\":\"$network\"}" }

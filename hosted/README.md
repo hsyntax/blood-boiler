@@ -41,6 +41,8 @@ The [access models](src/access_tests.blood) exercise single-use enrollment, reco
 
 ## Deployment
 
+When upgrading the standalone gateway, reuse its Terraform state, stack name, host key and account table. Skip host key creation and ECR bootstrap if already configured. Existing accounts can keep signing in without a worker assignment. They default to public SSH for their first worker unless an owner selects a tailnet first. The first successful stack claim saves the network setting and assignment together.
+
 1. Pick one AWS account and region, a unique control name such as `boiler-hosted`, a verified SES sender, an Ubuntu 24.04 amd64 AMI and a dedicated public subnet with internet gateway connectivity. Use SES production access for external recipients. Check quotas for VPCs, Lambda reserved concurrency, IAM roles and EC2 vCPUs. Each worker defaults to a 16-vCPU C8id. A public SSH gateway, Elastic IP, logs, secrets and other persistent resources cost money even while workers sleep.
 2. In fresh deployment directories provision [one stack per available account](../infra/README.md#dedicated-hosted-stacks). Give each a unique name and its own Terraform state key. Use `hosted=true` and `enrollment_function="boiler-hosted-api"` for this example. Use the new controller image. Keep the self-hosted state and variable files separate. Save each stack's `terraform output -json tenant` to a separate file outside version control.
 3. Generate a dedicated, passphrase-free gateway host key on a trusted machine. Store the private key as a Secrets Manager SecretString under a separate name outside the CA and tailnet prefixes. Preserve the fingerprint for client verification. Example commands follow.
