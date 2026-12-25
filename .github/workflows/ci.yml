@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [controller, worker, cache, wrapper]
+        component: [controller, worker, cache, wrapper, blood-ssh]
     env:
       BOILER_REMOTE: never
     steps:
@@ -31,6 +31,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld libcurl4-openssl-dev rsync zstd dbus-user-session
+          if [[ "${{ matrix.component }}" == blood-ssh ]]; then
+            sudo apt-get install -y libssl-dev openssh-server
+          fi
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz
           echo 'd04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c  blood.tar.gz' | sha256sum -c -
@@ -46,7 +49,14 @@ jobs:
           "$BLOOD_REAL" check src/
           "$BLOOD_REAL" lint src/
           mkdir -p ../dist
-          "$BLOOD_REAL" build --release ${{ matrix.component }}.main -o ../dist/${{ matrix.component }}
+          if [[ "${{ matrix.component }}" == blood-ssh ]]; then
+            "$BLOOD_REAL" check example/
+            "$BLOOD_REAL" lint example/
+            "$BLOOD_REAL" build --release ssh_example.main -o ../dist/ssh-example
+            ./test-openssh.sh ../dist/ssh-example
+          else
+            "$BLOOD_REAL" build --release ${{ matrix.component }}.main -o ../dist/${{ matrix.component }}
+          fi
       - name: Verify systemd quotas and slot ownership after process death
         if: matrix.component == 'worker'
         run: |

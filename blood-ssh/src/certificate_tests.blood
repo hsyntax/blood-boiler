@@ -1,0 +1,89 @@
+namespace ssh;
+
+priv fn grant(kind: Kind) -> Claims {
+    Claims { kind, serial: std.u64.MAX, principal: "build-42", key_id: "λ", valid_after: 10, valid_before: 20 }
+}
+
+test "a public key line has one canonical Ed25519 blob and an optional comment" {
+    let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+    assert PublicKey.parse("$line extra comment\r\n")?.encode() == line
+    assert PublicKey.parse(line.replace(" ", "\t"))?.encode() == line
+    for bad in ["", "ssh-ed25519", "ssh-ed25519 A", "ssh-ed25519 AAAA", "ssh-ed25519 /////w==",
+            "$line=", "$line\n$line", "$line\u{0000}", "restrict $line", line.replace("ssh-ed25519", "ssh-rsa")] {
+        assert (try PublicKey.parse(bad)).is_err()
+    }
+}
+
+test "issuance and verification bind role, authority, principal, subject and time" {
+    provide { Crypto } {
+        let ca = PrivateKey.generate()?
+        defer ca.clear()
+        let key = PrivateKey.generate()?
+        defer key.clear()
+        let trusted = ca.public_key()
+        for kind in [Kind.User, .Host] {
+            let claims = grant(kind)
+            let encoded = issue(ca, key.public_key(), claims)?.encode()
+            let cert = Certificate.parse("$encoded workstation")?
+            assert cert.encode() == encoded
+            assert issue(ca, key.public_key(), claims)?.encode() != encoded
+            for t in [10u64, 19] {
+                let verified = cert.verify(trusted, kind, "build-42", t)?
+                assert verified.claims == claims && verified.subject == key.public_key()
+            }
+            let other: Kind = if kind is .Host { .User } else { .Host }
+            assert (try cert.verify(trusted, other, "build-42", 10)) is .Err(.WrongKind)
+            assert (try cert.verify(trusted, kind, "build-43", 10)) is .Err(.WrongPrincipal)
+            assert (try cert.verify(trusted, kind, "build-42", 9)) is .Err(.NotYetValid)
+            assert (try cert.verify(trusted, kind, "build-42", 20)) is .Err(.Expired)
+            assert (try cert.verify(key.public_key(), kind, "build-42", 10)) is .Err(.Untrusted)
+        }
+    }
+}
+
+test "every truncated prefix and every single-byte modification is rejected" {
+    provide { Crypto } {
+        let ca = PrivateKey.generate()?
+        defer ca.clear()
+        let subject = PrivateKey.generate()?
+        defer subject.clear()
+        let cert = issue(ca, subject.public_key(), grant(.User))?
+        let blob = cert.blob.clone()
+        for i in 0..blob.len() {
+            assert (try parse_certificate(blob.slice(0, i))).is_err()
+            blob[i] = blob[i] ^ 1u8
+            if (try parse_certificate(blob.clone())) is .Ok(changed) {
+                assert (try changed.verify(ca.public_key(), .User, "build-42", 10)).is_err()
+            }
+            blob[i] = blob[i] ^ 1u8
+        }
+        blob.push(0)
+        assert (try parse_certificate(move blob)).is_err()
+    }
+}
+
+test "issuance refuses open principals, ambiguous names and invalid windows" {
+    provide { Crypto } {
+        let ca = PrivateKey.generate()?
+        defer ca.clear()
+        let key = ca.public_key()
+        let c = grant(.Host)
+        for invalid in ["", " alice", "alice ", "bad\nname", "a\u{0000}b"] {
+            c.principal = invalid.clone()
+            assert (try issue(ca, key, c)) is .Err(.InvalidPolicy)
+        }
+        c = grant(.Host)
+        c.key_id = "bad\rid"
+        assert (try issue(ca, key, c)) is .Err(.InvalidPolicy)
+        c = grant(.User)
+        for end in [0u64, 10] {
+            c.valid_before = end
+            assert (try issue(ca, key, c)) is .Err(.InvalidPolicy)
+        }
+        let timed = Claims.timed(.User, "instance", 100, 900, 60)?
+        assert timed.valid_after == 40 && timed.valid_before == 1000 && timed.key_id == "instance"
+        assert (try Claims.timed(.Host, "instance", 50, 900, 60)) is .Err(.InvalidPolicy)
+        assert (try Claims.timed(.Host, "instance", 100, 0, 0)) is .Err(.InvalidPolicy)
+        assert (try Claims.timed(.Host, "instance", std.u64.MAX, 1, 0)) is .Err(.InvalidPolicy)
+    }
+}

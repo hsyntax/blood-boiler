@@ -1,0 +1,123 @@
+namespace ssh;
+
+priv const PEM_BEGIN: str = "-----BEGIN OPENSSH PRIVATE KEY-----"
+priv const PEM_END: str = "-----END OPENSSH PRIVATE KEY-----"
+priv const KEY_MAGIC: str = "openssh-key-v1\u{0000}"
+
+// Read a single armored block. Skip LF or CRLF without allocating a Vec
+// of secret line copies. Bound input before decoding untrusted lengths.
+priv fn unarmor(pem: str) -> Vec<u8> fails { Error } {
+    if pem.len() > 16384 || !pem.starts_with(PEM_BEGIN) { fail Error.Malformed }
+    let end = pem.len()
+    if pem.ends_with("\r\n") { end -= 2 }
+    else if pem.ends_with("\n") { end -= 1 }
+    if !pem[0..end].ends_with(PEM_END) { fail Error.Malformed }
+    end -= PEM_END.len()
+    let i = PEM_BEGIN.len()
+    if i >= end || pem.byte(end - 1) != 10 { fail Error.Malformed }
+    let text = std.text.with_capacity(end - i)
+    defer std.text.zeroize(mut text)
+    while i < end {
+        if pem.byte(i) == 13 { i += 1 }
+        if i >= end || pem.byte(i) != 10 { fail Error.Malformed }
+        i += 1
+        let start = i
+        while i < end && pem.byte(i) != 10 && pem.byte(i) != 13 { i += 1 }
+        if start == i && i != end { fail Error.Malformed }
+        text.push(pem[start..i])
+    }
+    if text.is_empty() { fail Error.Malformed }
+    decode64(text)?
+}
+
+priv fn armor(blob: [u8]) -> str {
+    let body = encode64(blob)
+    defer std.text.zeroize(mut body)
+    let out = std.text.with_capacity(body.len() + body.len() / 70 + 96)
+    out.push("$PEM_BEGIN\n")
+    let pos = 0u64
+    while pos < body.len() {
+        let next = std.num.min(pos + 70, body.len())
+        out.push(body[pos..next])
+        out.push("\n")
+        pos = next
+    }
+    out.push("$PEM_END\n")
+    out
+}
+
+priv fn unpack_private(block: [u8], expected: PublicKey) -> PrivateKey needs { Crypto } fails { Error } {
+    if block.len() % 8 != 0 { fail Error.Malformed }
+    let r = Reader {}
+    let check = read_u32(mut r, block)?
+    if read_u32(mut r, block)? != check { fail Error.Malformed }
+    if read_string(mut r, block)? != std.bytes.of_str(KEY_TYPE) { fail Error.Unsupported }
+    if read_string(mut r, block)? != expected.data { fail Error.Malformed }
+    let packed = read_string(mut r, block)?
+    defer packed.zeroize()
+    if packed.len() != 64 || packed.view_of()[32..] != expected.data.view_of() { fail Error.Malformed }
+    let comment = read_string(mut r, block)?
+    defer comment.zeroize()
+    if comment.contains(0) || block.len() - r.pos >= 8 { fail Error.Malformed }
+    for i in r.pos..block.len() {
+        if block[i].to_u64() != i - r.pos + 1 { fail Error.Malformed }
+    }
+    // Ed25519 stores the public bytes alongside the seed twice inside this
+    // block. Derive them again so a substituted seed also fails to import.
+    let key = from_seed(packed.view_of()[0..32])?
+    errdefer key.clear()
+    if key.public_key != expected { fail Error.Malformed }
+    key
+}
+
+/// Read one unencrypted Ed25519 openssh-key-v1 file. Discards comments.
+/// The caller owns the input and must wipe it when finished.
+pub fn PrivateKey.parse(pem: str) -> PrivateKey needs { Crypto } fails { Error } {
+    let raw = unarmor(pem)?
+    defer raw.zeroize()
+    if raw.len() < KEY_MAGIC.len() || raw.view_of()[0..KEY_MAGIC.len()] != std.bytes.of_str(KEY_MAGIC).view_of() {
+        fail Error.Malformed
+    }
+    let r = Reader { pos: KEY_MAGIC.len() }
+    if read_string(mut r, raw.view_of())? != std.bytes.of_str("none") ||
+        read_string(mut r, raw.view_of())? != std.bytes.of_str("none") { fail Error.Unsupported }
+    if !read_string(mut r, raw.view_of())?.is_empty() { fail Error.Malformed }
+    if read_u32(mut r, raw.view_of())? != 1 { fail Error.Unsupported }
+    let expected = parse_key_blob(read_string(mut r, raw.view_of())?.view_of())?
+    let block = read_string(mut r, raw.view_of())?
+    defer block.zeroize()
+    finish(r, raw.view_of())?
+    unpack_private(block.view_of(), expected)?
+}
+
+/// Export an unencrypted OpenSSH private key. Keep the returned text secret
+/// and call std.text.zeroize on it after handing it to the secret store.
+pub fn PrivateKey.encode(key: PrivateKey) -> str needs { Crypto } fails { Error } {
+    if key.seed.len() != 32 || key.public_key.data.len() != 32 { fail Error.Malformed }
+    let check = random_bytes(4)?
+    let block = std.bytes.Bytes.with_capacity(136)
+    defer block.zeroize()
+    block.push_bytes(check.view_of())
+    block.push_bytes(check.view_of())
+    put_string(mut block, KEY_TYPE)
+    put_string(mut block, key.public_key.data.view_of())
+    block.push_u32_be(64)
+    block.push_bytes(key.seed.view_of())
+    block.push_bytes(key.public_key.data.view_of())
+    block.push_u32_be(0)
+    let pad = 1u8
+    while block.len() % 8 != 0 {
+        block.push_byte(pad)
+        pad += 1
+    }
+    let raw = std.bytes.Bytes.with_capacity(234)
+    defer raw.zeroize()
+    raw.push_str(KEY_MAGIC)
+    put_string(mut raw, "none")
+    put_string(mut raw, "none")
+    raw.push_u32_be(0)
+    raw.push_u32_be(1)
+    put_string(mut raw, key_blob(key.public_key))
+    put_string(mut raw, block.view_of())
+    armor(raw.view_of())
+}

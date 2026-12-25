@@ -1,0 +1,66 @@
+namespace ssh;
+
+/// Provide at the application boundary to enable OpenSSL 3 operations.
+pub extern service Crypto {
+    priv fn generate(mut seed: [u8], mut key: [u8]) -> u64 = "ssh_keygen"
+    priv fn derive_key(seed: [u8], mut key: [u8]) -> u64 = "ssh_public"
+    priv fn sign(seed: [u8], data: [u8], mut signature: [u8]) -> u64 = "ssh_sign"
+    priv fn verify(key: [u8], data: [u8], signature: [u8]) -> i64 = "ssh_verify"
+    priv fn random(mut out: [u8]) -> u64 = "ssh_random"
+}
+
+/// Ed25519 key with an owned seed. Avoid cloning. Defer key.clear() after acquisition.
+pub struct PrivateKey {
+    priv seed: Vec<u8>,
+    priv public_key: PublicKey,
+}
+
+pub fn PrivateKey.generate() -> PrivateKey needs { Crypto } fails { Error } {
+    let seed = std.bytes.Bytes.zeroed(32)
+    let key = std.bytes.Bytes.zeroed(32)
+    if Crypto.generate(mut seed.slice_mut(0, 32), mut key.slice_mut(0, 32)) != 1 {
+        seed.zeroize()
+        fail .CryptoFailure
+    }
+    PrivateKey { seed: std.bytes.Bytes.into_vec(move seed),
+        public_key: PublicKey { data: std.bytes.Bytes.into_vec(move key) } }
+}
+
+pub fn PrivateKey.public_key(key: PrivateKey) -> PublicKey { key.public_key.clone() }
+
+/// Wipe this key's seed and invalidate future signing. The public key is retained.
+pub fn PrivateKey.clear(mut key: PrivateKey) {
+    key.seed.zeroize()
+    key.seed.clear()
+}
+
+priv fn from_seed(seed: [u8]) -> PrivateKey needs { Crypto } fails { Error } {
+    if seed.len() != 32 { fail .Malformed }
+    let key = std.bytes.Bytes.zeroed(32)
+    if Crypto.derive_key(seed, mut key.slice_mut(0, 32)) != 1 { fail .CryptoFailure }
+    let owned = std.bytes.Bytes.with_capacity(32)
+    owned.push_bytes(seed)
+    PrivateKey { seed: std.bytes.Bytes.into_vec(move owned),
+        public_key: PublicKey { data: std.bytes.Bytes.into_vec(move key) } }
+}
+
+priv fn sign_bytes(ca: PrivateKey, data: [u8]) -> Vec<u8> needs { Crypto } fails { Error } {
+    if ca.seed.len() != 32 { fail .Malformed }
+    let signature = std.bytes.Bytes.zeroed(64)
+    if Crypto.sign(ca.seed, data, mut signature.slice_mut(0, 64)) != 1 { fail .CryptoFailure }
+    std.bytes.Bytes.into_vec(move signature)
+}
+
+priv fn check_bytes(ca: PublicKey, data: [u8], signature: [u8]) -> bool needs { Crypto } fails { Error } {
+    match Crypto.verify(ca.data, data, signature) {
+        1 => true,
+        0 => false,
+        _ => fail .CryptoFailure,
+    }
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { Crypto } fails { Error } {
+    let bytes = std.bytes.Bytes.zeroed(n)
+    if Crypto.random(mut bytes.slice_mut(0, n)) != 1 { fail .CryptoFailure }
+    std.bytes.Bytes.into_vec(move bytes)
+}

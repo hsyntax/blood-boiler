@@ -1,0 +1,101 @@
+namespace ssh;
+
+// An issuer can mint a grant at time 10 for two ticks. A verifier can
+// observe it before, inside or after that interval. Trust and the expected
+// worker may change independently. Crypto verification is a boolean input.
+@derive(Copy, Eq, Hash)
+priv struct State {
+    priv kind: Kind,
+    priv now: u64 = 9,
+    priv issued: bool = false,
+    priv rotated: bool = false,
+    priv replaced: bool = false,
+    priv damaged: bool = false,
+    priv accepted: bool = false,
+    priv unsafe: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum Fault { None, Trust, Signature, Principal, Role, Early, Late, Empty, ZeroLifetime }
+
+@derive(Copy)
+priv struct Policy { priv fault: Fault = .None }
+
+impl verify.Named<str> for Policy {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<State, str> for Policy {
+    fn init(_m: Self, mut out: Vec<State>) {
+        for kind in [Kind.User, .Host] { out.push(State { kind }) }
+    }
+    fn actions(_m: Self, _s: State, mut out: Vec<str>) {
+        for a in ["issue", "empty", "zero", "tick", "rotate", "replace", "damage", "verify", "other role"] {
+            out.push(a.clone())
+        }
+    }
+    fn step(m: Self, s: State, a: str) -> Option<State> {
+        let n = s
+        let c = Claims { kind: s.kind, serial: 1, key_id: "test", principal: "one",
+            valid_after: 10, valid_before: 12 }
+        match a {
+            "issue" | "empty" | "zero" => {
+                if s.issued { return .None }
+                let lifetime = if a == "zero" && m.fault != .ZeroLifetime { 0u64 } else { 2u64 }
+                let (start, end) = window(10, lifetime, 0) ?? return .None
+                c.valid_after = start
+                c.valid_before = end
+                if a == "empty" && m.fault != .Empty { c.principal = "" }
+                if (try validate(c)).is_err() { return .None }
+                n.issued = true
+                n.unsafe = a != "issue" || start != 10 || end != 12
+            },
+            "tick" => {
+                if s.now >= 13 { return .None }
+                n.now += 1
+            },
+            "rotate" => n.rotated = true,
+            "replace" => n.replaced = true,
+            "damage" => n.damaged = true,
+            "verify" | "other role" => {
+                if !s.issued { return .None }
+                let role = s.kind
+                if a == "other role" && m.fault != .Role {
+                    role = if s.kind == .Host { .User } else { .Host }
+                }
+                let name = if s.replaced && m.fault != .Principal { "two" } else { "one" }
+                let time = s.now
+                if time == 9 && m.fault == .Early { time = 10 }
+                if time == 12 && m.fault == .Late { time = 11 }
+                let decision = try authorize(c, role, name, time, !s.rotated || m.fault == .Trust,
+                    !s.damaged || m.fault == .Signature)
+                if decision.is_err() { return .None }
+                n.accepted = true
+                n.unsafe = s.rotated || s.replaced || s.damaged || a == "other role" || s.now < 10 || s.now >= 12
+            },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.unsafe { broken.push(verify.FailureId.invariant("policy", .Custom("invalid grant"))) }
+    }
+}
+
+test "only valid issuance and current, trusted, correctly scoped credentials are accepted" {
+    let graph = verify.spec<Policy, State, str>(Policy {}).explore(.{ name: "certificate policy", deadlock: false })
+    for kind in [Kind.User, .Host] {
+        let seen = false
+        for i in 0..graph.states_len() {
+            if graph.get_cloned(i) is .Some(s) && s.kind == kind && s.accepted && s.now == 10 { seen = true }
+        }
+        assert seen
+    }
+    for fault in [Fault.Trust, .Signature, .Principal, .Role, .Early, .Late, .Empty, .ZeroLifetime] {
+        let bad = verify.spec<Policy, State, str>(Policy { fault })
+        verify.assert_all_break([
+            verify.breaks("omit one policy check", bad.try_explore(.{ name: "broken policy", deadlock: false }).verdict,
+                op: .Some("policy"), kind: .Some(.Custom("invalid grant"))),
+        ])
+    }
+}
