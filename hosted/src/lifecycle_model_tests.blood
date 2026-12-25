@@ -1,0 +1,139 @@
+namespace control;
+
+// A verified email request joins an account that already has an owner.
+// A verified Tailscale request creates a separate account. Both may have
+// observed the same unbound key before either transaction commits. The
+// email owner can then revoke the new agent while the other write is pending.
+@derive(Copy, Eq, Hash)
+priv enum LoginPhase { Start, Pending, Registered }
+
+@derive(Copy, Eq, Hash)
+priv struct IdentityRace {
+    priv same_key: bool,
+    priv uid_collision: bool,
+    priv email: LoginPhase = .Start,
+    priv tailnet: LoginPhase = .Start,
+    priv revoked: bool = false,
+}
+
+@derive(Copy)
+priv enum IdentityFault { None, OverwriteKey, ReuseAccount, DropTombstone }
+
+@derive(Copy)
+priv struct IdentityLifecycle { priv fault: IdentityFault = .None }
+
+impl verify.Named<str> for IdentityLifecycle {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<IdentityRace, str> for IdentityLifecycle {
+    fn init(_m: Self, mut out: Vec<IdentityRace>) {
+        for same_key in [false, true] {
+            for uid_collision in [false, true] {
+                out.push(IdentityRace { same_key, uid_collision })
+            }
+        }
+    }
+    fn actions(_m: Self, _s: IdentityRace, mut out: Vec<str>) {
+        out.push("email")
+        out.push("tailscale")
+        out.push("revoke")
+    }
+    fn step(m: Self, s: IdentityRace, action: str) -> Option<IdentityRace> {
+        let n = s
+        let cfg = Config { table: "accounts" }
+        if action == "revoke" {
+            if !(s.email is .Registered) || s.revoked { return .None }
+            let change = plan_change(.Owner, .Agent, false, false, 1, 2, 1) ?? return .None
+            let agent = db_key("key/a")
+            agent.insert("role", .S("agent"))
+            let ops = key_writes(cfg, 2, "mail", "owner", "key/a", Map.new(), move agent, change)
+            let .Put(key) = ops[ops.len() - 1] else { return .None }
+            assert text(key.item, "id") == "key/a" && key_role(key.item) is .Revoked
+            n.revoked = true
+            return .Some(n)
+        }
+        let email = action == "email"
+        let phase = if email { s.email } else { s.tailnet }
+        let other = if email { s.tailnet } else { s.email }
+        let occupied = s.same_key && other is .Registered && !(s.revoked && m.fault is .DropTombstone)
+        if phase is .Start {
+            if occupied { return .None }
+            if email { n.email = .Pending } else { n.tailnet = .Pending }
+            return .Some(n)
+        }
+        if !(phase is .Pending) { return .None }
+
+        let uid = if email || s.uid_collision { "mail" } else { "peer" }
+        let kid = if email || s.same_key { "a" } else { "b" }
+        let identity = if email { "user@example.org" } else { "private/42" }
+        let existing: Option<Map<str, dynamodb.AttributeValue>> = if email {
+            let user = db_key("user/mail")
+            user.insert("active", .Bool(true))
+            user.insert("rev", .N("1"))
+            user.insert("email", .S(identity.clone()))
+            user.insert("keys", .L([.S("owner")]))
+            .Some(user)
+        } else { .None }
+        // The email proof is assumed valid. Only the registration writes
+        // compete here, so omit the independent OTP transaction precondition.
+        let (role, ops) = registration_writes(cfg, action, identity, kid, 1, uid, existing, []) ?? return .None
+        let .Put(user) = ops[ops.len() - 2] else { return .None }
+        let .Put(key) = ops[ops.len() - 1] else { return .None }
+        assert text(user.item, "id") == "user/$uid" && text(user.item, action) == identity
+        assert text(key.item, "id") == "key/$kid" && text(key.item, "account") == uid
+        assert text(key.item, "role") == role
+        let keys = account_keys(user.item) ?? return .None
+        assert keys.contains(.S(kid.clone()))
+        if occupied && key.condition_expression == .Some("attribute_not_exists(id)")
+            && !(m.fault is .OverwriteKey) { return .None }
+        if email {
+            assert role == "agent" && keys.contains(.S("owner"))
+            n.email = .Registered
+        } else {
+            let .Put(binding) = ops[0] else { return .None }
+            assert text(binding.item, "id") == "tailscale/private/42" && text(binding.item, "account") == uid
+            assert role == "owner" && keys.len() == 1
+            if s.uid_collision && user.condition_expression == .Some("attribute_not_exists(id)")
+                && !(m.fault is .ReuseAccount) { return .None }
+            n.tailnet = .Registered
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: IdentityRace, mut broken: Vec<verify.FailureId>) {
+        if s.uid_collision && s.tailnet is .Registered {
+            broken.push(verify.FailureId.invariant("identity", .Custom("merged accounts")))
+        }
+        if s.same_key && s.email is .Registered && s.tailnet is .Registered {
+            let reason = if s.revoked { "revoked key reused" } else { "duplicate key" }
+            broken.push(verify.FailureId.invariant("identity", .Custom(reason)))
+        }
+    }
+}
+
+test "email and Tailscale registrations keep accounts separate and revoked keys reserved" {
+    let spec = verify.spec<IdentityLifecycle, IdentityRace, str>(IdentityLifecycle {})
+    let graph = spec.explore(.{ name: "identity race", deadlock: false })
+    let independent = false
+    let pending = false
+    let tailnet_wins = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.email is .Registered && s.tailnet is .Registered { independent = true }
+        if s.same_key && s.revoked && s.tailnet is .Pending && !s.uid_collision { pending = true }
+        if s.same_key && s.tailnet is .Registered && s.email is .Pending { tailnet_wins = true }
+    }
+    assert independent && pending && tailnet_wins
+    for fault in [IdentityFault.OverwriteKey, .ReuseAccount, .DropTombstone] {
+        let reason = match fault {
+            .OverwriteKey => "duplicate key",
+            .ReuseAccount => "merged accounts",
+            _ => "revoked key reused",
+        }
+        let bad = verify.spec<IdentityLifecycle, IdentityRace, str>(IdentityLifecycle { fault })
+        verify.assert_all_break([
+            verify.breaks(reason, bad.try_explore(.{ name: "identity race", deadlock: false }).verdict,
+                op: .Some("identity"), kind: .Some(.Custom(reason.clone()))),
+        ])
+    }
+}

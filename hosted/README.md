@@ -25,7 +25,23 @@ OpenSSH proves possession of a key and runs the [Blood command handler](../gatew
 
 [Accounts](src/accounts.blood) stores SSH key fingerprints, mailbox bindings and KMS-backed OTP verifiers in DynamoDB. Challenges expire after five minutes or five attempts. Requests have per-address, mailbox and key limits. Successful verification consumes the challenge in the same transaction as registration. The first verified key becomes owner. Later keys are agents until promoted. Revocation leaves a tombstone. The 64-key limit includes revoked keys.
 
-The [gateway models](../gateway/src/enrollment_tests.blood) check challenge reuse, expiry and concurrent registrations. The [key model](src/account_model_tests.blood) explores competing changes to owners and agents using the production transaction conditions.
+## Authentication models
+
+The two Blood test commands above run nine bounded models. Each model must also find a counterexample when a guard is deliberately removed or a decision is made with stale data.
+
+| Model | What the test checks |
+| --- | --- |
+| [Challenge](../gateway/src/enrollment_tests.blood) | A code works only for its key and challenge, within the attempt and time limits. |
+| [Concurrent signup](../gateway/src/enrollment_tests.blood) | Competing registrations preserve key uniqueness, the first owner and the 64-key limit. |
+| [Command permissions](../gateway/src/protocol_tests.blood) | Agents need owner approval to manage keys. Revocation blocks later commands. |
+| [Trusted peer](../gateway/src/tailnet_model_tests.blood) | Email-free signup requires matching policy and peer observations around the Tailscale lookup. |
+| [OTP redemption](src/otp_model_tests.blood) | Two callers can reserve up to five attempts in total. A KMS timeout costs an attempt. Only the current reservation can commit, once. |
+| [Identity binding](src/lifecycle_model_tests.blood) | Email and tailnet signups cannot claim the same key, merge accounts on an ID collision or reuse a revoked key. |
+| [Email limits](src/rate_model_tests.blood) | Two requests compete for the last slot of each fixed ten-minute quota, with failures and a window boundary between operations. |
+| [Key changes](src/account_model_tests.blood) | Concurrent promotions and revocations preserve an owner and cannot restore a revoked key. |
+| [Key listing](src/listing_model_tests.blood) | The caller must still own the account and the list must match one account revision when the API validates it. Retry if the account changed. |
+
+The models assume atomic DynamoDB writes and consistent reads. Expiry and quotas use the request start time. Each quota is charged separately, so a later failure can leave earlier charges in place. The tests use the production transaction builders and policy checks alongside the DynamoDB Local integration suite.
 
 ## Deploy a standalone gateway
 
@@ -72,3 +88,5 @@ terraform -chdir=hosted/infra output -raw gateway_public_ip
 ## Trusted tailnet
 
 An optional operator-managed gateway already connected to a trusted tailnet can enable email-free signup. Put a root-owned `/etc/boiler-trusted-tailnet.json` on it with `{"tailnet":"STABLE_TAILNET_ID","users":["NUMERIC_USER_ID"]}`, allow the local API service to query Tailscale, and restart the gateway service to install its TUN ingress guard. This requires ordinary OpenSSH on the Tailscale interface, not Tailscale SSH. The gateway checks the destination, local tailnet ID, direct peer address and user ownership using the local daemon. Tagged devices, unlisted users and public sessions get no bypass. This creates a separate identity from email. The default public gateway has no tailnet membership.
+
+The gateway reads the policy and daemon status before and after `tailscale whois`. Both snapshots must match the direct peer's node key, address and user. The check assumes authentic local daemon responses and cannot detect changes that reverse between reads. Removing a user from the policy prevents future email-free enrollment. Revoke previously registered SSH keys separately.

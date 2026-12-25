@@ -104,3 +104,22 @@ test "a key mutation atomically checks the caller and account revision" {
         }
     }
 }
+
+test "list keys rechecks the caller and account revision around the key reads" {
+    let cfg = Config { table: "accounts" }
+    let req = Request { key: EXAMPLE_KEY, action: "keys list" }
+    let key = r#"{"Item":{"id":{"S":"key/KEY"},"account":{"S":"u"},"role":{"S":"owner"}}}"#.replace("KEY", EXAMPLE_KID)
+    let user = r#"{"Item":{"id":{"S":"user/u"},"keys":{"L":[{"S":"KEY"}]},"active":{"BOOL":true},"rev":{"N":"1"}}}"#.replace("KEY", EXAMPLE_KID)
+    let revoked = key.replace("\"role\":", "\"revoked\":{\"N\":\"1\"},\"role\":")
+    let changed = user.replace("\"1\"", "\"2\"")
+    for change in ["none", "revoked", "new revision"] {
+        let listed = if change == "revoked" { aws.mock.text(200, revoked) } else { aws.mock.text(200, key) }
+        let current = if change == "new revision" { aws.mock.text(200, changed) } else { aws.mock.text(200, user) }
+        provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
+            aws.mock.Backend([aws.mock.text(200, key), aws.mock.text(200, user), move listed, move current]) } {
+            let reply = authenticate(cfg, req, 600) catch { Problem { message, .. } => message.clone(), _ => ? }
+            if change == "none" { assert reply.contains(EXAMPLE_KID) }
+            else { assert reply.starts_with("Account changed") }
+        }
+    }
+}

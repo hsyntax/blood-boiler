@@ -1,0 +1,128 @@
+namespace control;
+
+// Project onto one shared counter at a time. Both requests can reach the
+// last slot in the old window. Unrelated counters may reject a request
+// before or after this update. The next window starts empty.
+@derive(Copy, Eq, Hash)
+priv enum SendPhase { New, Pending, Charged, Failed, Sent }
+
+@derive(Copy, Eq, Hash)
+priv struct SendRequest {
+    priv phase: SendPhase = .New,
+    priv start: u64 = 599,
+    priv reserved: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RateState {
+    priv index: u64,
+    priv now: u64 = 599,
+    priv old: u64,
+    priv fresh: u64 = 0,
+    priv left: SendRequest = SendRequest {},
+    priv right: SendRequest = SendRequest {},
+}
+
+@derive(Copy)
+priv enum LimitFault { None, IgnoreMaximum, ChangeWindow, SendAfterFailure }
+
+@derive(Copy)
+priv struct RateRace { priv fault: LimitFault = .None }
+
+priv fn limit_for(index: u64) -> u64 { if index == 0 { 20 } else { 5 } }
+
+impl verify.Named<str> for RateRace {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<RateState, str> for RateRace {
+    fn init(_m: Self, mut out: Vec<RateState>) {
+        for index in 0..3 { out.push(RateState { index, old: limit_for(index) - 1 }) }
+    }
+    fn actions(_m: Self, _s: RateState, mut out: Vec<str>) {
+        for a in ["A", "B", "A fail", "B fail", "roll over"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: RateState, action: str) -> Option<RateState> {
+        let n = s
+        if action == "roll over" { n.now = 600; return .Some(n) }
+        let left = action.starts_with("A")
+        let failed = action.ends_with("fail")
+        let r = if left { s.left } else { s.right }
+        match r.phase {
+            .New => {
+                if failed { return .None }
+                r.start = s.now
+                r.phase = .Pending
+            },
+            .Pending => {
+                let now = if m.fault is .ChangeWindow { s.now } else { r.start }
+                let updates = login_limits(Config { table: "accounts" }, "ipHash", "emailHash", "keyHash", now)
+                let update = updates[s.index]
+                let group = ["ip", "email", "key"][s.index]
+                let id = text(update.key, "id")
+                let old = id == "rate/$group/0/${group}Hash"
+                assert old || id == "rate/$group/1/${group}Hash"
+                assert update.update_expression == .Some("SET expires = :exp ADD attempts :one")
+                assert update.condition_expression == .Some("attribute_not_exists(attempts) OR attempts < :max")
+                let values = update.expression_attribute_values
+                let count = if old { s.old } else { s.fresh }
+                if failed || (count >= number(values, ":max") && !(m.fault is .IgnoreMaximum)) {
+                    r.phase = if m.fault is .SendAfterFailure { SendPhase.Sent } else { SendPhase.Failed }
+                } else {
+                    let charged = count + number(values, ":one")
+                    if old { n.old = charged } else { n.fresh = charged }
+                    r.reserved = true
+                    r.phase = .Charged
+                }
+            },
+            // A lost response or downstream failure never refunds a charge.
+            .Charged => { r.phase = if failed { SendPhase.Failed } else { SendPhase.Sent } },
+            _ => return .None,
+        }
+        if left { n.left = r } else { n.right = r }
+        .Some(n)
+    }
+    fn check(_m: Self, s: RateState, mut broken: Vec<verify.FailureId>) {
+        let max = limit_for(s.index)
+        let old = max - 1
+        let fresh = 0u64
+        for r in [s.left, s.right] {
+            if r.phase is .Sent && !r.reserved {
+                broken.push(verify.FailureId.invariant("rate", .Custom("send without quota")))
+            }
+            if r.reserved {
+                if r.start == 599 { old += 1 } else { fresh += 1 }
+            }
+        }
+        if s.old > max || s.fresh > max { broken.push(verify.FailureId.invariant("rate", .Custom("over limit"))) }
+        if s.old != old || s.fresh != fresh { broken.push(verify.FailureId.invariant("rate", .Custom("wrong window"))) }
+    }
+}
+
+test "concurrent email requests charge each quota in the original ten minute window" {
+    let spec = verify.spec<RateRace, RateState, str>(RateRace {})
+    let graph = spec.explore(.{ name: "rate limits", deadlock: false })
+    for index in 0..3 {
+        let rollover = false
+        let lost_reply = false
+        for i in 0..graph.states_len() {
+            let .Some(s) = graph.get_cloned(i) else { continue }
+            if s.index != index { continue }
+            if s.left.phase is .Sent && s.right.phase is .Sent && s.left.start != s.right.start { rollover = true }
+            if s.left.phase is .Failed && s.left.reserved && s.right.phase is .Failed && s.now == 599 { lost_reply = true }
+        }
+        assert rollover && lost_reply
+    }
+    for fault in [LimitFault.IgnoreMaximum, .ChangeWindow, .SendAfterFailure] {
+        let reason = match fault {
+            .IgnoreMaximum => "over limit",
+            .ChangeWindow => "wrong window",
+            _ => "send without quota",
+        }
+        let bad = verify.spec<RateRace, RateState, str>(RateRace { fault })
+        verify.assert_all_break([
+            verify.breaks(reason, bad.try_explore(.{ name: "rate limits", deadlock: false }).verdict,
+                op: .Some("rate"), kind: .Some(.Custom(reason.clone()))),
+        ])
+    }
+}
