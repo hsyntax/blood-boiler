@@ -1,22 +1,82 @@
 namespace cache;
 
 priv service Bucket {
-    fn has_manifest(prefix: str) -> bool fails { std.sys.IoError };
-    fn copy(from: str, to: str) fails { std.sys.IoError };
-    fn remove(path: str) fails { std.sys.IoError };
+    fn manifest(key: str) -> Option<str> fails { std.sys.IoError };
+    fn publish(key: str, json: str) fails { std.sys.IoError };
+    fn upload(key: str, path: str) fails { std.sys.IoError };
+    fn download(key: str, path: str) fails { std.sys.IoError };
+    fn remove(key: str) fails { std.sys.IoError };
 }
 
-priv layer S3: Bucket needs { std.sys.Process } {
-    fn has_manifest(prefix: str) -> bool fails { std.sys.IoError } {
-        let parts = prefix.split("/")
-        let count = run(["aws", "s3api", "list-objects-v2", "--bucket", parts[2].clone(),
-            "--prefix", "cache/${parts[4]}/latest.json", "--no-paginate", "--query", "KeyCount", "--output", "text"])?
-        count.trim() != "0"
+// Keep one file open across parts. The transfer manager delivers validated
+// download ranges in order and reuses the same bytes on upload retries.
+priv layer Source(fd: std.os.Fd): s3.UploadSource needs { std.sys.Fs } {
+    fn read(offset: u64, length: u64) -> Vec<u8> fails { aws.Error } {
+        std.sys.Fs.read_exact_at(fd, offset, length) ?? fail aws.Error.Transport { detail: "snapshot read failed" }
     }
-    fn copy(from: str, to: str) fails { std.sys.IoError } {
-        let _ = run(["aws", "s3", "cp", "--only-show-errors", from.clone(), to.clone()])?
+}
+
+priv layer Sink(fd: std.os.Fd): s3.DownloadSink needs { std.sys.Fs } {
+    fn write(_offset: u64, data: [u8]) fails { aws.Error } {
+        std.sys.Fs.write_all(fd, data) ?? fail aws.Error.Transport { detail: "snapshot write failed" }
     }
-    fn remove(path: str) fails { std.sys.IoError } {
-        let _ = run(["aws", "s3", "rm", "--only-show-errors", path.clone()])?
+}
+
+// Never include raw service messages, credentials or signed requests in logs.
+priv fn s3_error(operation: str, err: aws.Error) -> std.sys.IoError {
+    let reason = match err {
+        .Service { status, .. } => "HTTP $status",
+        .Credentials { .. } => "credentials unavailable",
+        .Config { .. } => "invalid configuration",
+        .Transport { .. } => "transfer failed",
+        .InvalidResponse { .. } => "invalid response",
+    }
+    std.sys.io(.Invalid, "S3 $operation ($reason)")
+}
+
+priv layer S3(bucket: str): Bucket needs { s3.Client, std.sys.Fs } {
+    fn manifest(key: str) -> Option<str> fails { std.sys.IoError } {
+        let result = s3.Client.get_object(s3.GetObjectInput {
+            bucket: bucket.clone(), key: key.clone(), max_response_bytes: 65536,
+        }) catch {
+            aws.Error.Service { status: 404, code: "NoSuchKey", .. } => return .None,
+            err => fail s3_error("read manifest", err),
+        }
+        .Some(std.text.from_utf8_slice(result.body.view_of()) ?? fail std.sys.io(.Invalid, "cache manifest"))
+    }
+
+    fn publish(key: str, json: str) fails { std.sys.IoError } {
+        let _ = s3.Client.put_object(s3.PutObjectInput {
+            bucket: bucket.clone(), key: key.clone(), body: std.bytes.of_str(json), content_type: .Some("application/json"),
+        }) catch { err => fail s3_error("publish manifest", err) }
+    }
+
+    fn upload(key: str, path: str) fails { std.sys.IoError } {
+        let size = std.sys.Fs.stat(path)?.len
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { Source(fd) } {
+            let _ = s3.upload(s3.Upload { bucket: bucket.clone(), key: key.clone(), size }) catch {
+                s3.UnfinishedUpload.CleanupFailed { .. } => fail std.sys.io(.Invalid, "S3 multipart cleanup failed"),
+                s3.UnfinishedUpload.CompletionUnconfirmed { .. } => fail std.sys.io(.Invalid, "S3 multipart completion unconfirmed"),
+                err => fail s3_error("upload snapshot", err),
+            }
+        }
+    }
+
+    fn download(key: str, path: str) fails { std.sys.IoError } {
+        // A failed download may have left a partial generation in the scratch file.
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        let result = provide { Sink(fd) } {
+            try s3.download(s3.Download { bucket: bucket.clone(), key: key.clone() })
+        }
+        std.sys.Fs.close(move fd)?
+        if result is .Err(err) { fail s3_error("download snapshot", err) }
+    }
+
+    fn remove(key: str) fails { std.sys.IoError } {
+        let _ = s3.Client.delete_object(s3.DeleteObjectInput {
+            bucket: bucket.clone(), key: key.clone(),
+        }) catch { err => fail s3_error("delete snapshot", err) }
     }
 }

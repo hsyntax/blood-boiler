@@ -1,0 +1,66 @@
+namespace wrapper;
+
+@derive(std.Json)
+priv struct Reply { priv state: str, priv host: str }
+
+priv fn controller_config(config: Controller) -> aws.Config needs { std.sys.Env } fails { Problem } {
+    let cfg = aws.Config.default_for_region(config.aws_region) ?? fail Problem { message: "invalid or missing Lambda region, set AWS_REGION or AWS_DEFAULT_REGION" }
+    if std.text.lower(std.sys.Env.var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS") ?? "") != "true" {
+        if std.sys.Env.var("AWS_ENDPOINT_URL_LAMBDA") is .Some(url) && !url.is_empty() {
+            cfg.lambda_endpoint = aws.validate_endpoint_override("AWS_ENDPOINT_URL_LAMBDA", url) ?? fail Problem { message: "invalid AWS_ENDPOINT_URL_LAMBDA" }
+        }
+    }
+    cfg.timeout_ms = 60_000
+    cfg
+}
+
+priv fn acquire(config: Controller) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, aws.runtime.Attempt } fails { Problem } {
+    let cfg = controller_config(config)?
+    let env = aws.runtime.capture_credential_env()
+    provide { aws.runtime.Settings.Fixed(cfg, env), aws.runtime.DefaultCredentials, aws.runtime.Configured, lambda.Live() } {
+        poll_controller(config.controller)?
+    }
+}
+
+// Invoke is synchronous and cannot be replayed safely after a transport failure.
+// Only retry explicit throttles and the controller's transient states.
+priv fn poll_controller(name: str) -> str needs { lambda.Client, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let input = lambda.InvokeInput {
+        function_name: name.clone(),
+        payload: std.bytes.of_str(r#"{"action":"acquire"}"#),
+    }
+    let last: str = ""
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let result = lambda.Client.invoke(input) catch {
+            aws.Error.Service { code, status, .. } => {
+                if code == "TooManyRequestsException" || code == "ThrottlingException" {
+                    std.sys.Clock.sleep(std.time.millis(1000 + (std.sys.Clock.now() % 1500).to_i64()))
+                    continue
+                }
+                fail Problem { message: "Lambda invocation failed (HTTP $status)" }
+            },
+            aws.Error.Credentials { .. } => fail Problem { message: "check AWS credentials or renew your session with aws sso login" },
+            aws.Error.Config { .. } => fail Problem { message: "invalid Lambda configuration" },
+            aws.Error.Transport { .. } => fail Problem { message: "Lambda request failed or timed out" },
+            aws.Error.InvalidResponse { .. } => fail Problem { message: "invalid Lambda response" },
+        }
+        if result.status_code != 200 || result.function_error.is_some() {
+            fail Problem { message: "Lambda controller invocation failed" }
+        }
+        let value = std.text.from_utf8_slice(result.payload.view_of()) ?? fail Problem { message: "invalid Lambda response" }
+        let r = std.json.decode<Reply>(value) ?? fail Problem { message: "unexpected Lambda response" }
+        if r.state == "ready" { return r.host }
+        if r.state != "starting" && r.state != "draining" && r.state != "terminated" {
+            fail Problem { message: "builder unavailable" }
+        }
+        if r.state != last {
+            if r.state == "starting" { notice("Starting worker…") }
+            else { notice("Waiting for previous worker to shut down…") }
+            last = r.state.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(3000))
+    }
+    fail Problem { message: "timed out acquiring a builder" }
+}

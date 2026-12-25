@@ -300,11 +300,20 @@ priv fn busy(root: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
     active
 }
 
-priv fn start() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn start() -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, aws.curl.Raw }
+    fails { std.sys.IoError } {
     let root = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
     if !root.starts_with("/") || root == "/" { return 2 }
     let action = std.sys.Env.arg(0) ?? ""
-    if action == "serve" { return serve(root)? }
+    if action == "serve" {
+        let cfg = aws.runtime.from_env() ?? fail std.sys.io(.Invalid, "AWS region or endpoint")
+        cfg.timeout_ms = 25_000
+        let env = aws.runtime.capture_credential_env()
+        provide { aws.runtime.Settings.Fixed(cfg, env), aws.curl.Backend, lambda.Live() } {
+            return serve(root)?
+        }
+    }
     if action == "checkpoint" { checkpoint(root, false)?; return 0 }
     let rc = dispatch(root, action, Job { workspace: std.sys.Env.arg(1) ?? "", id: std.sys.Env.arg(2) ?? "" })?
     if rc == 0 && action == "reserve" && std.sys.Env.arg(3) != .Some("cargo") {
@@ -318,7 +327,8 @@ priv fn start() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Proc
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio,
+        std.sys.Clock.Live, std.sys.Random.Live, aws.curl.Raw } {
         start() catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("worker: $path: ${kind.message()}"); 1u8 },
         }

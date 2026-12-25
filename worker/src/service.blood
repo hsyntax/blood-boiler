@@ -1,5 +1,11 @@
 namespace worker;
 
+priv struct Reporter {
+    priv controller: str,
+    priv instance: str,
+    priv host: str,
+}
+
 @derive(std.Json)
 priv struct Report {
     priv action: str,
@@ -14,17 +20,33 @@ priv struct Reply {
     priv host: str,
 }
 
-priv fn invoke(root: str, report: Report) -> str
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
-    let name = std.sys.Env.var("BLOOD_CONTROLLER") ?? fail std.sys.io(.Invalid, "BLOOD_CONTROLLER")
-    let path = "$root/reply.json"
-    let cmd = std.sys.argv_command(["aws", "lambda", "invoke", "--function-name", name.clone(),
-        "--cli-binary-format", "raw-in-base64-out", "--payload", std.json.encode(report), path.clone()])
-    cmd.stderr = .Inherit
-    std.sys.timeout(mut cmd, 25_000_000_000)
-    let res = std.sys.Process.run_status(cmd)?
-    if !(res.status is .Code { code: 0 }) { return "retry" }
-    let reply = std.json.decode<Reply>(read(path)?) ?? return "retry"
+// Retry at the protocol level so the next heartbeat observes current activity.
+// A Lambda function error can arrive with HTTP 200 and a JSON payload.
+priv fn invoke(reporter: Reporter, action: str, busy: bool) -> str needs { lambda.Client, std.sys.Stdio } {
+    let report = Report { action: action.clone(), instance: reporter.instance.clone(), host: reporter.host.clone(), busy }
+    let result = lambda.Client.invoke(lambda.InvokeInput {
+        function_name: reporter.controller.clone(),
+        payload: std.bytes.of_str(std.json.encode(report)),
+    }) catch {
+        err => {
+            // Service messages and credential details may include sensitive data.
+            let reason = match err {
+                .Service { status, .. } => "HTTP $status",
+                .Credentials { .. } => "credentials unavailable",
+                .Config { .. } => "invalid configuration",
+                .Transport { .. } => "transport failure",
+                .InvalidResponse { .. } => "invalid response",
+            }
+            std.sys.Stdio.eprintln("$action: Lambda invocation failed ($reason)")
+            return "retry"
+        },
+    }
+    if result.status_code != 200 || result.function_error.is_some() {
+        std.sys.Stdio.eprintln("$action: Lambda controller failed")
+        return "retry"
+    }
+    let value = std.text.from_utf8_slice(result.payload.view_of()) ?? return "retry"
+    let reply = std.json.decode<Reply>(value) ?? return "retry"
     reply.state
 }
 
@@ -37,13 +59,13 @@ priv fn drain_decision(active: bool) -> Beat {
 
 /// Serialize the idle report with admission. Once a drain is acknowledged no new
 /// upload may change the snapshot while the cache process is publishing it.
-priv fn heartbeat(root: str, instance: str, host: str) -> Beat
-    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn heartbeat(root: str, reporter: Reporter) -> Beat
+    needs { lambda.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move gate)
     std.sys.Fs.lock(gate, .Exclusive)?
     let active = busy(root)?
-    let state = invoke(root, Report { action: "heartbeat", instance: instance.clone(), host: host.clone(), busy: active })?
+    let state = invoke(reporter, "heartbeat", active)
     if state == "retry" { return .Retry }
     if state == "retiring" { std.sys.write_text("$root/retiring", "1")?; return .Continue }
     if state != "draining" { return .Continue }
@@ -84,13 +106,15 @@ priv fn checkpoint(root: str, final_save: bool)
     }
 }
 
-priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn serve(root: str) -> u8
+    needs { lambda.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let controller = std.sys.Env.var("BLOOD_CONTROLLER") ?? fail std.sys.io(.Invalid, "BLOOD_CONTROLLER")
     let instance = std.sys.Env.var("BLOOD_INSTANCE_ID") ?? fail std.sys.io(.Invalid, "BLOOD_INSTANCE_ID")
     let cmd = std.sys.command("tailscale")
     cmd.args = ["ip", "-4"]
     let ip = std.sys.Process.run_status(cmd)?
     if !(ip.status is .Code { code: 0 }) || ip.stdout.trim().is_empty() { return 1 }
-    let host = ip.stdout.trim()
+    let reporter = Reporter { controller, instance, host: ip.stdout.trim() }
     std.sys.Fs.make_dir_all("$root/workspaces")?
     if !std.sys.Fs.exists("$root/cache")? { let _ = snapshot(root, "restore") }
     std.sys.Fs.make_dir_all("$root/cache/objects")?
@@ -99,7 +123,7 @@ priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
     let failures = 0u64
     let jitter = std.rand.seeded(std.sys.Clock.now())
     loop {
-        let beat = heartbeat(root, instance, host) catch {
+        let beat = heartbeat(root, reporter) catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("heartbeat: $path: ${kind.message()}"); Beat.Retry },
         }
         if beat is .Drain { break }
@@ -108,11 +132,10 @@ priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
         std.sys.Clock.sleep(std.time.millis(delay))
     }
     checkpoint(root, true)?
-    let report = Report { action: "drained", instance: instance.clone(), host: host.clone(), busy: false }
     // Throttling can lose the first acknowledgement. Repeat the idempotent
     // report until Lambda confirms termination or systemd restarts the service.
     for attempt in 0..12 {
-        if (invoke(root, report) ?? "retry") == "terminated" { return 0 }
+        if invoke(reporter, "drained", false) == "terminated" { return 0 }
         std.sys.Stdio.eprintln("waiting for drain acknowledgement")
         std.sys.Clock.sleep(std.time.millis(500 + (std.sys.Clock.now() % 1000).to_i64() + attempt.to_i64() * 200))
     }
