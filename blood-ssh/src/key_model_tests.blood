@@ -1,0 +1,109 @@
+namespace ssh;
+
+// Only clear mutates the key. Observe the real operations at each clear count
+// outside the pure model, keeping keys, signatures and PEM bytes out of it.
+@derive(Copy)
+priv struct KeyObservation {
+    priv empty: bool,
+    priv same_public: bool,
+    priv sign: bool,
+    priv exportable: bool,
+}
+
+priv fn attempt_export(key: PrivateKey) needs { Crypto } fails { Error } {
+    let pem = key.encode()?
+    defer std.text.zeroize(mut pem)
+    if pem.is_empty() { fail Error.CryptoFailure }
+}
+
+priv fn observe_key() -> Vec<KeyObservation> needs { Crypto } fails { Error } {
+    let key = PrivateKey.generate()?
+    defer key.clear()
+    let public = key.public_key()
+    let observations = Vec.new<KeyObservation>()
+    for i in 0..3 {
+        if i > 0 { key.clear() }
+        let sign = try sign_bytes(key, "test")
+        let exportable = try attempt_export(key)
+        if sign is .Err(e) && e != .Malformed { fail e }
+        if exportable is .Err(e) && e != .Malformed { fail e }
+        observations.push(KeyObservation { empty: key.seed.is_empty(), same_public: key.public_key() == public,
+            sign: sign.is_ok(), exportable: exportable.is_ok() })
+    }
+    observations
+}
+
+@derive(Copy, Eq, Hash)
+priv struct KeyState {
+    priv clears: u64 = 0,
+    priv tried_sign: bool = false,
+    priv tried_export: bool = false,
+    priv invalid: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum KeyFault { None, RetainSeed, StaleSigner, StaleExport }
+
+priv struct KeyLifecycle {
+    priv observations: Vec<KeyObservation>,
+    priv fault: KeyFault = .None,
+}
+
+impl verify.Named<str> for KeyLifecycle {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<KeyState, str> for KeyLifecycle {
+    fn init(_m: Self, mut out: Vec<KeyState>) { out.push(KeyState {}) }
+    fn actions(_m: Self, _s: KeyState, mut out: Vec<str>) {
+        for a in ["clear", "sign", "export"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: KeyState, a: str) -> Option<KeyState> {
+        let n = s
+        // The faulty implementations keep using a pre-clear snapshot.
+        match a {
+            "clear" => {
+                n = KeyState { clears: std.num.min(2u64, s.clears + 1) }
+                let index = if m.fault == .RetainSeed { 0u64 } else { n.clears }
+                let observation = m.observations[index]
+                n.invalid = !observation.empty || !observation.same_public
+            },
+            "sign" => {
+                let index = if m.fault == .StaleSigner { 0u64 } else { s.clears }
+                n.invalid = m.observations[index].sign != (s.clears == 0)
+                n.tried_sign = true
+            },
+            "export" => {
+                let index = if m.fault == .StaleExport { 0u64 } else { s.clears }
+                n.invalid = m.observations[index].exportable != (s.clears == 0)
+                n.tried_export = true
+            },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: KeyState, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("key", .Custom("invalid key state"))) }
+    }
+}
+
+test "clearing a key repeatedly preserves its public key and disables signing and export" {
+    let observations = provide { Crypto } { observe_key()? }
+    let model = KeyLifecycle { observations }
+    let graph = verify.spec<KeyLifecycle, KeyState, str>(model.clone()).explore(.{ name: "key lifecycle" })
+    for clears in 0..3 {
+        let seen = false
+        for i in 0..graph.states_len() {
+            if graph.get_cloned(i) is .Some(s) && s.clears == clears && s.tried_sign && s.tried_export { seen = true }
+        }
+        assert seen
+    }
+    for fault in [KeyFault.RetainSeed, .StaleSigner, .StaleExport] {
+        model.fault = fault
+        let bad = verify.spec<KeyLifecycle, KeyState, str>(model.clone())
+        verify.assert_all_break([
+            verify.breaks("reuse cleared material", bad.try_explore(.{ name: "broken key lifecycle" }).verdict,
+                op: .Some("key"), kind: .Some(.Custom("invalid key state"))),
+        ])
+    }
+}

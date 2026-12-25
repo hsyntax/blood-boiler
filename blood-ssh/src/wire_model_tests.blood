@@ -1,0 +1,112 @@
+namespace ssh;
+
+// Keep crypto outside exploration. Each run starts with issued certificates
+// and explores every subset of the three unsupported SSH string fields.
+@derive(Copy, Eq, Hash)
+priv struct WireState {
+    priv sample: u64,
+    priv fields: u64 = 0,
+    priv parsed: bool = false,
+    priv invalid: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum WireFault { None, DropFields, NarrowSerial, ConfuseKeys, ShortPrefix }
+
+priv struct WireModel {
+    priv samples: Vec<Certificate>,
+    priv fault: WireFault = .None,
+}
+
+// Replace the three empty strings immediately before the CA. Retain all
+// framing so rejection must happen during parsing, before signature checks.
+priv fn wire_line(c: Certificate, fields: u64) -> str {
+    if fields == 0 { return c.encode() }
+    let ca = c.signed_len - key_blob(c.authority).len() - 4
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(c.blob.view_of()[0..ca - 12])
+    for bit in [1u64, 2, 4] {
+        let field = std.bytes.Bytes.new()
+        if (fields & bit) != 0 {
+            put_string(mut field, "example")
+            field.push_u32_be(0)
+        }
+        put_string(mut out, field.view_of())
+    }
+    out.push_bytes(c.blob.view_of()[ca..])
+    "$CERT_TYPE ${encode64(out.view_of())}"
+}
+
+impl verify.Named<str> for WireModel {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<WireState, str> for WireModel {
+    fn init(m: Self, mut out: Vec<WireState>) {
+        for i in 0..m.samples.len() { out.push(WireState { sample: i }) }
+    }
+    fn actions(_m: Self, s: WireState, mut out: Vec<str>) {
+        if s.parsed { return }
+        for a in ["critical", "extension", "reserved", "parse"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: WireState, a: str) -> Option<WireState> {
+        let n = s
+        match a {
+            "critical" => n.fields |= 1,
+            "extension" => n.fields |= 2,
+            "reserved" => n.fields |= 4,
+            "parse" => {
+                n.parsed = true
+                let c = m.samples[s.sample]
+                let line = wire_line(c, if m.fault == .DropFields { 0 } else { s.fields })
+                match try Certificate.parse(line) {
+                    .Err(e) => n.invalid = s.fields == 0 || e != .Unsupported,
+                    .Ok(parsed) => {
+                        if m.fault == .NarrowSerial { parsed.claims.serial &= 0xffffffff }
+                        if m.fault == .ConfuseKeys { parsed.subject = parsed.authority.clone() }
+                        if m.fault == .ShortPrefix { parsed.signed_len -= 1 }
+                        n.invalid = s.fields != 0 || parsed.claims != c.claims || parsed.authority != c.authority ||
+                            parsed.subject != c.subject || parsed.signed_len != c.signed_len ||
+                            parsed.signature != c.signature || parsed.blob != c.blob || parsed.encode() != line
+                    },
+                }
+            },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: WireState, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("wire", .Custom("certificate mismatch"))) }
+    }
+}
+
+test "certificate parsing preserves issued fields and rejects every subset of unsupported fields" {
+    provide { Crypto } {
+        let ca = PrivateKey.generate()?
+        defer ca.clear()
+        let subject = PrivateKey.generate()?
+        defer subject.clear()
+        let samples = Vec.new<Certificate>()
+        for kind in [Kind.User, .Host] {
+            for serial in [0u64, std.u64.MAX] {
+                let claims = Claims { kind, serial, key_id: "λ-$serial", principal: "worker-$serial",
+                    valid_after: 1, valid_before: std.u64.MAX }
+                samples.push(issue(ca, subject.public_key(), claims)?)
+            }
+        }
+        let spec = verify.spec<WireModel, WireState, str>(WireModel { samples: samples.clone() })
+        let graph = spec.explore(.{ name: "wire", deadlock: false })
+        let parsed = 0u64
+        for i in 0..graph.states_len() {
+            if graph.get_cloned(i) is .Some(s) && s.parsed { parsed += 1 }
+        }
+        assert parsed == 8 * samples.len()
+        for fault in [WireFault.DropFields, .NarrowSerial, .ConfuseKeys, .ShortPrefix] {
+            let bad = verify.spec<WireModel, WireState, str>(WireModel { samples: samples.clone(), fault })
+            verify.assert_all_break([
+                verify.breaks("lossy parser", bad.try_explore(.{ name: "wire", deadlock: false }).verdict,
+                    op: .Some("wire"), kind: .Some(.Custom("certificate mismatch"))),
+            ])
+        }
+    }
+}

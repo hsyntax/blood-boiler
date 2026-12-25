@@ -1,0 +1,96 @@
+namespace ssh;
+
+priv fn encode64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+
+priv fn decode64(s: str) -> Vec<u8> fails { Error } {
+    if s.is_empty() || s.len() > 65536 { fail Error.Malformed }
+    let bytes = std.enc.base64_decode_vec(s, .Standard) ?? fail Error.Malformed
+    let canonical = encode64(bytes)
+    defer std.text.zeroize(mut canonical)
+    if canonical != s {
+        bytes.zeroize()
+        fail Error.Malformed
+    }
+    bytes
+}
+
+// All callers cap individual strings before serialization. The SSH string
+// prefix counts bytes, including for nested structures such as principals.
+priv fn put_string(mut out: std.bytes.Bytes, value: [u8]) {
+    out.push_u32_be(value.len().to_u32())
+    out.push_bytes(value)
+}
+
+@derive(Copy)
+priv struct Reader { priv pos: u64 = 0 }
+
+priv fn read_u32(mut r: Reader, data: [u8]) -> u32 fails { Error } {
+    if r.pos > data.len() || data.len() - r.pos < 4 { fail Error.Malformed }
+    let n = std.bytes.load_u32_be(data, r.pos)
+    r.pos += 4
+    n
+}
+
+priv fn read_u64(mut r: Reader, data: [u8]) -> u64 fails { Error } {
+    if r.pos > data.len() || data.len() - r.pos < 8 { fail Error.Malformed }
+    let n = std.bytes.load_u64_be(data, r.pos)
+    r.pos += 8
+    n
+}
+
+priv fn read_string(mut r: Reader, data: [u8]) -> Vec<u8> fails { Error } {
+    let len = read_u32(mut r, data)?.to_u64()
+    if len > data.len() - r.pos { fail Error.Malformed }
+    let bytes = Vec.with_capacity<u8>(len)
+    for i in r.pos..r.pos + len { bytes.push(data[i]) }
+    r.pos += len
+    bytes
+}
+
+priv fn finish(r: Reader, data: [u8]) fails { Error } {
+    if r.pos != data.len() { fail Error.Malformed }
+}
+
+priv fn read_text(mut r: Reader, data: [u8]) -> str fails { Error } {
+    std.text.from_utf8(read_string(mut r, data)?) ?? fail Error.Malformed
+}
+
+priv fn key_blob(key: PublicKey) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    put_string(mut bytes, KEY_TYPE)
+    put_string(mut bytes, key.data)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn parse_key_blob(blob: [u8]) -> PublicKey fails { Error } {
+    let r = Reader {}
+    if read_text(mut r, blob)? != KEY_TYPE { fail Error.Unsupported }
+    let data = read_string(mut r, blob)?
+    if data.len() != 32 { fail Error.Malformed }
+    finish(r, blob)?
+    PublicKey { data }
+}
+
+// Accept a trailing comment and a conventional final line ending. Never
+// interpret authorized_keys options or accept a second key in the same input.
+priv fn read_line(line: str, algorithm: str) -> Vec<u8> fails { Error } {
+    if line.len() > 65536 { fail Error.Malformed }
+    let trimmed = line.trim()
+    if trimmed.contains("\n") || trimmed.contains("\r") || trimmed.contains("\u{0000}") { fail Error.Malformed }
+    let normalized = trimmed.replace("\t", " ")
+    let end = normalized.find(" ") ?? fail Error.Malformed
+    if normalized[0..end] != algorithm { fail Error.Unsupported }
+    let rest = normalized[end..].trim()
+    let limit = rest.find(" ") ?? rest.len()
+    decode64(rest[0..limit])?
+}
+
+/// Parse a single ssh-ed25519 public key line. Comments are discarded.
+pub fn PublicKey.parse(line: str) -> PublicKey fails { Error } {
+    parse_key_blob(read_line(line, KEY_TYPE)?)?
+}
+
+/// Canonical public key line without a comment or newline.
+pub fn PublicKey.encode(key: PublicKey) -> str {
+    "$KEY_TYPE ${encode64(key_blob(key))}"
+}

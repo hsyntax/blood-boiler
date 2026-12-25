@@ -1,0 +1,65 @@
+namespace ssh_example;
+
+priv fn role(name: str) -> ssh.Kind fails { ssh.Error } {
+    match name {
+        "user" => .User,
+        "host" => .Host,
+        _ => fail ssh.Error.InvalidPolicy,
+    }
+}
+
+priv fn number(value: str) -> u64 fails { ssh.Error } {
+    std.num.parse_u64(value) ?? fail ssh.Error.InvalidPolicy
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { ssh.Error } {
+    std.sys.Fs.read_text(path) ?? fail ssh.Error.Malformed
+}
+
+priv fn load_key(path: str) -> ssh.PrivateKey needs { std.sys.Fs, ssh.Crypto } fails { ssh.Error } {
+    let input = read(path)?
+    defer std.text.zeroize(mut input)
+    ssh.PrivateKey.parse(input)?
+}
+
+priv fn output(value: str) needs { std.sys.Stdio } fails { ssh.Error } {
+    std.sys.Stdio.write_out(value) ?? fail ssh.Error.Malformed
+    if !value.ends_with("\n") { std.sys.Stdio.write_out("\n") ?? fail ssh.Error.Malformed }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ssh.Crypto } fails { ssh.Error } {
+    if args.len() == 1 && args[0] == "generate" {
+        let key = ssh.PrivateKey.generate()?
+        defer key.clear()
+        let secret = key.encode()?
+        defer std.text.zeroize(mut secret)
+        output(secret)?
+    } else if args.len() == 2 && args[0] == "public" {
+        let key = load_key(args[1])?
+        defer key.clear()
+        output(key.public_key().encode())?
+    } else if args.len() == 8 && args[0] == "sign" {
+        let ca = load_key(args[2])?
+        defer ca.clear()
+        let subject = ssh.PublicKey.parse(read(args[3])?)?
+        let claims = ssh.Claims { kind: role(args[1])?, principal: args[4].clone(), key_id: args[4].clone(),
+            serial: number(args[5])?, valid_after: number(args[6])?, valid_before: number(args[7])? }
+        output(ssh.issue(ca, subject, claims)?.encode())?
+    } else if args.len() == 6 && args[0] == "verify" {
+        let ca = ssh.PublicKey.parse(read(args[2])?)?
+        let cert = ssh.Certificate.parse(read(args[3])?)?
+        let verified = cert.verify(ca, role(args[1])?, args[4], number(args[5])?)?
+        output(verified.subject.encode())?
+    } else {
+        fail ssh.Error.InvalidPolicy
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ssh.Crypto } {
+        run(std.os.args()) catch {
+            err => { std.sys.Stdio.eprintln("SSH operation rejected (${std.text.show(err)})"); return 1u8 },
+        }
+        0u8
+    }
+}

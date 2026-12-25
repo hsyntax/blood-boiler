@@ -1,0 +1,172 @@
+namespace ssh;
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind { User, Host }
+
+/// Validity is [valid_after, valid_before) in Unix seconds. A certificate
+/// always names exactly one principal and carries no optional permissions.
+@derive(Eq)
+pub struct Claims {
+    pub kind: Kind,
+    pub serial: u64,
+    pub key_id: str,
+    pub principal: str,
+    pub valid_after: u64,
+    pub valid_before: u64,
+}
+
+/// A parsed, untrusted OpenSSH certificate. Keep the exact bytes received
+/// for signature verification. Only verify() returns authenticated fields.
+pub struct Certificate {
+    priv blob: Vec<u8>,
+    priv signed_len: u64,
+    priv signature: Vec<u8>,
+    priv authority: PublicKey,
+    priv subject: PublicKey,
+    priv claims: Claims,
+}
+
+pub struct Verified {
+    pub subject: PublicKey,
+    pub claims: Claims,
+}
+
+priv fn printable(value: str) -> bool {
+    if value.len() > 1024 { return false }
+    for c in value.chars() {
+        if c < 32 || c >= 127 && c <= 159 { return false }
+    }
+    true
+}
+
+priv fn validate(c: Claims) fails { Error } {
+    if !printable(c.key_id) || !printable(c.principal) || c.principal.is_empty() ||
+        c.principal.trim() != c.principal || c.valid_after >= c.valid_before {
+        fail Error.InvalidPolicy
+    }
+}
+
+priv fn window(now: u64, lifetime: u64, backdate: u64) -> (u64, u64) fails { Error } {
+    if lifetime == 0 || lifetime > std.u64.MAX - now || backdate > now { fail Error.InvalidPolicy }
+    (now - backdate, now + lifetime)
+}
+
+/// Construct a short-lived grant using a fresh random serial and the
+/// principal as key ID. The caller supplies the clock and skew allowance.
+pub fn Claims.timed(kind: Kind, principal: str, now: u64, lifetime: u64, backdate: u64)
+    -> Claims needs { Crypto } fails { Error } {
+    let (start, end) = window(now, lifetime, backdate)?
+    let c = Claims { kind, principal: principal.clone(), key_id: principal.clone(),
+        serial: std.bytes.load_u64_be(random_bytes(8)?, 0), valid_after: start, valid_before: end }
+    validate(c)?
+    c
+}
+
+// Build the OpenSSH v01 signed prefix, ending with the complete CA key blob.
+priv fn prefix(authority: PublicKey, subject: PublicKey, c: Claims, nonce: [u8]) -> std.bytes.Bytes {
+    let names = std.bytes.Bytes.new()
+    put_string(mut names, c.principal)
+    let out = std.bytes.Bytes.new()
+    put_string(mut out, CERT_TYPE)
+    put_string(mut out, nonce)
+    put_string(mut out, subject.data)
+    out.push_u64_be(c.serial)
+    out.push_u32_be(if c.kind is .User { 1 } else { 2 })
+    put_string(mut out, c.key_id)
+    put_string(mut out, names.view_of())
+    out.push_u64_be(c.valid_after)
+    out.push_u64_be(c.valid_before)
+    out.push_u32_be(0) // critical options
+    out.push_u32_be(0) // extensions, including all forwarding and PTY permissions
+    out.push_u32_be(0) // reserved
+    put_string(mut out, key_blob(authority))
+    out
+}
+
+/// Sign a restricted user or host certificate with an Ed25519 authority.
+pub fn issue(ca: PrivateKey, subject: PublicKey, claims: Claims) -> Certificate needs { Crypto } fails { Error } {
+    validate(claims)?
+    let nonce = random_bytes(32)?
+    let out = prefix(ca.public_key, subject, claims, nonce)
+    let signed_len = out.len()
+    let signature = sign_bytes(ca, out.view_of())?
+    let nested = std.bytes.Bytes.new()
+    put_string(mut nested, KEY_TYPE)
+    put_string(mut nested, signature)
+    put_string(mut out, nested.view_of())
+    Certificate { blob: std.bytes.Bytes.into_vec(move out), signed_len, signature,
+        authority: ca.public_key.clone(), subject: subject.clone(), claims: claims.clone() }
+}
+
+pub fn Certificate.encode(cert: Certificate) -> str {
+    "$CERT_TYPE ${encode64(cert.blob)}"
+}
+
+priv fn only_principal(data: [u8]) -> str fails { Error } {
+    if data.is_empty() { fail Error.InvalidPolicy }
+    let r = Reader {}
+    let name = read_text(mut r, data)?
+    if r.pos != data.len() { fail Error.Unsupported }
+    name
+}
+
+priv fn read_signature(data: [u8]) -> Vec<u8> fails { Error } {
+    let r = Reader {}
+    if read_text(mut r, data)? != KEY_TYPE { fail Error.Unsupported }
+    let sig = read_string(mut r, data)?
+    finish(r, data)?
+    if sig.len() != 64 { fail Error.Malformed }
+    sig
+}
+
+priv fn parse_certificate(move blob: Vec<u8>) -> Certificate fails { Error } {
+    let r = Reader {}
+    if read_text(mut r, blob)? != CERT_TYPE { fail Error.Unsupported }
+    let nonce = read_string(mut r, blob)?
+    if nonce.len() != 32 { fail Error.Unsupported }
+    let data = read_string(mut r, blob)?
+    if data.len() != 32 { fail Error.Malformed }
+    let serial = read_u64(mut r, blob)?
+    let kind: Kind = match read_u32(mut r, blob)? {
+        1 => .User,
+        2 => .Host,
+        _ => fail Error.Unsupported,
+    }
+    let key_id = read_text(mut r, blob)?
+    let principal = only_principal(read_string(mut r, blob)?)?
+    let valid_after = read_u64(mut r, blob)?
+    let valid_before = read_u64(mut r, blob)?
+    let claims = Claims { kind, serial, key_id, principal, valid_after, valid_before }
+    validate(claims)?
+    // Never silently ignore a certificate constraint or permission.
+    for _ in 0..3 {
+        if read_u32(mut r, blob)? != 0 { fail Error.Unsupported }
+    }
+    let authority = parse_key_blob(read_string(mut r, blob)?)?
+    let signed_len = r.pos
+    let signature = read_signature(read_string(mut r, blob)?)?
+    finish(r, blob)?
+    Certificate { blob: move blob, signed_len, signature, authority, subject: PublicKey { data }, claims }
+}
+
+pub fn Certificate.parse(line: str) -> Certificate fails { Error } {
+    parse_certificate(read_line(line, CERT_TYPE)?)?
+}
+
+priv fn authorize(c: Claims, kind: Kind, principal: str, now: u64, trusted: bool, intact: bool) fails { Error } {
+    if !trusted { fail Error.Untrusted }
+    if !intact { fail Error.InvalidSignature }
+    if c.kind != kind { fail Error.WrongKind }
+    if c.principal != principal { fail Error.WrongPrincipal }
+    if now < c.valid_after { fail Error.NotYetValid }
+    if now >= c.valid_before { fail Error.Expired }
+}
+
+/// The trusted CA, expected role, exact principal and clock are supplied
+/// independently by the caller. The embedded CA never establishes trust.
+pub fn Certificate.verify(cert: Certificate, trusted: PublicKey, kind: Kind, principal: str, now: u64)
+    -> Verified needs { Crypto } fails { Error } {
+    let intact = check_bytes(cert.authority, cert.blob.view_of()[0..cert.signed_len], cert.signature)?
+    authorize(cert.claims, kind, principal, now, trusted == cert.authority, intact)?
+    Verified { claims: cert.claims.clone(), subject: cert.subject.clone() }
+}

@@ -27,7 +27,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Blood 0.0.21 and build dependencies
+      - &install-blood
+        name: Install Blood 0.0.21 and build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld libcurl4-openssl-dev rsync zstd dbus-user-session
@@ -67,6 +68,30 @@ jobs:
           ./wrapper/test-blood.sh
           ./wrapper/test-packages.sh
           ./wrapper/test-cargo.sh
+
+  blood-ssh:
+    name: Blood / blood-ssh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - *install-blood
+      - name: Install OpenSSH and OpenSSL development headers
+        run: sudo apt-get install -y libssl-dev openssh-server
+      - name: Verify certificate models and OpenSSH interoperability
+        working-directory: blood-ssh
+        run: |
+          "$BLOOD_REAL" pkg fetch
+          "$BLOOD_REAL" test --dev src/
+          "$BLOOD_REAL" check src/
+          "$BLOOD_REAL" lint src/
+          "$BLOOD_REAL" check example/
+          "$BLOOD_REAL" lint example/
+          mkdir -p ../dist
+          "$BLOOD_REAL" build --release ssh_example.main -o ../dist/ssh-example
+          ./test-openssh.sh ../dist/ssh-example
 
   terraform:
     name: Terraform / mock providers

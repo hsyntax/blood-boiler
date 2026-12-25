@@ -1,0 +1,14 @@
+Package {
+    name: "ssh"
+    version: "0.1.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["ssh_keygen", "ssh_public", "ssh_sign", "ssh_verify", "ssh_random"]
+        common: Link {
+            c_sources: ["ed25519.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["crypto"]
+        }
+    }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

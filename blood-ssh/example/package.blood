@@ -1,0 +1,5 @@
+Package {
+    name: "ssh_example"
+    entry: "ssh_example.main"
+    deps: [Dep { name: "ssh", allow_ffi: true }]
+}
