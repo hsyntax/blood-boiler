@@ -28,13 +28,13 @@ jobs:
         with:
           persist-credentials: false
       - &install-blood
-        name: Install Blood 0.0.21 and build dependencies
+        name: Install Blood 0.0.23 and build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld libcurl4-openssl-dev rsync zstd dbus-user-session
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz
-          echo 'd04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c  blood.tar.gz' | sha256sum -c -
+          curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          echo '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz' | sha256sum -c -
           mkdir -p blood/bin
           tar -xzf blood.tar.gz -C blood/bin
           "$RUNNER_TEMP/blood/bin/blood" --version
