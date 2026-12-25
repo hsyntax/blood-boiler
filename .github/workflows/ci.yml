@@ -20,20 +20,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [controller, worker, cache, wrapper, blood-ssh]
+        component: [controller, worker, cache, wrapper]
     env:
       BOILER_REMOTE: never
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Blood 0.0.21 and build dependencies
+      - &install-blood
+        name: Install Blood 0.0.21 and build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld libcurl4-openssl-dev rsync zstd dbus-user-session
-          if [[ "${{ matrix.component }}" == blood-ssh ]]; then
-            sudo apt-get install -y libssl-dev openssh-server
-          fi
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz
           echo 'd04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c  blood.tar.gz' | sha256sum -c -
@@ -49,14 +47,7 @@ jobs:
           "$BLOOD_REAL" check src/
           "$BLOOD_REAL" lint src/
           mkdir -p ../dist
-          if [[ "${{ matrix.component }}" == blood-ssh ]]; then
-            "$BLOOD_REAL" check example/
-            "$BLOOD_REAL" lint example/
-            "$BLOOD_REAL" build --release ssh_example.main -o ../dist/ssh-example
-            ./test-openssh.sh ../dist/ssh-example
-          else
-            "$BLOOD_REAL" build --release ${{ matrix.component }}.main -o ../dist/${{ matrix.component }}
-          fi
+          "$BLOOD_REAL" build --release ${{ matrix.component }}.main -o ../dist/${{ matrix.component }}
       - name: Verify systemd quotas and slot ownership after process death
         if: matrix.component == 'worker'
         run: |
@@ -77,6 +68,30 @@ jobs:
           ./wrapper/test-blood.sh
           ./wrapper/test-packages.sh
           ./wrapper/test-cargo.sh
+
+  blood-ssh:
+    name: Blood / blood-ssh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - *install-blood
+      - name: Install OpenSSH and OpenSSL development headers
+        run: sudo apt-get install -y libssl-dev openssh-server
+      - name: Verify certificate models and OpenSSH interoperability
+        working-directory: blood-ssh
+        run: |
+          "$BLOOD_REAL" pkg fetch
+          "$BLOOD_REAL" test --dev src/
+          "$BLOOD_REAL" check src/
+          "$BLOOD_REAL" lint src/
+          "$BLOOD_REAL" check example/
+          "$BLOOD_REAL" lint example/
+          mkdir -p ../dist
+          "$BLOOD_REAL" build --release ssh_example.main -o ../dist/ssh-example
+          ./test-openssh.sh ../dist/ssh-example
 
   terraform:
     name: Terraform / mock providers
