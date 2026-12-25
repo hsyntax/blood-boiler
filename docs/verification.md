@@ -1,19 +1,19 @@
 # Build protocol verification
 
-[Run the Blood suites](../packaging/README.md#try-it-locally) locally. The graph tests explore every reachable state in each finite model. The Cargo argument, environment and artifact tests sample inputs with fixed seeds.
+[Run the Blood suites](../packaging/README.md#run-the-tests). Graph tests explore all reachable states. Cargo tests sample arguments, environments and artifacts with fixed seeds.
 
 ## What the models check
 
 | Model | Property |
 | --- | --- |
-| [Controller](../controller/src/model_tests.blood) | Delayed reports from old workers cannot change the lease. Launch retries keep the EC2 token, and clients cannot acquire a stale or draining worker. |
-| [Worker leases](../worker/src/lease_tests.blood) | Stale jobs cannot act on another job’s lease. A fenced worker rejects new reservations and drains once outstanding leases clear. |
-| [Slot reclamation](../worker/src/lease_tests.blood) | A surviving child keeps the last slot occupied even after launcher death, compiler failure or cancellation. A sole waiter eventually starts after cleanup. |
-| [CPU sharing](../worker/src/allocation_tests.blood) | On the default four-slot worker, runnable jobs share spare capacity within the slice and job caps. A stopping scope can still consume CPU. |
-| [Wrapper routing](../wrapper/src/model_tests.blood) | Once a remote target is selected, only `auto` can retry locally, and only before submission. Remote clean never falls back to local deletion. |
-| [Checkpoint ordering](../worker/src/checkpoint_tests.blood) | A completed write reaches the snapshot or leaves a retry marker, even if the upload fails. |
-| [Snapshot publication](../cache/src/model_tests.blood) | Interruptions and lost acknowledgements cannot leave a manifest pointing to a missing blob or discard the verified fallback. |
-| [Rust toolchains](../worker/src/rust_tests.blood) | Installation alone cannot establish readiness. The compiler probe must succeed, and Clippy requests also require a successful component check or install. |
+| [Controller](../controller/src/model_tests.blood) | Reports from previous workers cannot change the lease. Launch retries reuse the EC2 token. Clients cannot acquire stale or draining workers. |
+| [Worker leases](../worker/src/lease_tests.blood) | Stale jobs cannot affect other leases. Fenced workers reject reservations and drain when leases clear. |
+| [Slot reclamation](../worker/src/lease_tests.blood) | Surviving children retain the last slot after launcher death, compiler failure or cancellation. Cleanup lets a sole waiter start. |
+| [CPU sharing](../worker/src/allocation_tests.blood) | Runnable jobs share spare CPU within slice and job caps on the default four-slot worker. Stopping scopes can still consume CPU. |
+| [Wrapper routing](../wrapper/src/model_tests.blood) | After target selection, only `auto` permits local fallback before submission. Remote `cargo clean` never deletes local files. |
+| [Checkpoint ordering](../worker/src/checkpoint_tests.blood) | Each completed write reaches the snapshot or leaves a retry marker, even on upload failure. |
+| [Snapshot publication](../cache/src/model_tests.blood) | Interruptions and lost acknowledgements cannot leave dangling blob references or discard the verified fallback. |
+| [Rust toolchains](../worker/src/rust_tests.blood) | The compiler probe must pass. Clippy also requires a successful component check or install. |
 
 ## Hosted control plane
 
@@ -34,14 +34,14 @@ The [hosted suite](../hosted/README.md#verification) verifies the decisions used
 
 ## The checkpoint race
 
-A timer can observe an idle worker just before a build starts. If the build marks the cache dirty before taking the shared lock, the timer can rotate the marker, pack the old cache and clear the last marker without capturing the build’s writes.
+A timer can see an idle worker just before a build starts. If the build marks the cache dirty before locking it, the timer can snapshot the old cache and clear the marker, leaving new writes unmarked.
 
-Taking the shared lock first means the timer must either pack after the writer exits or leave work pending. If the timer already holds the exclusive lock, the build marks the cache dirty after packing. The [Cargo loopback test](../wrapper/test-cargo.sh) holds that exclusive lock and waits for the worker to block before checking the marker.
+Builds take the shared lock first so the timer must capture the writes or leave a marker. The [Cargo loopback test](../wrapper/test-cargo.sh) holds the exclusive lock and verifies that the blocked build creates its marker only after release.
 
 ## Assumptions
 
-- **Storage and ownership.** Lock acquisition, marker rotation and individual object writes are atomic. The models assume one snapshot publisher, unique live job IDs and serialized controller updates. They exclude storage corruption and lifecycle deletion.
-- **Progress.** The slot model treats expiry as an event and successful scope termination as one step. The sole waiter keeps renewing and polling without new competitors. The holder eventually exits or expires, and cleanup succeeds. Draining also requires jobs to finish or stop renewing and the controller to answer repeated heartbeats.
-- **Resource limits.** The CPU model assumes repeated service rounds and enough parallel work to use each ideal share. [Worker profiles](../worker/src/profile_tests.blood), [per-run overrides](../worker/src/override_tests.blood) and [Terraform tests](../infra/tests/builder.tftest.hcl) check configuration. These checks cannot predict Linux scheduling, peak memory usage or which process the kernel will kill under memory pressure.
+- **Storage.** Lock acquisition, marker rotations and individual object writes are atomic. Models assume one publisher, unique live job IDs, serialized controller updates, no corruption and no lifecycle deletions.
+- **Progress.** The slot model treats expiry as an event and successful scope termination as one step. One waiter renews and polls without competition. The holder exits or expires and cleanup succeeds. Draining requires jobs to finish or stop renewing and the controller to answer repeated heartbeats.
+- **CPU.** Service rounds repeat with enough parallel work to use each share. [Worker profiles](../worker/src/profile_tests.blood), [per-run overrides](../worker/src/override_tests.blood) and [Terraform tests](../infra/tests/builder.tftest.hcl) check configuration. The model cannot predict Linux scheduling, peak memory or which process the kernel kills under memory pressure.
 
-For real processes and filesystems, run the [loopback and systemd tests](../wrapper/testing.md). The systemd test simulates compiler death with a fatal signal to avoid exhausting host memory. [Deployment checks](../packaging/README.md#verify-a-deployment) cover AWS and Tailscale.
+[Loopback and systemd tests](../wrapper/testing.md) exercise real processes and filesystems. [Deployment checks](../packaging/README.md#verify-a-deployment) cover AWS and Tailscale.

@@ -1,7 +1,8 @@
 # blood-boiler
 
-Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. An ephemeral EC2 worker builds on NVMe and sends the result back to your machine.
-By default, after **10 minutes idle**, the worker saves Blood caches and crates.io downloads to S3 and Lambda terminates it. The next worker restores the caches.
+Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. An EC2 worker builds on NVMe and returns the results.
+
+After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
 ## Hosted Boiler
 
@@ -9,23 +10,23 @@ By default, after **10 minutes idle**, the worker saves Blood caches and crates.
 
 ## Self-hosted Boiler
 
-![The blood shim asks Lambda for a worker. Changed files and results travel over Tailscale SSH. The worker saves and restores caches through S3. Local commands bypass AWS.](docs/architecture.png)
+![The shim requests a worker from Lambda, syncs files and results over Tailscale SSH, and bypasses AWS for local commands.](docs/architecture.png)
 
 ### Requirements
 
-| Bring your own | What you need |
+| Component | Requirements |
 | --- | --- |
-| [AWS account](infra/README.md#prerequisites) | IAM outbound identity federation and a regional quota of at least 16 Standard On-Demand vCPUs for the default worker |
-| [Tailscale tailnet](infra/README.md#tailnet-policy) | Worker tag `tag:blood-boiler` and Tailscale SSH access as `builder` |
-| [Build client](wrapper/README.md#operation) | Matching Blood compiler or Rust via rustup on Linux x86-64, Git working tree, rsync 3.1+, AWS CLI v2 with permission to invoke Lambda, and a signed-in Tailscale client |
+| [AWS](infra/README.md#prerequisites) | IAM outbound identity federation and a regional quota of 16+ Standard On-Demand vCPUs for the default worker |
+| [Tailscale](infra/README.md#tailnet-policy) | Worker tag `tag:blood-boiler` and SSH access as `builder` |
+| [Client](wrapper/README.md#operation) | Linux x86-64, matching Blood compiler or Rust via rustup, Git working tree, rsync 3.1+, AWS CLI v2 with Lambda invoke permission, Tailscale signed in |
 
-> **Use only with trusted people and code.** Builds share a Unix account, caches and an AWS role. The worker can return executables that run on your machine.
+> **Use only with trusted people and code.** Builds share a Unix account, caches and an AWS role. Returned binaries can run on your machine.
 
-## Get started
+### Get started
 
-1. **Deploy once.** [Package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md). The first remote command starts the worker.
-2. **On each machine**, [review what gets uploaded](wrapper/README.md#input-boundary), then [install the shim](wrapper/README.md#install-or-update) alongside your compiler.
-3. **In your project**, run your usual commands. Check stderr for `Worker ready` or `Local execution`.
+1. [Package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md) once.
+2. On each client, [review uploads](wrapper/README.md#input-boundary) before [installing the shim](wrapper/README.md#install-or-update). The shim syncs uncommitted edits and non-ignored untracked files.
+3. The first remote command starts the worker. Check stderr for `Worker ready` or `Local execution`.
 
 ```sh
 blood test
@@ -36,23 +37,21 @@ cargo check --workspace
 cargo run --bin server -- --port 8080
 ```
 
-The shim syncs changes, including uncommitted edits and non-ignored untracked files.
-
 ## Where commands run
 
 | `BOILER_REMOTE` | [Supported commands](wrapper/README.md#operation) |
 | --- | --- |
-| `auto` (default) | Prefer the worker. Allow local fallback before submission, except for remote `cargo clean`. |
+| `auto` (default) | Prefer the worker. Fall back locally only before submission, never for remote `cargo clean`. |
 | `always` | Require a worker or fail. |
-| `never` | Use the local compiler. |
+| `never` | Run locally. |
 
-Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) stay local in every mode. The shim never replays a submitted job locally.
+Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally. The shim never replays submitted jobs locally.
+
+AWS may charge for storage, logs and controller activity while the worker is off.
 
 ## Guides
 
 - [Build Blood from source](wrapper/README.md#build-blood-from-source) · [Uninstall the shim](wrapper/README.md#uninstall)
-- [Test locally without AWS](packaging/README.md#try-it-locally) · [Model verification](docs/verification.md) · [Verify a deployment](packaging/README.md#verify-a-deployment)
-- [Worker lifecycle](docs/worker.md) · [Concurrent builds](docs/worker.md#concurrency-and-storage) · [Rust compilation cache](docs/worker.md#rust-compilation-cache) · [S3 snapshots](docs/worker.md#s3-snapshots)
+- [Test suites](packaging/README.md#run-the-tests) · [Loopback tests without AWS](wrapper/testing.md) · [Model verification](docs/verification.md) · [Verify a deployment](packaging/README.md#verify-a-deployment)
+- [Worker lifecycle](docs/worker.md) · [Concurrent builds](docs/worker.md#concurrency-and-storage) · [Rust compiler cache](docs/worker.md#rust-compilation-cache) · [S3 snapshots](docs/worker.md#s3-snapshots)
 - [Terraform state](infra/README.md#terraform-state) · [Troubleshooting and cleanup](infra/README.md#operation-and-cleanup)
-
-AWS can still charge for storage, logs and controller activity while the worker is off.
