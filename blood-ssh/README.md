@@ -1,10 +1,10 @@
 # blood-ssh
 
-A standalone Blood 0.0.21 package for Ed25519 OpenSSH keys and restricted user and host certificates. The import name is `ssh`. Blood implements the wire format and certificate policy. A [small C adapter](ed25519.c) uses OpenSSL 3 libcrypto for key generation, public key derivation, one-shot Ed25519 signing and verification, and random bytes. The library has no runtime dependency on Python, the OpenSSH executables or AWS.
+A standalone Blood 0.0.23 package for Ed25519 OpenSSH keys and restricted user and host certificates. The import name is `ssh`. Blood implements the wire format and certificate policy. A [small C adapter](ed25519.c) uses OpenSSL 3 libcrypto for key generation, public key derivation, one-shot Ed25519 signing and verification, and random bytes. The library has no runtime dependency on Python, the OpenSSH executables or AWS.
 
 ## Build and test
 
-Use Linux x86-64 with Blood 0.0.21, its matching standard library, Clang 16+ and OpenSSL 3 development files. On Ubuntu 24.04 install `libssl-dev`, `openssh-client` and `openssh-server`. Run the following as an unprivileged user from this directory.
+Use Linux x86-64 with Blood 0.0.23, its matching standard library, Clang 16+ and OpenSSL 3 development files. On Ubuntu 24.04 install `libssl-dev`, `openssh-client` and `openssh-server`. Run the following as an unprivileged user from this directory.
 
 ```sh
 blood pkg fetch
