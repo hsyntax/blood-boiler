@@ -1,10 +1,9 @@
 # Don’t let compute hold you back
 
-Working on native code and limited by compute? Trying to start multiple sub-agents and dealing with CPU contention? Use `blood-boiler` and offload all the CPU-intensive tasks to the boiler.
+Working on native code and dealing with slow builds or cpu contention? 
+Trying to start multiple sub-agents working on the same project? 
 
-Automatically run compiles, tests and release builds on a beefy EC2 worker and never look back.
-
-Spawn 10 sub-agents! [Build concurrently!](docs/worker.md#build-limits)
+Use `blood-boiler` and offload all CPU-intensive tasks to the boiler. Run compilations, tests, lints and release builds on a beefy EC2 worker, transparently. 
 
 Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. The worker sends the results back.
 
