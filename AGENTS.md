@@ -1,3 +1,0 @@
-- Use the `blood` and `cargo` shims on `PATH`.
-- Preserve `BOILER_REMOTE` (default `auto`).
-- Set `BOILER_REMOTE=never` only for individual tests that must run locally.
