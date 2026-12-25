@@ -25,7 +25,7 @@ export AWS_ENDPOINT_URL_S3=$AWS_ENDPOINT_URL SCCACHE_ENDPOINT=$AWS_ENDPOINT_URL
 moto_server -H 127.0.0.1 -p "$port" >"$stage/moto.log" 2>&1 &
 server=$!
 curl -fs --retry 8 --retry-connrefused --retry-delay 1 "$AWS_ENDPOINT_URL/" >/dev/null
-aws s3 mb "s3://$BLOOD_CACHE_BUCKET"
+curl -fsS -X PUT "$AWS_ENDPOINT_URL/$BLOOD_CACHE_BUCKET" >/dev/null
 mkdir -p "$stage/bin" "$stage/client/src"
 (cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$stage/bin/tailscale")
 export PATH="$stage/bin:$repo/dist:$PATH"

@@ -1,6 +1,86 @@
 Lock {
   deps: [
     LockedDep {
+      name: "aws"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1daec0be4f310061ab9846eca0987175c57a12d7"
+      hash: "blake3:c84d2eb6054434954a32a0bb0c7a882d6ed668fe75aea45cf04d056f4125178a"
+      path: "aws/core"
+    }
+    LockedDep {
+      name: "aws.curl"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1daec0be4f310061ab9846eca0987175c57a12d7"
+      hash: "blake3:fda7f2b4b8c102d3636561dd14bf70431c43384880324289e1f28bec2562c14e"
+      path: "aws/curl"
+      deps: ["aws", "aws.runtime"]
+      caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "aws.mock"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1daec0be4f310061ab9846eca0987175c57a12d7"
+      hash: "blake3:f230e53cef0ed7f4ab7b0b809ff9b5935953a05063c6ba5dd368500b536dda62"
+      path: "aws/mock"
+      deps: ["aws"]
+      test_only: true
+    }
+    LockedDep {
+      name: "aws.runtime"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1daec0be4f310061ab9846eca0987175c57a12d7"
+      hash: "blake3:2f19b1f7a2d935abe865e5883d839e0089311a5b08a46e8fc4c4459e4d28a273"
+      path: "aws/runtime"
+      deps: ["aws", "sso", "ssooidc"]
+      caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "lambda"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "1daec0be4f310061ab9846eca0987175c57a12d7"
+      hash: "blake3:aa47370ccdeb87a256275f105f17968ce58d4eb8ff34eda0e66c4a94d32a1ff0"
+      path: "aws/lambda"
+      deps: ["aws", "regex"]
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:694abf513f0defd8bd3113ea156bf25a4aebecebce52cfe3962bcba4ca3a3578"
+      path: "pkg/regex"
+    }
+    LockedDep {
+      name: "sso"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.4.0"
+      commit: "1daec0be4f310061ab9846eca0987175c57a12d7"
+      hash: "blake3:c949da8041909475a83c48dd031e1d4f82894523ee719d54a662806f11223f9c"
+      path: "aws/sso"
+      deps: ["aws"]
+    }
+    LockedDep {
+      name: "ssooidc"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.4.0"
+      commit: "1daec0be4f310061ab9846eca0987175c57a12d7"
+      hash: "blake3:8997c6103b7f75cf079b1646c4f794885d937ad66e2d7834c9040fa3d9cf49cc"
+      path: "aws/ssooidc"
+      deps: ["aws"]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

@@ -10,11 +10,12 @@ Keep the original compiler at `~/.blood/bin/blood` or set `BLOOD_REAL` to its ab
 <details>
 <summary>Need to build just the client?</summary>
 
-Use the original compiler to avoid calling the shim recursively.
+Install libcurl development headers with SigV4 support (`libcurl4-openssl-dev` on Ubuntu). Use the original compiler to avoid calling the shim recursively.
 
 ```sh
 mkdir -p dist
-(cd wrapper && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" build --release wrapper.main -o ../dist/blood)
+(cd wrapper && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch &&
+  "${BLOOD_REAL:-$HOME/.blood/bin/blood}" build --release wrapper.main -o ../dist/blood)
 ```
 
 </details>
@@ -43,6 +44,18 @@ blood --version
 
 `command -v blood` should point to `~/.local/bin/blood`. The version check runs locally.
 To verify the worker, run `BOILER_REMOTE=always blood check` in a trusted Blood project under Git and look for `Worker ready`.
+
+## Controller access
+
+The shims use [blood-aws v0.4.0](https://github.com/hsyntax/blood-aws/blob/v0.4.0/docs/credentials.md) and libcurl to invoke Lambda directly. The client needs `lambda:InvokeFunction` on the controller. Credentials stay on the client.
+
+- `remote.json` supplies both the controller and its region. Setting `BLOOD_CONTROLLER` bypasses that file. In that case set `AWS_REGION` or `AWS_DEFAULT_REGION` (in that order). The SDK does not read the service region from an AWS profile. The SSO region is separate.
+- The credential chain checks environment keys (including `AWS_SESSION_TOKEN` for temporary credentials), modern IAM Identity Center profiles, ECS task roles and EC2 instance roles in order.
+- For SSO, use a profile with `sso_session`. Run `aws sso login` for the default profile, or set `AWS_PROFILE` and run `aws sso login --profile "$AWS_PROFILE"`. The SDK reads `~/.aws/config` or `AWS_CONFIG_FILE` and can renew the cached login under `~/.aws/sso/cache`. Sign in again if renewal fails.
+- Shared credentials files, legacy inline SSO settings, `credential_process`, web identity and `source_profile` role chains are unsupported by the shims. Supply temporary environment credentials for those workflows.
+- Only set `AWS_ENDPOINT_URL_LAMBDA` to a trusted origin. It receives signed requests and any session token. `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` disables the override.
+
+`BLOOD_BOILER_HOST` bypasses the controller and AWS credential lookup entirely. Use it only for a trusted Tailscale peer.
 
 ## Operation
 
@@ -89,7 +102,7 @@ Local fallback and downloaded programs use the client's resource limits. Out-of-
 
 Check stderr for the routing decision. Diagnostics may show remote paths.
 
-- **Configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the AWS CLI region. Without a target, `auto` runs locally.
+- **Configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the [environment region](#controller-access). Without a target, `auto` runs locally.
 - **Project.** Use a Blood workspace or package in a Git working tree with rsync 3.1+, a POSIX shell and `sha256sum`. For ordinary builds, the local and deployed compiler digests must match.
 - **Command.** Absolute source paths, explicit stores, frozen queries, extra output files and [client-specific settings](src/main.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. See the [supported flags](src/plan.blood).
 - **Worker.** In `auto`, acquisition failures, tracked exclusions and compiler mismatches can trigger fallback. For `run`, your temporary directory must allow execution.
@@ -99,7 +112,7 @@ Check stderr for the routing decision. Diagnostics may show remote paths.
 <details>
 <summary>Timing, concurrency and cancellation</summary>
 
-`BLOOD_BOILER_TIMING=1 blood check` splits source sync into Git file selection and rule preparation, then rsync including SSH and checksums. The total excludes worker startup, reservation, compiler transfer and compilation.
+`BLOOD_BOILER_TIMING=1 blood check` reports controller acquisition separately, including credential resolution and any polling. `Worker ready` includes acquisition, workspace reservation and toolchain checks. The source sync breakdown covers Git file selection and rule preparation, then rsync including SSH and checksums.
 
 Commands queue through upload, execution and download for the same tool, hostname, user and absolute project path. Different worktrees can [build concurrently](../docs/worker.md#concurrency-and-storage).
 

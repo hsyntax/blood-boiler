@@ -19,49 +19,6 @@ priv fn stream(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.I
 // adapter prepends the user to argv[1]. It never evaluates input as code.
 priv const RSH: str = "sh -c 'exec tailscale ssh \"builder@$$@\"' rsh"
 
-@derive(std.Json)
-priv struct Reply { priv state: str, priv host: str }
-
-priv fn acquire(tmp: str, config: Controller) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, Problem }
-{
-    let file = "$tmp/reply.json"
-    let cmd = std.sys.argv_command(["aws", "lambda", "invoke", "--function-name", config.controller.clone(),
-        "--cli-binary-format", "raw-in-base64-out", "--payload", "{\"action\":\"acquire\"}",
-        "--no-cli-pager", file.clone()])
-    if !config.aws_region.is_empty() {
-        cmd.args.push("--region")
-        cmd.args.push(config.aws_region.clone())
-    }
-    cmd.timeout_ns = 60_000_000_000
-    let last: str = ""
-    let deadline = std.sys.Clock.now() + 600_000_000_000
-    while std.sys.Clock.now() < deadline {
-        let result = std.sys.Process.run_status(cmd)?
-        if status(result.status) != 0 && (result.stderr.contains("TooManyRequestsException") || result.stderr.contains("ThrottlingException")) {
-            std.sys.Clock.sleep(std.time.millis(1000 + (std.sys.Clock.now() % 1500).to_i64()))
-            continue
-        }
-        if status(result.status) != 0 { fail Problem { message: "Lambda invocation failed: ${result.stderr}" } }
-        let value = std.sys.Fs.read_text(file) catch {
-            std.Malformed { .. } => fail Problem { message: "invalid Lambda response" },
-            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-        }
-        let r = std.json.decode<Reply>(value) ?? fail Problem { message: "unexpected Lambda response" }
-        if r.state == "ready" { return r.host }
-        if r.state != "starting" && r.state != "draining" && r.state != "terminated" {
-            fail Problem { message: "builder unavailable (${r.state})" }
-        }
-        if r.state != last {
-            if r.state == "starting" { notice("Starting worker…") }
-            else { notice("Waiting for previous worker to shut down…") }
-            last = r.state.clone()
-        }
-        std.sys.Clock.sleep(std.time.millis(3000))
-    }
-    fail Problem { message: "timed out acquiring a builder" }
-}
-
 priv struct Session {
     priv host: str,
     priv worker: str,

@@ -6,7 +6,9 @@
 4. **Execute.** For Blood projects with `package.lock` at the synced root, the selected compiler [fetches locked dependencies](../worker/src/packages.blood) into `cache/packages` within the build scope. The command runs from the mirrored working directory. The client streams output and downloads successful executable builds. Supported [`run` commands](../wrapper/README.md#operation) execute the downloaded program locally.
 5. **Drain.** The worker reports every 30 seconds. On failure, retries start at 500–999 ms with exponential backoff and jitter up to 30 seconds. After ten idle minutes by default, the worker closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration covers abrupt host loss.
 
-The controller uses [libcurl](../controller/transport.c) for Lambda events and replies and reuses HTTPS connections for DynamoDB and EC2 requests signed with the Lambda role's temporary credentials. The client and worker use AWS CLI v2 to invoke Lambda. The worker also uses it for S3 transfers.
+The client and worker invoke Lambda through [blood-aws](https://github.com/hsyntax/blood-aws/tree/v0.4.0) and libcurl. The [worker service](../worker/src/service.blood) shares one client across heartbeats and drain reports. It gets temporary instance role credentials through IMDSv2 and refreshes them in memory. Each invocation has a 25-second timeout. A failed heartbeat releases the admission lock before backing off and checking activity again. The worker tries up to 12 times to confirm the final drain.
+
+The controller uses [libcurl](../controller/transport.c) for Lambda events and replies and reuses HTTPS connections for DynamoDB and EC2 requests signed with the Lambda role's temporary credentials. Worker bootstrap still uses AWS CLI v2 to fetch deployment artifacts from S3.
 
 ## Shutdown and recovery
 
@@ -54,6 +56,8 @@ Cargo build, check and test use a [private sccache server](../worker/sccache.sh)
 Jobs share eligible non-incremental compilations through `cache/sccache/<scope>/` in the deployment bucket using the instance role. The scope fingerprints installed packages, clang, the linker and sccache. These objects are written directly to S3 outside the snapshot budget and incur request and storage charges. Incremental state and linked executables stay on NVMe.
 
 ## S3 snapshots
+
+The [S3 client](../cache/src/bucket.blood) uses blood-aws for manifest reads and writes, snapshot transfers and deletion. It uploads large snapshots in parts and downloads byte ranges pinned to the same object. Only a `NoSuchKey` response means the manifest is absent. Other read errors stop publication so a temporary outage cannot erase the previous generation.
 
 A systemd timer checks for dirty caches every ten minutes while the worker is idle. The final drain retries pending work. The [cache helper](../cache/src/main.blood) uploads a zstd-compressed GNU tar archive before publishing its SHA-256 digest in a manifest. Each prefix references up to two generations. On restore, the helper verifies the digest and checks that every member is a regular file with an allowed path before extracting to a private staging directory and renaming it into place. If the current generation is unusable it tries the previous one. A worker that starts cold after a failed restore cannot overwrite an existing snapshot.
 

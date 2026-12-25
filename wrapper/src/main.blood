@@ -77,7 +77,11 @@ priv enum Target { Host(str), Lambda(Controller) }
 priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Problem } {
     if std.sys.Env.var("BLOOD_BOILER_HOST") is .Some(host) { return .Some(.Host(host)) }
     if std.sys.Env.var("BLOOD_CONTROLLER") is .Some(controller) {
-        return .Some(.Lambda(Controller { controller, aws_region: "" }))
+        let aws_region = match std.sys.Env.var("AWS_REGION") {
+            .Some(value) if !value.is_empty() => value.clone(),
+            _ => std.sys.Env.var("AWS_DEFAULT_REGION") ?? "",
+        }
+        return .Some(.Lambda(Controller { controller, aws_region }))
     }
     let .Some(home) = std.sys.Env.var("HOME") else { return .None }
     let file = "$home/.config/blood-boiler/remote.json"
@@ -96,7 +100,7 @@ priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std
 priv struct Remote { priv cargo: bool, priv base: str, priv job: str, priv target: Target }
 
 priv fn connect(root: str, tmp: str, remote: Remote) -> Session
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
     let base = remote.base
@@ -105,9 +109,7 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     if !safe_path(worker) || !safe_path(base) { fail Problem { message: "invalid remote path" } }
     let location = match remote.target {
         .Host(_) => "Tailscale",
-        .Lambda(config) => if config.aws_region.is_empty() {
-            std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "AWS"
-        } else { config.aws_region.clone() },
+        .Lambda(config) => if aws.is_valid_region(config.aws_region) { config.aws_region.clone() } else { "AWS" },
     }
     notice("Remote build · $location · preparing source list")
     let work = workspace_id(root, remote.cargo)?
@@ -120,7 +122,13 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     let requested = std.sys.Clock.now()
     let host = match remote.target {
         .Host(value) => value.clone(),
-        .Lambda(config) => acquire(tmp, config)?,
+        .Lambda(config) => {
+            let value = acquire(config)?
+            if std.sys.Env.var("BLOOD_BOILER_TIMING") == .Some("1") {
+                notice("Controller · ${elapsed(std.sys.Clock.now() - requested)}")
+            }
+            value
+        },
     }
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
     let s = Session { host, worker, manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
@@ -143,7 +151,7 @@ priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn run(cargo: bool, args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
     let mode = std.sys.Env.var("BOILER_REMOTE") ?? "auto"
@@ -249,7 +257,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
 /// Install separate copies named blood and cargo. self_path resolves the
 /// user-facing symlink without relying on shell-specific argv[0] behavior.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, aws.curl.Raw, aws.curl.Signed } {
         try {
             let cargo = std.sys.Process.self_path()?.ends_with("/cargo")
             run(cargo, std.os.args())?
