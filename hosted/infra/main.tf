@@ -31,6 +31,16 @@ variable "from_email" {
   description = "Verified SES sender address in this region."
 }
 
+variable "ses_configuration_set" {
+  type        = string
+  description = "Default configuration set on the SES sender identity, if any."
+  default     = ""
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_-]{0,64}$", var.ses_configuration_set))
+    error_message = "Use the name of a single SES configuration set or leave it empty."
+  }
+}
+
 variable "control_image_digest" {
   description = "Immutable digest of the hosted Blood runtime in the control repository."
   type        = string
@@ -77,7 +87,13 @@ resource "aws_kms_key" "verification" {
 }
 
 locals {
-  account     = data.aws_caller_identity.host.account_id
+  account = data.aws_caller_identity.host.account_id
+  ses_arn = "arn:aws:ses:${var.region}:${local.account}"
+  # SES also authorizes the identity's default configuration set on SendEmail.
+  ses_resources = concat(
+    ["${local.ses_arn}:identity/*"],
+    var.ses_configuration_set == "" ? [] : ["${local.ses_arn}:configuration-set/${var.ses_configuration_set}"]
+  )
   role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
   parameters = {
     TABLE      = aws_dynamodb_table.auth.name
@@ -107,7 +123,7 @@ resource "aws_iam_role_policy" "api" {
       { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.logs["api"].arn}:*" },
       { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"], Resource = aws_dynamodb_table.auth.arn },
       { Effect = "Allow", Action = "kms:GenerateMac", Resource = aws_kms_key.verification.arn },
-      { Effect = "Allow", Action = "ses:SendEmail", Resource = "arn:aws:ses:${var.region}:${local.account}:identity/*", Condition = { StringEquals = { "ses:FromAddress" = var.from_email } } },
+      { Effect = "Allow", Action = "ses:SendEmail", Resource = local.ses_resources, Condition = { StringEquals = { "ses:FromAddress" = var.from_email } } },
     ]
   })
 }

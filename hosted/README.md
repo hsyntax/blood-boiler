@@ -65,7 +65,7 @@ The gateway's systemd socket allows up to 64 concurrent API requests. SSH sessio
 )
 ```
 
-3. Create `hosted/infra/deployment.auto.tfvars` with `name`, `region`, `from_email`, `gateway_ami_id`, `gateway_vpc_id`, `gateway_subnet_id` and `gateway_host_secret_arn`. Use the ARN from step 2. Use AWS CLI, Terraform 1.10+ and Docker Buildx for these steps.
+3. Create `hosted/infra/deployment.auto.tfvars` with `name`, `region`, `from_email`, `gateway_ami_id`, `gateway_vpc_id`, `gateway_subnet_id` and `gateway_host_secret_arn`. Use the ARN from step 2. If the SES sending identity has a default configuration set, set `ses_configuration_set` to its name so the Lambda can send through it. Use AWS CLI, Terraform 1.10+ and Docker Buildx for these steps.
 
 ```sh
 terraform -chdir=hosted/infra init -backend-config="bucket=$STATE_BUCKET" \

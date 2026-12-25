@@ -39,4 +39,19 @@ run "standalone_authentication" {
     condition     = aws_vpc_security_group_ingress_rule.gateway_ssh.from_port == 22 && aws_instance.gateway.metadata_options[0].http_tokens == "required"
     error_message = "Expose only the SSH gateway and require IMDSv2."
   }
+  assert {
+    condition     = length(local.ses_resources) == 1
+    error_message = "Senders without a default configuration set need only the SES identity permission."
+  }
+}
+
+run "sender_with_default_configuration_set" {
+  command = plan
+  variables {
+    ses_configuration_set = "transactional"
+  }
+  assert {
+    condition     = length(local.ses_resources) == 2 && endswith(local.ses_resources[1], ":configuration-set/transactional")
+    error_message = "Authorize only the specified configuration set alongside the sender."
+  }
 }
