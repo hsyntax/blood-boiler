@@ -1,12 +1,10 @@
 namespace gateway;
 
-priv const BACKEND: str = "/usr/local/libexec/boiler-api"
-
 @derive(std.Json)
 priv struct Request {
     priv action: str,
     priv key: str,
-    priv ip: str,
+    priv ip: str = "",
     priv target: str = "",
     priv email: str = "",
     priv challenge: str = "",
@@ -35,30 +33,6 @@ priv struct Reply {
 }
 
 priv struct Response { priv body: Reply, priv raw: str }
-
-priv fn invoke(request: Request) -> Response needs { std.sys.Process } fails { std.sys.IoError, Problem } {
-    let cmd = std.sys.command(BACKEND)
-    cmd.stdout = .Capture
-    cmd.stderr = .Null
-    std.sys.timeout(mut cmd, 100_000_000_000)
-    let encoded = std.json.encode(request)
-    defer std.text.zeroize(mut encoded)
-    let bytes = std.bytes.of_str(encoded)
-    defer bytes.zeroize()
-    let child = std.sys.spawn_stdin(cmd)?
-    let error: Option<std.sys.IoError> = try {
-        std.sys.PipeChild.write_all(mut child, bytes.view_of())?
-        .None
-    } catch { e => .Some(e) }
-    let output = match error {
-        .Some(value) => { std.sys.PipeChild.abort(move child); fail value },
-        .None => std.sys.PipeChild.close(move child)?,
-    }
-    if !(output.status is .Code { code: 0 }) { fail Problem { message: "gateway service unavailable" } }
-    let raw = output.stdout.trim()
-    let body = std.json.decode<Reply>(raw) ?? fail Problem { message: "malformed gateway response" }
-    Response { body, raw }
-}
 
 priv fn role(reply: Reply) -> Role fails { Problem } {
     if reply.state == "unknown" { return .Unknown }
@@ -92,18 +66,19 @@ priv fn input(prompt: str, max: u64) -> str needs { std.sys.Stdio, std.sys.Tty }
     bytes.to_str() ?? fail Problem { message: "invalid text" }
 }
 
-priv fn enroll(key: str, ip: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Problem } {
+priv fn enroll(key: str, connection: Connection) -> u8
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+    fails { std.sys.IoError, Problem } {
     std.sys.Stdio.write_out("Welcome to Boiler. Verify your email to register this SSH key.\n")?
     let email = input("Email (hidden) > ", 254)?
-    let issued = invoke(Request { action: "login start", key: key.clone(), ip: ip.clone(), email })?
+    let issued = invoke(connection, Request { action: "login start", key: key.clone(), email })?
     if issued.body.state == "error" { return display(issued, false)? }
     if issued.body.state != "challenge" || !identifier(issued.body.challenge, 32) {
         fail Problem { message: "could not start verification" }
     }
-    let request = Request { action: "login finish", key: key.clone(), ip: ip.clone(),
+    let request = Request { action: "login finish", key: key.clone(),
         challenge: issued.body.challenge.clone(), code: input("Email verification code > ", 8)? }
-    defer std.text.zeroize(mut request.code)
-    display(invoke(request)?, false)?
+    display(invoke(connection, move request)?, false)?
 }
 
 priv fn read_input(c: Command) -> Input needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Problem } {
@@ -125,35 +100,33 @@ priv fn read_input(c: Command) -> Input needs { std.sys.Stdio, std.sys.Tty } fai
 }
 
 priv fn session(original: str) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
     fails { std.sys.IoError, Problem } {
     let c = parse(if original.is_empty() { "whoami" } else { original.clone() }) ?? fail Problem { message: "unsupported Boiler command" }
     let path = std.sys.Env.var("SSH_USER_AUTH") ?? fail Problem { message: "missing SSH credentials" }
     let info = std.sys.Fs.read_text(path) ?? fail Problem { message: "unreadable SSH credentials" }
     let key = signed_key(info) ?? fail Problem { message: "expected one verified Ed25519 key" }
-    let ip = peer(std.sys.Env.var("SSH_CONNECTION") ?? "") ?? fail Problem { message: "expected IPv4 SSH connection" }
-    let identity = invoke(Request { action: "whoami", key: key.clone(), ip: ip.clone() })?
+    let connection = peer(std.sys.Env.var("SSH_CONNECTION") ?? "") ?? fail Problem { message: "expected IPv4 SSH connection" }
+    let identity = invoke(connection, Request { action: "whoami", key: key.clone() })?
     if identity.body.state == "error" { return display(identity, c.json)? }
     let current = role(identity.body)?
     if !allowed(current, c.action) { fail Problem { message: "this key cannot perform the requested operation" } }
     if original.is_empty() && current is .Unknown {
         if !std.sys.Stdio.is_tty(0) { fail Problem { message: "use ssh -t to register this key or login start --json" } }
-        return enroll(key, ip)?
+        return enroll(key, connection)?
     }
     if c.action == "whoami" { return display(identity, c.json)? }
     let fields = read_input(c)?
     defer std.text.zeroize(mut fields.secret)
     defer std.text.zeroize(mut fields.code)
-    let request = Request { action: c.action.clone(), key, ip, target: c.target.clone() }
+    let request = Request { action: c.action.clone(), key, target: c.target.clone() }
     if c.action == "tailnet connect" { request.secret = fields.secret.clone() }
     if c.action == "login start" { request.email = fields.email.clone() }
     if c.action == "login finish" {
         request.challenge = fields.challenge.clone()
         request.code = fields.code.clone()
     }
-    defer std.text.zeroize(mut request.secret)
-    defer std.text.zeroize(mut request.code)
-    display(invoke(request)?, c.json)?
+    display(invoke(connection, move request)?, c.json)?
 }
 
 priv fn reject(original: str, message: str) -> u8 needs { std.sys.Stdio } {
@@ -166,7 +139,7 @@ priv fn reject(original: str, message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "invoke" {
             // Only the systemd socket service runs this path. Use the

@@ -8,15 +8,17 @@ export BOILER_REMOTE=never
 blood=${BLOOD_REAL:-$HOME/.blood/bin/blood}
 d=$(mktemp -d /tmp/boiler-gateway.XXXXXXXX)
 pid=
+api_pid=
 cleanup() {
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+    if [[ -n $api_pid ]]; then kill "$api_pid" 2>/dev/null || true; wait "$api_pid" || true; fi
     rm -rf -- "$d"
 }
 trap cleanup EXIT
 cp -R src package.blood package.lock workspace.blood "$d"
 cp sshd_config "$d/config"
 cd "$d"
-sed -i "s|/usr/local/libexec/boiler-api|$d/api|" src/main.blood
+sed -i "s|/run/boiler-api.sock|$d/api.sock|" src/socket.blood
 "$blood" pkg fetch --offline
 "$blood" build --dev gateway.main -o "$d/gateway"
 ssh-keygen -q -t ed25519 -N '' -f host
@@ -25,45 +27,69 @@ read -r type key _ <client.pub
 ./gateway authorize "$type" "$key" >authorized
 if ./gateway authorize "$type" "$key invalid"; then exit 1; fi
 echo unknown >role
-cat >api <<'PY'
-#!/usr/bin/env python3
+cat >api.py <<'PY'
 import json
-import sys
+import socket
 from pathlib import Path
 
 here = Path(__file__).parent
-r = json.load(sys.stdin)
-assert len(sys.argv) == 1 and r["ip"] == "127.0.0.1"
-assert r["key"] == " ".join((here / "client.pub").read_text().split()[:2])
-role = (here / "role").read_text().strip()
-answer = {"state": "ok"}
-if r["action"] == "whoami":
-    if role in ("unknown", "revoked"):
-        answer["state"] = role
+
+def handle(r):
+    assert r["ip"] == "127.0.0.1" and not r["trusted_peer"]
+    assert r["key"] == " ".join((here / "client.pub").read_text().split()[:2])
+    role = (here / "role").read_text().strip()
+    answer = {"state": "ok"}
+    if r["action"] == "whoami":
+        if role in ("unknown", "revoked"):
+            answer["state"] = role
+        else:
+            answer.update(role=role, account="f"*32)
+    elif r["action"] == "login start":
+        assert role == "unknown" and r["email"] == "user@example.org"
+        assert not r["target"] and not r["secret"]
+        answer = {"state":"challenge", "challenge":"a"*32}
+    elif r["action"] == "login finish":
+        assert role == "unknown" and r["challenge"] == "a"*32
+        if r["code"] == "12345678":
+            (here / "role").write_text("owner")
+            answer.update(role="owner", account="f"*32)
+        else:
+            answer = {"state":"error", "message":"bad code"}
+    elif r["action"] == "tailnet connect":
+        assert role == "owner" and r["secret"] == "fixture-secret"
+    elif r["action"] == "provision":
+        assert role in ("agent", "owner")
+        answer["state"] = "starting"
     else:
-        answer.update(role=role, account="f"*32)
-elif r["action"] == "login start":
-    assert role == "unknown" and r["email"] == "user@example.org"
-    assert not r["target"] and not r["secret"]
-    answer = {"state":"challenge", "challenge":"a"*32}
-elif r["action"] == "login finish":
-    assert role == "unknown" and r["challenge"] == "a"*32
-    if r["code"] == "12345678":
-        (here / "role").write_text("owner")
-        answer.update(role="owner", account="f"*32)
-    else:
-        answer = {"state":"error", "message":"bad code"}
-elif r["action"] == "tailnet connect":
-    assert role == "owner" and r["secret"] == "fixture-secret"
-elif r["action"] == "provision":
-    assert role in ("agent", "owner")
-    answer["state"] = "starting"
-else:
-    (here / "unexpected").touch()
-    raise AssertionError()
-print(json.dumps(answer))
+        (here / "unexpected").touch()
+        raise AssertionError()
+    return answer
+
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(str(here / "api.sock"))
+    server.listen()
+    while True:
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(5)
+            # Read up to EOF before replying, as the systemd socket service does.
+            with conn.makefile("rb") as stream:
+                data = stream.read(8193)
+            assert len(data) <= 8192
+            message = json.loads(data)
+            assert message["destination"] == "127.0.0.1"
+            reply = json.dumps(handle(message["request"])).encode()
+            if (here / "oversize").exists():
+                reply = reply.ljust(65536)
+            conn.sendall(reply)
 PY
-chmod 700 api
+python3 api.py &
+api_pid=$!
+for i in {1..100}; do
+    if [[ -S api.sock ]]; then break; fi
+    sleep 0.05
+done
+test -S api.sock
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 echo "[127.0.0.1]:$port $(cat host.pub)" >known_hosts
 # sshd runs as us and cannot run a root-owned AuthorizedKeysCommand. The
@@ -87,10 +113,13 @@ denied() { if remote "$@" >response; then exit 1; fi; grep -q '"error"' response
 
 denied provision --json
 denied 'status; id --json'
-remote login start --json <<<'{"email":"user@example.org","key":"other","ip":"127.0.0.2","target":"admin"}' | grep -q challenge
+remote login start --json <<<'{"email":"user@example.org","key":"other","ip":"127.0.0.2","destination":"127.0.0.3","trusted_peer":"forged/42","target":"admin"}' | grep -q challenge
 denied login finish --json <<<'{"challenge":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","code":"00000000"}'
 remote login finish --json <<<'{"challenge":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","code":"12345678"}' | grep -q owner
 remote tailnet connect --json <<<'{"secret":"fixture-secret"}' | grep -q '"ok"'
+touch oversize
+denied whoami --json
+rm oversize
 echo agent >role
 remote provision --json | grep -q starting
 denied keys list --json

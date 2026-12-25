@@ -1,3 +1,0 @@
-#!/bin/sh
-# Socket-activated under the boiler-api user, isolated from SSH sessions.
-exec /usr/local/bin/boiler-gateway invoke

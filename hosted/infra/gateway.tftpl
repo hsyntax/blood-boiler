@@ -9,27 +9,6 @@ write_files:
   - path: /etc/boiler-sshd
     encoding: b64
     content: ${sshd}
-  - path: /usr/local/libexec/boiler-invoke
-    encoding: b64
-    permissions: '0755'
-    content: ${api}
-  - path: /usr/local/libexec/boiler-api
-    permissions: '0755'
-    content: |
-      #!/usr/bin/python3 -I
-      import json, os, socket
-      import sys
-      with socket.socket(socket.AF_UNIX) as api:
-          api.settimeout(98)
-          api.connect("/run/boiler-api.sock")
-          request = json.load(sys.stdin)
-          source, _, destination, _ = os.environ["SSH_CONNECTION"].split()
-          if source != request["ip"]:
-              sys.exit(1)
-          request["destination"] = destination
-          api.sendall(json.dumps(request).encode())
-          api.shutdown(socket.SHUT_WR)
-          sys.stdout.buffer.write(api.makefile("rb").read(65536))
   - path: /etc/systemd/system/boiler-api.socket
     content: |
       [Unit]
@@ -46,7 +25,7 @@ write_files:
       Description=Invoke the hosted Boiler API
       [Service]
       User=boiler-api
-      ExecStart=/usr/local/libexec/boiler-invoke
+      ExecStart=/usr/local/bin/boiler-gateway invoke
       StandardInput=socket
       StandardOutput=socket
       StandardError=null

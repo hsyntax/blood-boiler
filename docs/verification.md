@@ -21,13 +21,14 @@ The [hosted suite](../hosted/README.md#verification) verifies the decisions used
 
 | Model | Property |
 | --- | --- |
-| [Tenant allocation](../hosted/src/ledger_tests.blood) | Concurrent assignments preserve a one-to-one binding between accounts and stacks. |
-| [Enrollment](../hosted/src/access_tests.blood) | Two calls may both validate the same worker. Only one can reserve enrollment and proceed to fetch a secret. A concurrent account update invalidates the snapshot. |
+| [Tenant allocation](../hosted/src/ledger_tests.blood) | Concurrent assignments preserve a one-to-one binding between accounts and stacks. First provisioning checks the source and quota before making the assignment. |
+| [Enrollment](../hosted/src/access_tests.blood) | Two calls may both validate the same worker. Only one can reserve enrollment and proceed to fetch a secret. A concurrent account update invalidates the snapshot. A reported failure keeps the grant consumed and fair sweeps stop the worker. |
+| [Secret cleanup](../hosted/src/secret_tests.blood) | Publishing a key fences off deletion. Fair retries eventually remove retired and abandoned keys, including after a lost reply. |
 | [Network changes](../hosted/src/access_tests.blood) | Switching networks requires a stopped worker and closed public ingress. A failed private join cannot authorize a public grant. |
 | [Key changes](../hosted/src/account_model_tests.blood) | Racing promotions and revocations preserve an owner. Revocation cannot commit during locked issuance. |
 | [Certificate admission](../hosted/src/access_tests.blood) | A new credential requires a valid key and a ready worker with matching enrollment, tenant and network. Revocation does not invalidate credentials already delivered. |
 | [Metering](../hosted/src/ledger_tests.blood) | Repeated observations never double-charge a second or change the price of an earlier interval. |
-| [Quota](../hosted/src/ledger_tests.blood) | Exhaustion blocks acquisition. Running work eventually drains given fair sweeps and job completion. |
+| [Quota](../hosted/src/ledger_tests.blood) | Exhaustion blocks acquisition. Running work eventually drains given fair controller calls and job completion, even during a persistent firewall outage. |
 | [Locking](../hosted/src/ledger_tests.blood) | A crashed invocation loses its lock after expiry. A delayed unlock cannot delete a successor's lock. |
 
 ## The checkpoint race

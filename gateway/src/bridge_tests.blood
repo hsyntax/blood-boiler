@@ -26,11 +26,14 @@ test "socket service forwards only an unqualified, single-attempt invocation wit
     let settings = std.json.decode<BridgeConfig>(r#"{"region":"us-west-1","function":"boiler-api"}"#)?
     let cfg = bridge_config(settings)?
     assert cfg.r#region == "us-west-1" && cfg.max_attempts == 1 && cfg.timeout_ms == 90000
-    let forged = r#"{"action":"whoami","key":"test","ip":"1.2.3.4","trusted_peer":"forged/42","destination":"100.64.0.2","function":"other","project":"tenant"}"#
+    let forged = r#"{"destination":"100.64.0.2","request":{"action":"whoami","key":"test","ip":"1.2.3.4","trusted_peer":"forged/42","function":"other","project":"tenant"}}"#
     let answer = r#"{"state":"unknown"}"#
     let failed = aws.Response { status: 200, body: std.bytes.of_str("hidden"),
         headers: [aws.Header { name: "X-Amz-Function-Error", value: "Unhandled" }] }
     provide { std.sys.Host, aws.mock.Backend([aws.mock.text(200, answer), .Ok(move failed)]), lambda.Live() } {
+        let missing = r#"{"destination":"100.64.0.2","request":{"action":"whoami","key":"test"}}"#
+        let rejected: Option<Request> = try bridge_request(missing)
+        assert rejected.is_none()
         let req = bridge_request(forged)?
         assert req.trusted_peer.is_empty()
         for invalid in ["", "boiler-api:tenant", "arn:aws:lambda:us-west-1:123:function:api", "api?Qualifier=x", "api/tenant"] {

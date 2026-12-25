@@ -7,11 +7,13 @@ priv struct Boot {
     priv pending: u64 = 0,
     priv changed: bool = false,
     priv taken: bool = false,
+    priv failed: bool = false,
+    priv stopped: bool = false,
     priv violation: bool = false,
 }
 
 @derive(Copy, Eq)
-priv enum BootFault { None, Replace, Revision, Proof, Generation }
+priv enum BootFault { None, Replace, Revision, Proof, Generation, Reissue, SkipStop }
 @derive(Copy)
 priv struct Bootstrap { priv fault: BootFault = .None }
 
@@ -22,12 +24,18 @@ impl verify.Named<str> for Bootstrap {
 impl verify.Model<Boot, str> for Bootstrap {
     fn init(_m: Self, mut out: Vec<Boot>) { out.push(Boot {}) }
     fn actions(_m: Self, _s: Boot, mut out: Vec<str>) {
-        for a in ["read", "stale", "forged", "inactive", "ready", "switch", "reserve"] { out.push(a.clone()) }
+        for a in ["read", "stale", "forged", "inactive", "ready", "switch", "reserve", "lost reply", "sweep"] { out.push(a.clone()) }
     }
     fn step(m: Self, s: Boot, a: str) -> Option<Boot> {
         let n = s
         if a == "switch" { n.changed = true }
-        else if a == "reserve" {
+        else if a == "lost reply" {
+            if !s.taken { return .None }
+            n.failed = true
+            if m.fault == .Reissue { n.taken = false }
+        } else if a == "sweep" {
+            if s.failed && m.fault != .SkipStop { n.stopped = true }
+        } else if a == "reserve" {
             if s.pending == 0 { return .None }
             let ops = reserve(Config { table: "auth" }, Map.new(), "u", 1, "worker")
             let .ConditionCheck(check) = ops[0] else { return .None }
@@ -49,18 +57,39 @@ impl verify.Model<Boot, str> for Bootstrap {
         .Some(n)
     }
     fn check(_m: Self, s: Boot, mut broken: Vec<verify.FailureId>) {
-        if s.violation { broken.push(verify.FailureId.invariant("boot", .Custom("invalid enrollment"))) }
+        if s.violation || (s.failed && !s.taken) { broken.push(verify.FailureId.invariant("boot", .Custom("invalid enrollment"))) }
+    }
+}
+
+impl verify.Temporal<Boot, str, bool, bool> for Bootstrap {
+    fn law_bit(_m: Self, law: bool) -> u8 { if law { 1 } else { 0 } }
+    fn law(_m: Self, a: str) -> Option<bool> {
+        if a == "sweep" { .Some(true) } else { .None }
+    }
+    fn holds(_m: Self, failed: bool, s: Boot) -> bool {
+        if failed { s.failed } else { s.stopped }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.LeadsTo { trigger: true, response: false })
+        fair.push(.Weak { law: true })
     }
 }
 
 test "only the verified current worker may reserve one enrollment" {
-    let graph = verify.spec<Bootstrap, Boot, str>(Bootstrap {}).explore(.{ name: "boot", deadlock: false })
+    let spec = verify.spec<Bootstrap, Boot, str>(Bootstrap {})
+    let graph = spec.explore(.{ name: "boot" })
+    spec.liveness(graph, .{ name: "failed enrollment drains" })
+    let stuck = verify.spec<Bootstrap, Boot, str>(Bootstrap { fault: .SkipStop })
+    verify.assert_all_break([
+        verify.breaks("ignore reported failure", stuck.try_liveness(stuck.explore(.{ name: "boot" }),
+            .{ name: "ignored failure" }), kind: .Some(.Liveness)),
+    ])
     let race = false
     for i in 0..graph.states_len() {
         if graph.get_cloned(i) is .Some(s) { if s.taken && s.pending == 1 { race = true } }
     }
     assert race
-    for fault in [BootFault.Replace, .Revision, .Proof, .Generation] {
+    for fault in [BootFault.Replace, .Revision, .Proof, .Generation, .Reissue] {
         let bad = verify.spec<Bootstrap, Boot, str>(Bootstrap { fault })
         verify.assert_all_break([
             verify.breaks("omit enrollment fence", bad.try_explore(.{ name: "boot", deadlock: false }).verdict,

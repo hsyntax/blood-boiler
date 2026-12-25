@@ -15,9 +15,11 @@ test "take the proven public key from exactly one SSH authentication" {
 }
 
 test "only a canonical SSH client IPv4 can become an ingress rule" {
-    assert peer("192.0.2.1 12345 10.0.0.1 22") == .Some("192.0.2.1")
+    let .Some(conn) = peer("192.0.2.1 12345 10.0.0.1 22") else { assert false; return }
+    assert conn.ip == "192.0.2.1" && conn.destination == "10.0.0.1"
     for ip in ["192.0.02.1", "10.0.0.1/0", "::1", "-1.0.0.1", "10.0.0.256", "10.0.0", "10..0.1"] {
         assert peer("$ip 12345 10.0.0.1 22") is .None
+        assert peer("192.0.2.1 12345 $ip 22") is .None
     }
     assert peer("192.0.2.1") is .None
 }

@@ -106,14 +106,6 @@ priv fn firewall(group: str, now: u64, action: Ingress, address: str = "")
     }
 }
 
-priv fn remove_secret(id: str) needs { secretsmanager.Client } fails { aws.Error } {
-    if !id.is_empty() {
-        let _ = secretsmanager.Client.delete_secret(secretsmanager.DeleteSecretInput {
-            secret_id: id.clone(), force_delete_without_recovery: true,
-        })?
-    }
-}
-
 priv fn switch_network(cfg: Config, uid: str, user: Map<str, dynamodb.AttributeValue>, req: Request,
     stack: Option<Stack>, stopped: bool, now: u64) -> str
     needs { dynamodb.Client, secretsmanager.Client, ec2.Client, std.sys.Random } fails { Problem, aws.Error } {
@@ -129,24 +121,27 @@ priv fn switch_network(cfg: Config, uid: str, user: Map<str, dynamodb.AttributeV
     let old = text(user, "secret_id")
     let _ = next.remove("secret_id")
     let network = if req.action == "tailnet connect" { "tailnet" } else { "public" }
+    let ops: Vec<dynamodb.TransactWriteItem> = []
     if network == "tailnet" {
         require(valid_secret(req.secret), "Expected a Tailscale auth key")?
-        let suffix = random_id()?
+        let name = "${cfg.prefix}/tailnet/$uid/${random_id()?}"
+        // Persist the name before CreateSecret. A lost response leaves no ARN.
+        db_save(cfg, [queue_secret(cfg, name, now)])?
         let secret = secretsmanager.Client.create_secret(secretsmanager.CreateSecretInput {
-            name: "${cfg.prefix}/tailnet/$uid/$suffix", secret_string: req.secret.clone(),
+            name: name.clone(), secret_string: req.secret.clone(),
         })?
         next.insert("secret_id", .S(secret.arn.clone()))
+        ops.push(publish_secret(cfg, name))
     }
     next.insert("network", .S(network.clone()))
-    // Only a definite transaction rejection allows removal of the new key.
-    // A timeout may mean that the new key is already referenced by the user.
-    db_save(cfg, [db_put(cfg, "user/$uid", next, number(user, "rev"))]) catch {
-        Problem { message, conflict } => {
-            if conflict { remove_secret(text(next, "secret_id"))? }
-            fail Problem { message, conflict }
-        },
-        _ => ?
+    // A lost commit reply needs no compensation. Either the new name
+    // is still pending or the previous ARN was retired atomically.
+    if !old.is_empty() { ops.push(queue_secret(cfg, old, now)) }
+    ops.push(db_put(cfg, "user/$uid", next, number(user, "rev")))
+    db_save(cfg, ops)?
+    if !old.is_empty() {
+        let cleared: Option<()> = try delete_secret(cfg, old)
+        if cleared.is_none() { return "{\"state\":\"ok\",\"network\":\"$network\",\"cleanup_pending\":true}" }
     }
-    remove_secret(old)?
     "{\"state\":\"ok\",\"network\":\"$network\"}"
 }

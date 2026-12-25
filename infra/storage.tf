@@ -70,12 +70,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "builder" {
 }
 
 locals {
-  artifact_files = merge({ for filename in ["worker", "cache", "toolchain.tar.zst"] :
+  artifact_files = { for filename in ["worker", "cache", "toolchain.tar.zst"] :
     filename => "${var.dist}/${filename}"
-    }, var.hosted ? {
-    "enroll.py"  = "${path.module}/../hosted/worker/enroll.py"
-    "command.py" = "${path.module}/../hosted/worker/command.py"
-  } : {})
+  }
   artifacts = { for filename, path in local.artifact_files : filename => filesha256(path) }
 }
 

@@ -13,8 +13,10 @@ priv struct Request {
     priv offline: bool = false,
 }
 
-priv fn valid_id(s: str) -> bool {
-    if s.is_empty() || s.len() > 96 { return false }
+priv fn valid_id(s: str) -> bool { s.len() <= 96 && identifier_chars(s) }
+
+priv fn identifier_chars(s: str) -> bool {
+    if s.is_empty() { return false }
     for c in s.chars() {
         if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
     }
@@ -318,7 +320,25 @@ priv fn start() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Proc
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
+    provide { std.os.Libc, std.sys.Host } {
+        if std.sys.Env.arg(0) == .Some("ssh-command") {
+            provide { Mask, std.sys.ProcSys } { return ssh_session() }
+        }
+        if std.sys.Env.arg(0) == .Some("enroll") {
+            if std.os.current_euid() != .Some(0u32) { return 1u8 }
+            let region_name = std.sys.Env.var("AWS_REGION") ?? return 1u8
+            let name = std.sys.Env.var("BLOOD_ENROLLMENT_FUNCTION") ?? return 1u8
+            let bucket = std.sys.Env.var("BLOOD_CACHE_BUCKET") ?? return 1u8
+            let cfg = aws.Config.default_for_region(region_name) ?? return 1u8
+            cfg.timeout_ms = 60000
+            cfg.max_attempts = 1
+            provide { aws.curl.Raw, aws.runtime.Settings.Fixed(cfg, std.sys.EnvMap.empty()), aws.curl.Backend,
+                    sts.Live(), s3.Live(), lambda.Live() } {
+                // Never include AWS errors, secrets, or subprocess output in logs.
+                enroll_worker(bucket, name) ?? return 1u8
+                return 0u8
+            }
+        }
         start() catch {
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("worker: $path: ${kind.message()}"); 1u8 },
         }

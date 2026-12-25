@@ -1,0 +1,54 @@
+namespace gateway;
+
+priv const SOCKET_PATH: str = "/run/boiler-api.sock"
+priv const REQUEST_LIMIT: u64 = 8192
+priv const RESPONSE_LIMIT: u64 = 65536
+
+/// Only the private socket carries the gateway's local address. The bridge
+/// checks it against the Tailscale interface before adding any trust claim.
+@derive(std.Json)
+priv struct SocketRequest {
+    priv destination: str,
+    priv request: Request,
+}
+
+/// The systemd service reads one request through EOF, then sends one reply.
+/// Bound the entire exchange, including partial reads, by a single deadline.
+priv fn exchange(fd: std.os.Fd, encoded: str, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if encoded.len() > REQUEST_LIMIT { fail Problem { message: "gateway request too large" } }
+    std.sys.Net.send(fd, encoded)?
+    std.sys.Net.shutdown_write(fd)?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let response = std.bytes.Bytes.new()
+    while response.len() < RESPONSE_LIMIT {
+        let now = std.sys.Clock.now()
+        if now >= deadline || std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? == 0 {
+            fail Problem { message: "gateway service timed out" }
+        }
+        let remaining = RESPONSE_LIMIT - response.len()
+        if std.sys.Net.recv_upto(fd, mut response, remaining)? == 0 {
+            return response.to_str() ?? fail Problem { message: "malformed gateway response" }
+        }
+    }
+    fail Problem { message: "gateway response too large" }
+}
+
+priv fn invoke(connection: Connection, move request: Request) -> Response
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let message = SocketRequest { destination: connection.destination.clone(), request: move request }
+    defer std.text.zeroize(mut message.request.secret)
+    defer std.text.zeroize(mut message.request.code)
+    message.request.ip = connection.ip.clone()
+    let encoded = std.json.encode(message)
+    defer std.text.zeroize(mut encoded)
+    // A full accept queue must fail promptly without blocking connect().
+    let fd = std.os.unix_connect_nonblocking(SOCKET_PATH) ?? fail Problem { message: "gateway service unavailable" }
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let raw = exchange(fd, encoded, std.sys.Clock.now() + 98_000_000_000)?.trim()
+    let body = std.json.decode<Reply>(raw) ?? fail Problem { message: "malformed gateway response" }
+    Response { body, raw }
+}

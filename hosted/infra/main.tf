@@ -110,6 +110,27 @@ resource "aws_dynamodb_table" "auth" {
     name = "id"
     type = "S"
   }
+  # Only pending or retired secrets are indexed. These records have no TTL.
+  attribute {
+    name = "cleanup"
+    type = "S"
+  }
+  attribute {
+    name = "due"
+    type = "N"
+  }
+  global_secondary_index {
+    name            = "cleanup"
+    projection_type = "KEYS_ONLY"
+    key_schema {
+      attribute_name = "cleanup"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "due"
+      key_type       = "RANGE"
+    }
+  }
   ttl {
     attribute_name = "expires"
     enabled        = true
@@ -174,6 +195,7 @@ resource "aws_iam_role_policy" "api" {
     Statement = [
       { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = [for key in ["api", "sweep"] : "${aws_cloudwatch_log_group.logs[key].arn}:*"] },
       { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"], Resource = aws_dynamodb_table.auth.arn },
+      { Effect = "Allow", Action = "dynamodb:Query", Resource = "${aws_dynamodb_table.auth.arn}/index/cleanup" },
       { Effect = "Allow", Action = "kms:GenerateMac", Resource = aws_kms_key.verification.arn },
       { Effect = "Allow", Action = "ses:SendEmail", Resource = "arn:aws:ses:${var.region}:${local.account}:identity/*", Condition = { StringEquals = { "ses:FromAddress" = var.from_email } } },
       { Effect = "Allow", Action = ["secretsmanager:GetSecretValue", "secretsmanager:CreateSecret", "secretsmanager:DeleteSecret"], Resource = "${local.secrets}/tailnet/*" },
@@ -263,4 +285,24 @@ resource "aws_cloudwatch_event_target" "minute" {
   input      = jsonencode({ project = each.key })
   arn        = aws_lambda_function.sweep.arn
   depends_on = [aws_lambda_permission.sweep]
+}
+
+# An account can rotate or disconnect before its first worker allocation.
+resource "aws_cloudwatch_event_rule" "cleanup" {
+  name                = "${var.name}_secret_cleanup"
+  schedule_expression = "rate(1 minute)"
+}
+
+resource "aws_lambda_permission" "cleanup" {
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.sweep.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.cleanup.arn
+}
+
+resource "aws_cloudwatch_event_target" "cleanup" {
+  rule       = aws_cloudwatch_event_rule.cleanup.name
+  input      = jsonencode({ action = "secrets" })
+  arn        = aws_lambda_function.sweep.arn
+  depends_on = [aws_lambda_permission.cleanup]
 }

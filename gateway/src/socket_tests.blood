@@ -1,0 +1,34 @@
+namespace gateway;
+
+test "socket requests close the write side and collect the entire reply" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair_nonblocking()?
+        defer { let _ = try std.sys.Net.close(move client) }
+        defer { let _ = try std.sys.Net.close(move server) }
+        std.sys.Net.send(server, "re")?
+        std.sys.Net.send(server, "ply")?
+        std.sys.Net.shutdown_write(server)?
+        assert exchange(client, "request", std.sys.Clock.now() + 1_000_000_000)? == "reply"
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(server, mut bytes, REQUEST_LIMIT)? == 7
+        assert std.sys.Net.recv_upto(server, mut bytes, REQUEST_LIMIT)? == 0
+        assert bytes.to_str()? == "request"
+    }
+}
+
+test "oversized requests never reach the bridge and an unanswered request times out" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair_nonblocking()?
+        defer { let _ = try std.sys.Net.close(move client) }
+        defer { let _ = try std.sys.Net.close(move server) }
+        let large = ""
+        for _ in 0..=REQUEST_LIMIT { large.push("x") }
+        let too_large: Option<str> = try exchange(client, large, std.sys.Clock.now() + 1_000_000_000)
+        assert too_large.is_none()
+        let timed_out: Option<str> = try exchange(client, "request", std.sys.Clock.now() + 1_000_000)
+        assert timed_out.is_none()
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(server, mut bytes, REQUEST_LIMIT)? == 7
+        assert bytes.to_str()? == "request"
+    }
+}

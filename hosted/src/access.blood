@@ -59,11 +59,13 @@ priv fn enroll(cfg: Config, pool: Map<str, Stack>, project: str, req: Request, n
     let verified = status.instance == id && proof(stack, id)? == req.key
     require(can_enroll(flag(user, "active"), status.state == "starting", status.instance == id,
         verified, !req.failed && !record.is_empty()), denied)?
-    if req.failed {
-        require(mode is .Tailnet && text(record, "account") == uid && text(record, "network") == network, denied)?
-        record.insert("failed", .Bool(true))
-        db_save(cfg, [db_put(cfg, name, record, number(record, "rev"))])?
-        return r#"{"state":"ok"}"#
+    if req.failed && !record.is_empty() {
+        require(text(record, "account") == uid && text(record, "network") == network, denied)?
+        if !flag(record, "failed") {
+            record.insert("failed", .Bool(true))
+            db_save(cfg, [db_put(cfg, name, record, number(record, "rev"))])?
+        }
+        return state_reply("ok")
     }
     let ip = public_ip(stack, id)?
     // The initial read does not reserve enrollment. Only the create-only
@@ -71,7 +73,17 @@ priv fn enroll(cfg: Config, pool: Map<str, Stack>, project: str, req: Request, n
     record.insert("account", .S(uid.clone()))
     record.insert("network", .S(network.clone()))
     record.insert("expires", .N("${now + 86400}"))
+    // A worker that lost its reply may report failure even if its first
+    // request never arrived. Fence any delayed request for that instance.
+    if req.failed { record.insert("failed", .Bool(true)) }
     db_save(cfg, reserve(cfg, record, uid, number(user, "rev"), id))?
+    if req.failed { return state_reply("ok") }
+    // Only the successful claimant may mark a signer or secret-read
+    // failure. Never reset the single-use grant, even on an uncertain reply.
+    errdefer {
+        record.insert("failed", .Bool(true))
+        let _: Option<()> = try db_save(cfg, [db_put(cfg, name, record, 1)])
+    }
     let signed = sign(cfg, "host", id, req.key)?
     let reply = Enrollment { instance: id.clone(), network, certificate: signed.certificate.clone(),
         user_ca: signed.user_ca.clone() }

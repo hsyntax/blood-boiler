@@ -39,6 +39,8 @@ run "single_builder" {
   command = apply
   assert {
     condition = (
+      length(aws_iam_policy.client) == 1 &&
+      output.client_policy_arn == aws_iam_policy.client[0].arn &&
       aws_subnet.builder.availability_zone == "us-east-1b" &&
       aws_lambda_function.controller.reserved_concurrent_executions == 1 &&
       aws_lambda_function.controller.environment[0].variables["BLOOD_IDLE_SECONDS"] == "600" &&
@@ -76,8 +78,8 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "--default-toolchain none --profile minimal") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sccache.tar.gz' | sha256sum -c -") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "/srv/blood/cache/registry /srv/blood/cargo/registry") &&
-      strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_S3_KEY_PREFIX=") &&
-      strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_SERVER_UDS=") &&
+      strcontains(one([for f in yamldecode(local.bootstrap).write_files : f.content if f.path == "/usr/local/bin/boiler-sccache"]), "SCCACHE_S3_KEY_PREFIX=") &&
+      strcontains(one([for f in yamldecode(local.bootstrap).write_files : f.content if f.path == "/usr/local/bin/boiler-sccache"]), "SCCACHE_SERVER_UDS=") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sha256sum /usr/bin/clang /usr/bin/ld.lld") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "BLOOD_CACHE_SCOPE=")
     )
@@ -203,10 +205,13 @@ run "hosted_worker" {
       !strcontains(local.bootstrap, "tskey-") &&
       length(local.bootstrap) < 16384 &&
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "mask --now ssh.socket ssh.service") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "python3-boto3 openssh-server") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "artifacts/${local.artifacts["enroll.py"]}/enroll.py") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "install -m 0755 command.py /usr/local/bin/boiler-command") &&
-      strcontains(local.bootstrap, "ExecStart=/usr/local/sbin/boiler-enroll") &&
+      length(aws_iam_policy.client) == 0 &&
+      !strcontains(local.bootstrap, "python3-boto3") &&
+      !strcontains(local.bootstrap, "Requires=tailscaled.service") &&
+      !strcontains(yamldecode(local.bootstrap).runcmd[0], "tailscale") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "openssh-server") &&
+      strcontains(local.bootstrap, "ExecStart=/usr/local/bin/blood-worker enroll") &&
+      strcontains(local.bootstrap, "RuntimeDirectoryMode=0700") &&
       strcontains(local.bootstrap, "BLOOD_ENROLLMENT_FUNCTION=boiler-enroll:tenant-001") &&
       strcontains(local.bootstrap, "ExecStop=-/usr/bin/tailscale logout") &&
       strcontains(local.bootstrap, "BLOOD_CONTROLLER=tenant-001:report") &&

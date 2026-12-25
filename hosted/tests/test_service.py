@@ -84,6 +84,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         t = self.server.test
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if self.path == "/2018-06-01/runtime/invocation/req/error":
+            t.assertIsNone(self.headers.get("Authorization"))
+            t.assertEqual(json.loads(body)["errorType"], "SweepError")
+            self.server.result = dict(state="error", message="Sweep failed")
+            return self.reply({}, 202)
         if self.path == "/2018-06-01/runtime/invocation/req/response":
             t.assertIsNone(self.headers.get("Authorization"))
             self.server.result = json.loads(body)
@@ -99,6 +104,8 @@ class Handler(BaseHTTPRequestHandler):
                 mac = hashlib.sha256(base64.b64decode(data["Message"])).digest()
                 return self.reply(dict(Mac=base64.b64encode(mac).decode(), KeyId=data["KeyId"],
                                        MacAlgorithm=data["MacAlgorithm"]))
+            if target.startswith("secretsmanager.") and hasattr(t, "secrets_request"):
+                return t.secrets_request(self, target, data)
             if target == "secretsmanager.CreateSecret":
                 t.assertTrue(data["Name"].startswith("boiler/tailnet/"))
                 t.vault = dict(ARN="arn:aws:secretsmanager:us-east-1:123456789012:secret:" + data["Name"],
@@ -128,6 +135,8 @@ class Handler(BaseHTTPRequestHandler):
         if name == "boiler-sign":
             t.assertEqual(data["instance"], INSTANCE)
             t.issued.append(data)
+            if t.fail_sign:
+                return self.reply({}, **{"X-Amz-Function-Error": "Unhandled"})
             if data["type"] == "user" and t.before_sign:
                 t.before_sign()
             return self.reply(issue(data, t.user_ca, t.host_ca, int(time.time())))
@@ -193,7 +202,7 @@ class Transport(unittest.TestCase):
 
 
 @unittest.skipUnless(ENDPOINT, "Run hosted/test.sh with DynamoDB Local")
-class Integration(unittest.TestCase):
+class LambdaFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", ENDPOINT):
@@ -205,7 +214,10 @@ class Integration(unittest.TestCase):
         name = "boiler" + secrets.token_hex(8)
         self.db.create_table(TableName=name, BillingMode="PAY_PER_REQUEST",
             KeySchema=[dict(AttributeName="id", KeyType="HASH")],
-            AttributeDefinitions=[dict(AttributeName="id", AttributeType="S")])
+            AttributeDefinitions=[dict(AttributeName=k, AttributeType=v)
+                                  for k, v in [("id", "S"), ("cleanup", "S"), ("due", "N")]],
+            GlobalSecondaryIndexes=[dict(IndexName="cleanup", Projection=dict(ProjectionType="KEYS_ONLY"),
+                KeySchema=[dict(AttributeName="cleanup", KeyType="HASH"), dict(AttributeName="due", KeyType="RANGE")])])
         self.addCleanup(self.db.delete_table, TableName=name)
         self.table = name
         self.pool = {p: dict(project=p, controller=p, group="sg-" + p, region="us-east-1",
@@ -219,7 +231,7 @@ class Integration(unittest.TestCase):
         self.price, self.quota = 3600, 36000
         self.reads = 0
         self.secret = self.before_sign = None
-        self.throttle = self.drop_acquire = False
+        self.throttle = self.drop_acquire = self.fail_sign = False
         self.proof = public()
         self.mismatch = None
 
@@ -263,6 +275,26 @@ class Integration(unittest.TestCase):
         self.assertEqual(result["key"], fingerprint(key))
         return result
 
+    def start_worker(self, private=False):
+        key = public()
+        self.login(key)
+        if private:
+            self.call(key, "tailnet connect", secret=TAILNET_KEY)
+        self.call(key, "provision")
+        self.status = dict(state="starting", instance=INSTANCE, born=int(time.time()))
+        return key
+
+    def enroll(self, **args):
+        return self.invoke(dict(instance=INSTANCE, key=self.proof, **args), "api:aaa")
+
+    def ready(self):
+        key = self.start_worker()
+        self.enroll()
+        self.status.update(state="ready", host=PUBLIC)
+        return key
+
+
+class Integration(LambdaFixture):
     def test_replay_expiry_key_binding_and_attempts(self):
         key = public()
         ticket = self.start(key)
@@ -375,23 +407,96 @@ class Integration(unittest.TestCase):
             self.call(a, "provision")
         self.assertEqual(self.calls[-1], ("aaa", "stop"))
 
-    def start_worker(self, private=False):
+    def test_auth_and_revocation_survive_broken_registry(self):
+        self.db.delete_item(TableName=self.table, Key={"id": {"S": "pool"}})
+        owner, agent = public(), public()
+        self.login(owner)
+        self.login(agent)
+        self.call(owner, "keys revoke", target=fingerprint(agent))
+        self.assertEqual(self.call(agent, "whoami")["state"], "revoked")
+        self.assertEqual(self.call(owner, "tailnet status")["network"], "public")
+        self.assertEqual(self.call(owner, "status")["state"], "terminated")
+        with self.assertRaisesRegex(Denied, "Invalid worker registry"):
+            self.call(owner, "provision")
+
+    def test_invalid_first_provision_never_claims_a_stack(self):
         key = public()
-        self.login(key)
-        if private:
-            self.call(key, "tailnet connect", secret=TAILNET_KEY)
-        self.call(key, "provision")
-        self.status = dict(state="starting", instance=INSTANCE, born=int(time.time()))
-        return key
+        uid = self.login(key)["account"]
+        for source in ("100.64.0.10", "10.1.2.3"):
+            with self.assertRaisesRegex(Denied, "public IPv4"):
+                self.invoke(dict(key=key, ip=source, action="provision"))
+        self.db.put_item(TableName=self.table, Item={
+            "id": {"S": "usage/" + uid}, "seconds": {"N": str(self.quota)},
+            "microdollar_seconds": {"N": "0"}, "rev": {"N": "1"}, "until": {"N": "0"}})
+        with self.assertRaisesRegex(Denied, "quota exhausted"):
+            self.call(key, "provision")
+        self.assertFalse(self.calls)
+        for name in self.pool:
+            self.assertNotIn("Item", self.db.get_item(TableName=self.table, Key={"id": {"S": "tenant/" + name}}))
+        account = self.db.get_item(TableName=self.table, Key={"id": {"S": "user/" + uid}})["Item"]
+        self.assertNotIn("project", account)
 
-    def enroll(self, **args):
-        return self.invoke(dict(instance=INSTANCE, key=self.proof, **args), "api:aaa")
+    def test_stop_and_quota_drain_despite_firewall_failure(self):
+        key = self.ready()
+        self.rules["0.0.0.0/0"] = int(time.time()) + 900
+        with self.assertRaisesRegex(Denied, "Unexpected worker ingress"):
+            self.call(key, "stop")
+        self.assertEqual(self.calls[-1], ("aaa", "stop"))
+        self.calls.clear()
+        self.status["born"] -= 60
+        self.quota = 30
+        with self.assertRaisesRegex(Denied, "Sweep failed"):
+            self.invoke({"project": "aaa"}, "sweep")
+        self.assertEqual(self.calls[-1], ("aaa", "stop"))
+        # Once the malformed rule is repaired, sweep closes even unexpired grants.
+        self.rules = {IP + "/32": int(time.time()) + 900}
+        self.status["state"] = "draining"
+        self.quota = 0
+        self.invoke({"project": "aaa"}, "sweep")
+        self.assertFalse(self.rules)
 
-    def ready(self):
+    def test_stop_survives_damaged_meter(self):
+        key = self.ready()
+        uid = self.call(key, "whoami")["account"]
+        self.db.put_item(TableName=self.table, Item={"id": {"S": "usage/" + uid}, "rev": {"N": "1"}})
+        with self.assertRaisesRegex(Denied, "Invalid metering record"):
+            self.call(key, "stop")
+        self.assertEqual(self.calls[-1], ("aaa", "stop"))
+
+    def test_failed_signing_consumes_grant_and_sweep_stops_worker(self):
+        self.start_worker()
+        self.fail_sign = True
+        with self.assertRaises(Denied):
+            self.enroll()
+        self.fail_sign = False
+        with self.assertRaises(Denied):
+            self.enroll()
+        self.assertEqual(len(self.issued), 1)
+        self.invoke({"project": "aaa"}, "sweep")
+        self.assertEqual(self.calls[-1], ("aaa", "stop"))
+
+    def test_worker_reports_lost_enrollment_reply(self):
         key = self.start_worker()
-        self.enroll()
-        self.status.update(state="ready", host=PUBLIC)
-        return key
+        self.enroll()  # Reply lost after the transaction.
+        with self.assertRaises(Denied):
+            self.invoke(dict(instance=INSTANCE, key=public(), failed=True), "api:aaa")
+        for _ in range(2):
+            self.assertEqual(self.enroll(failed=True)["state"], "ok")
+        with self.assertRaises(Denied):
+            self.enroll()
+        self.assertEqual(self.call(key, "provision")["state"], "draining")
+        self.assertEqual(self.calls[-1], ("aaa", "stop"))
+        self.assertFalse(self.writes)
+
+    def test_worker_failure_fences_delayed_enrollment(self):
+        self.start_worker(private=True)
+        self.enroll(failed=True)
+        with self.assertRaises(Denied):
+            self.enroll()
+        self.invoke({"project": "aaa"}, "sweep")
+        self.assertEqual(self.calls[-1], ("aaa", "stop"))
+        self.assertEqual(self.reads, 0)
+        self.assertFalse(self.issued)
 
     def test_controller_throttling(self):
         key = self.start_worker()

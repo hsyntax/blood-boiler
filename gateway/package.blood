@@ -2,6 +2,8 @@ Package {
     name: "gateway"
     src: "src"
     entry: "gateway.main"
+    // std.os.unix_connect_nonblocking needs Libc. No application FFI symbols.
+    ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "aws", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/core" } },
         Dep { name: "lambda", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/lambda" } },

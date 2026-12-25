@@ -85,7 +85,7 @@ output "cache_bucket" {
 }
 
 output "client_policy_arn" {
-  value = aws_iam_policy.client.arn
+  value = one(aws_iam_policy.client[*].arn)
 }
 
 # Worker credentials may only submit reports. The Runtime API provides the

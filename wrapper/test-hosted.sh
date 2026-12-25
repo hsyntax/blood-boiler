@@ -12,14 +12,20 @@ trap cleanup EXIT
 export BLOOD_REAL=${BLOOD_REAL:-$HOME/.blood/bin/blood} CARGO_REAL=${CARGO_REAL:-$HOME/.cargo/bin/cargo}
 export BOILER_REMOTE=never
 mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin"
-(cd worker && "$BLOOD_REAL" build --dev worker.main -o "$sandbox/worker")
+# Relocate only the compiled-in paths for this unprivileged fixture. The
+# production forced command must ignore all SSH-provided overrides.
+mkdir "$sandbox/fixture"
+cp -R worker/{package.blood,package.lock,workspace.blood,src} "$sandbox/fixture/"
+sed -i -e "s|/usr/local/bin/blood-worker|$sandbox/worker|g" \
+       -e "s|/srv/blood|$sandbox/server|g" -e "s|/home/builder|$HOME|g" "$sandbox/fixture/src/ssh.blood"
+sed -i -e "s|/srv/blood|$sandbox/server|g" -e "s|/opt/blood/bin/blood|$BLOOD_REAL|g" "$sandbox/fixture/src/"{main,packages}.blood
+(cd "$sandbox/fixture" && "$BLOOD_REAL" pkg fetch && "$BLOOD_REAL" build --dev worker.main -o "$sandbox/worker")
 (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/blood")
 cp "$sandbox/bin/"{blood,cargo}
 for proxy in cargo rustup rustc rustdoc; do
     ln -s "$(dirname "$CARGO_REAL")/$proxy" "$sandbox/server/cargo/bin/$proxy"
 done
 
-cp hosted/worker/command.py "$sandbox/"
 cd "$sandbox"
 for key in identity user_ca host host_ca; do ssh-keygen -q -N '' -t ed25519 -f "$key"; done
 instance=i-0123456789abcdef0
@@ -32,29 +38,11 @@ jq -n --arg instance "$instance" --arg cert "$(cat client.crt)" --arg ca "$(cat 
     '{state:"ready", host:"100.64.1.2", instance:$instance, certificate:$cert, host_ca:$ca, network:"tailnet"}' > good.json
 
 cat > serve <<'SCRIPT'
-#!/usr/bin/python3 -I
-import os
-from pathlib import Path
-import runpy
-
-root = Path(__file__).parent
-worker = str(root / "worker")
-server = str(root / "server")
-os.environ["BLOOD_BOILER_ROOT"] = server
-line = os.environ.get("SSH_ORIGINAL_COMMAND", "")
-with (root / "commands").open("a") as log:
-    print(line, file=log)
-# Validate the actual command with the production allowlist, substituting
-# only filesystem locations for this unprivileged loopback.
-parse = runpy.run_path(str(root / "command.py"))["command"]
-try:
-    argv, settings = parse(line.replace(worker, "/usr/local/bin/blood-worker").replace(server, "/srv/blood"))
-except ValueError:
-    raise SystemExit("Unsupported Boiler operation")
-def local(s):
-    return s.replace("/usr/local/bin/blood-worker", worker).replace("/srv/blood", server)
-argv = list(map(local, argv))
-os.execve(argv[0], argv, dict(os.environ, **{k: local(v) for k,v in settings.items()}))
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+printf '%s\n' "$SSH_ORIGINAL_COMMAND" >> commands
+exec ./worker ssh-command
 SCRIPT
 chmod +x serve
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
@@ -73,7 +61,6 @@ AuthenticationMethods publickey
 PubkeyAcceptedAlgorithms ssh-ed25519-cert-v01@openssh.com
 DisableForwarding yes
 PermitUserRC no
-SetEnv BLOOD_REAL=$BLOOD_REAL
 ForceCommand $sandbox/serve
 CONFIG
 /usr/sbin/sshd -D -e -f "$sandbox/sshd_config" >daemon.log 2>&1 &

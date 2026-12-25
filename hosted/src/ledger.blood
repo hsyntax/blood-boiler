@@ -158,7 +158,6 @@ priv fn meter(cfg: Config, uid: str, status: Status, now: u64) -> Usage
             charge.insert("end", dynamodb.AttributeValue.n_u64(now))
             charge.insert("hourly", dynamodb.AttributeValue.n_u64(cfg.rate))
             let usage: Map<str, dynamodb.AttributeValue> = Map.new()
-            usage.insert("instance", .S(status.instance.clone()))
             usage.insert("until", dynamodb.AttributeValue.n_u64(next.until))
             usage.insert("seconds", dynamodb.AttributeValue.n_u64(next.seconds))
             usage.insert("microdollar_seconds", dynamodb.AttributeValue.n_u64(next.amount))

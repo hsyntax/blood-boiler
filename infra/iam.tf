@@ -191,7 +191,14 @@ locals {
   })
 }
 
+# Hosted lifecycle access goes through the gateway's admission checks.
+moved {
+  from = aws_iam_policy.client
+  to   = aws_iam_policy.client[0]
+}
+
 resource "aws_iam_policy" "client" {
+  count  = var.hosted ? 0 : 1
   name   = "${var.name}-invoke"
   policy = local.invoke_policy
 }

@@ -1,0 +1,97 @@
+namespace worker;
+
+priv const SSH_WORKER: str = "/usr/local/bin/blood-worker"
+priv const SSH_ROOT: str = "/srv/blood"
+
+priv extern service Mask {
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+priv fn hex_id(value: str, length: u64) -> bool {
+    if value.len() != length { return false }
+    for c in value.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn ssh_worker_args(args: Vec<str>) -> bool {
+    if args.len() < 4 || args[0] != SSH_WORKER || !hex_id(args[2], 64) || !hex_id(args[3], 32) { return false }
+    match args[1] {
+        "reserve" => args.len() == 4 || args.len() == 5 && args[4] == "cargo",
+        "release" | "renew" | "run" | "cancel" => args.len() == 4,
+        "rust" => {
+            if !(args.len() == 5 || args.len() == 6 && args[5] == "clippy") || !rust_toolchain(args[4]) { return false }
+            if args[4].contains(".") {
+                for part in args[4].split(".") { if part.len() > 4 { return false } }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// Match each rsync server mode to its exact destination. No shell quoting,
+// arbitrary flags or directory components from the client are accepted.
+priv fn ssh_transfer(line: str) -> bool {
+    let parts = line.split(" . ")
+    if parts.len() != 2 || !parts[1].starts_with("$SSH_ROOT/") { return false }
+    let target = parts[1]
+    let path = target[SSH_ROOT.len() + 1..].clone().split("/")
+    if path.len() < 3 { return false }
+    let ws = path[0] == "workspaces" && hex_id(path[1], 64)
+    let job = path[0] == "jobs" && hex_id(path[1], 32)
+    match parts[0] {
+        "rsync --server -ltprce.iLsfxCIvu --delete-excluded --safe-links" |
+        "rsync --server -lprce.iLsfxCIvu --delete-excluded --safe-links" |
+        "rsync --server -ltprce.LsfxCIvu --delete-excluded --safe-links" |
+        "rsync --server -lprce.LsfxCIvu --delete-excluded --safe-links" =>
+            ws && path.len() == 4 && path[2] == "src" && path[3].is_empty(),
+        "rsync --server -tpce.LsfxCIvu" => ws && path.len() == 3 && path[2] == "seed",
+        "rsync --server -e.LsfxCIvu" => job && path.len() == 3 && path[2] == "request.json",
+        "rsync --server --sender -tpIe.LsfxCIvu" => job && path.len() == 4 && path[2] == "out" && path[3] == "artifact",
+        "rsync --server --sender -tpe.LsfxCIvu" => ws && path.len() == 5 && path[2] == "target" &&
+            identifier_chars(path[3]) && !path[4].starts_with(".") && identifier_chars(path[4].replace(".", "_")),
+        _ => false,
+    }
+}
+
+priv struct SshCommand {
+    priv argv: Vec<str>,
+    priv env: std.sys.EnvMap,
+}
+
+priv fn ssh_command(line: str) -> Option<SshCommand> {
+    if line.is_empty() || line.len() > 1024 { return .None }
+    for c in line.chars() { if c < ' ' || c > '~' { return .None } }
+    let args = line.split(" ")
+    let env = std.sys.EnvMap.from([("HOME", "/home/builder"), ("USER", "builder"), ("LOGNAME", "builder"),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"), ("LANG", "C.UTF-8")]) ?? return .None
+    if args[0] == "rsync" {
+        if !ssh_transfer(line) { return .None }
+        args[0] = "/usr/bin/rsync"
+    } else {
+        if args[0] == "env" {
+            if args.len() != 8 || args[2] != "BLOOD_STD_STORE=0" || args[3] != "BLOOD_TOOLCHAIN_ACTIVE=1" ||
+                args[5] != "run" { return .None }
+            let seed = "$SSH_ROOT/workspaces/${args[6]}/seed"
+            if args[1] != "BLOOD_REAL=$seed" { return .None }
+            env = env.set("BLOOD_REAL", seed) ?? return .None
+            env = env.set("BLOOD_STD_STORE", "0") ?? return .None
+            env = env.set("BLOOD_TOOLCHAIN_ACTIVE", "1") ?? return .None
+            args = args.slice(4, 8)
+        }
+        if !ssh_worker_args(args) { return .None }
+    }
+    .Some(SshCommand { argv: args, env })
+}
+
+priv fn ssh_session() -> u8 needs { std.sys.Env, std.sys.Stdio, Mask, std.sys.ProcSys } {
+    let .Some(cmd) = ssh_command(std.sys.Env.var("SSH_ORIGINAL_COMMAND") ?? "") else {
+        std.sys.Stdio.eprintln("Unsupported Boiler operation")
+        return 1
+    }
+    let _ = Mask.umask(0o077u32)
+    std.sys.exec_replace(cmd.argv[0], cmd.argv, cmd.env) ?? return 126u8
+    126
+}

@@ -25,22 +25,27 @@ priv fn gateway_target(alias: str) -> Target needs { std.sys.Env } fails { Probl
 /// Keep both remote peer names and SSH configuration single-valued. In
 /// particular a failed tailnet login must never select a public endpoint.
 priv fn worker_address(host: str, network: str) -> bool {
-    let octets = host.split(".")
-    if octets.len() != 4 { return false }
-    for part in octets {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    let octets: Vec<u64> = []
+    for part in parts {
         let n = std.num.parse_u64(part) ?? return false
         if n > 255 || "$n" != part { return false }
+        octets.push(n)
     }
-    let a = std.num.parse_u64(octets[0]) ?? return false
-    let b = std.num.parse_u64(octets[1]) ?? return false
+    let a = octets[0]
+    let b = octets[1]
+    let c = octets[2]
     let tailnet = a == 100 && b >= 64 && b <= 127
     if network == "tailnet" { return tailnet }
     network == "public" && !tailnet && a > 0 && a < 224 && a != 10 && a != 127 &&
-        !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) && !(a == 192 && b == 168)
+        !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) &&
+        !(a == 192 && (b == 168 || b == 0 && (c == 0 || c == 2) || b == 88 && c == 99)) &&
+        !(a == 198 && (b == 18 || b == 19 || b == 51 && c == 100)) && !(a == 203 && b == 0 && c == 113)
 }
 
 priv fn worker_alias(id: str) -> bool {
-    if !id.starts_with("i-") || (id.len() != 19 && id.len() != 10) { return false }
+    if !id.starts_with("i-") || id.len() != 19 { return false }
     for c in id[2..id.len()].chars() {
         if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
     }

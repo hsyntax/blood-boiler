@@ -18,6 +18,29 @@ users:
     lock_passwd: true
     shell: /bin/bash
 write_files:
+  - path: /usr/local/sbin/boiler-tailnet-repo
+    permissions: '0700'
+    content: |
+      #!/bin/sh
+      set -eu
+      cd /root
+      curl -fsSL --retry 4 https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o tailscale.gpg
+      echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
+      install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
+      echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
+%{~ if hosted }
+      apt-get -o Acquire::Retries=4 update
+      DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install tailscale
+  - path: /etc/systemd/system/boiler-sshd.service
+    content: |
+      [Unit]
+      After=network-online.target
+      [Service]
+      RuntimeDirectory=sshd
+      RuntimeDirectoryMode=0755
+      ExecStart=/usr/sbin/sshd -D -e -f /etc/boiler/sshd_config
+      Restart=on-failure
+%{~ endif }
   - path: /usr/local/bin/boiler-sccache
     permissions: '0755'
     content: |
@@ -60,7 +83,7 @@ write_files:
     content: |
       [Unit]
       Description=Blood build worker
-      After=network-online.target tailscaled.service
+      After=network-online.target${hosted ? "" : " tailscaled.service"}
       Wants=network-online.target
       Requires=blood-tailnet.service
       RequiresMountsFor=/srv/blood
@@ -86,8 +109,10 @@ write_files:
       [Unit]
       Description=${hosted ? "Enroll the ephemeral Blood Boiler" : "Join the ephemeral Blood Boiler to the tailnet"}
       Wants=network-online.target
-      After=network-online.target tailscaled.service
+      After=network-online.target${hosted ? "" : " tailscaled.service"}
+%{~ if !hosted }
       Requires=tailscaled.service
+%{~ endif }
       Before=blood-worker.service
 
       [Service]
@@ -95,10 +120,13 @@ write_files:
       RemainAfterExit=yes
       Environment=AWS_REGION=${region}
 %{~ if hosted }
-      Environment=BLOOD_CONTROLLER=${controller}
       Environment=BLOOD_ENROLLMENT_FUNCTION=${enrollment}
       Environment=BLOOD_CACHE_BUCKET=${bucket}
-      ExecStart=/usr/local/sbin/boiler-enroll
+      RuntimeDirectory=boiler-enroll
+      RuntimeDirectoryMode=0700
+      UMask=0077
+      LimitCORE=0
+      ExecStart=/usr/local/bin/blood-worker enroll
       ExecStop=-/usr/bin/tailscale logout
       TimeoutStartSec=5min
 %{~ else }
@@ -130,12 +158,11 @@ runcmd:
     chown builder:builder /srv/blood
     chmod 0700 /srv/blood
 
-    curl -fsSL --retry 4 https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o tailscale.gpg
-    echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
-    install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
-    echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
+%{~ if !hosted }
+    /usr/local/sbin/boiler-tailnet-repo
+%{~ endif }
     apt-get -o Acquire::Retries=4 update
-    apt-get -y --no-install-recommends install dbus-user-session ${hosted ? "python3-boto3 openssh-server " : ""}tailscale rsync tar zstd unzip \
+    apt-get -y --no-install-recommends install dbus-user-session ${hosted ? "openssh-server" : "tailscale"} rsync tar zstd unzip \
       clang lld build-essential git libcurl4-openssl-dev pkg-config libssl-dev btop jq ripgrep
     # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
     curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
@@ -172,8 +199,7 @@ runcmd:
     echo '${digests[file]}  ${file}' | sha256sum -c -
 %{ endfor }
 %{~ if hosted }
-    install -m 0700 enroll.py /usr/local/sbin/boiler-enroll
-    install -m 0755 command.py /usr/local/bin/boiler-command
+    install -d -m 0755 /etc/boiler
 %{~ endif }
     install -m 0755 worker /usr/local/bin/blood-worker
     install -m 0755 cache /usr/local/bin/blood-cache
@@ -194,7 +220,9 @@ runcmd:
     memory_mib=${profile.memory_mib}
 %{ endif }
     echo "${profile.slots} ${profile.cpus} $memory_mib" > /srv/blood/use-systemd
+%{~ if !hosted }
     systemctl enable --now tailscaled.service
+%{~ endif }
     systemctl enable --now blood-tailnet.service
     systemctl enable --now blood-worker.service
     systemctl enable --now blood-checkpoint.timer

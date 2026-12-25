@@ -111,7 +111,6 @@ locals {
   gateway_bootstrap = templatefile("${path.module}/gateway.tftpl", {
     config = base64encode(jsonencode({ region = var.region, function = aws_lambda_function.api.function_name }))
     sshd   = filebase64("${path.module}/../../gateway/sshd_config")
-    api    = filebase64("${path.module}/../boiler-api")
     setup = base64encode(jsonencode({
       bucket = aws_s3_bucket.gateway.id
       key    = aws_s3_object.gateway.key

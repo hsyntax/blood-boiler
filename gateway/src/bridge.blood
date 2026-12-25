@@ -61,15 +61,17 @@ priv fn tailscale(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.s
 }
 
 priv fn bridge_request(raw: str) -> Request needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let req = std.json.decode<Request>(raw) ?? fail Problem { message: "Invalid gateway request" }
+    let invalid = Problem { message: "Invalid gateway request" }
+    let message = std.json.decode<SocketRequest>(raw) ?? fail invalid
+    if !canonical_ip(message.request.ip) || !canonical_ip(message.destination) { fail invalid }
+    let req = message.request
     req.trusted_peer = ""
     if req.action != "whoami" || !tailnet_ip(req.ip) { return req }
-    let field = std.json.Cursor.new(raw).field("destination") ?? return req
-    let destination = field.as_str() ?? return req
+    let destination = message.destination
     if !tailnet_ip(destination) || !std.sys.Fs.exists(TRUST_POLICY)? { return req }
-    let invalid = Problem { message: "Invalid tailnet configuration" }
-    let contents = std.sys.Fs.read_text(TRUST_POLICY) ?? fail invalid
-    let policy = std.json.decode<TrustedTailnet>(contents) ?? fail invalid
+    let bad_policy = Problem { message: "Invalid tailnet configuration" }
+    let contents = std.sys.Fs.read_text(TRUST_POLICY) ?? fail bad_policy
+    let policy = std.json.decode<TrustedTailnet>(contents) ?? fail bad_policy
     let status = tailscale(["/usr/bin/tailscale", "status", "--json"])?
     let who = tailscale(["/usr/bin/tailscale", "whois", "--json", req.ip.clone()])?
     req.trusted_peer = verified_peer(req.ip, destination, policy, status, who) ?? ""
@@ -91,14 +93,14 @@ priv fn invoke_api(name: str, req: Request) -> str needs { lambda.Client } fails
         function_name: name.clone(), payload: std.bytes.of_str(encoded),
     })?
     let failed = Problem { message: "Gateway API unavailable" }
-    if result.status_code != 200 || result.function_error.is_some() || result.payload.len() >= 65536 { fail failed }
+    if result.status_code != 200 || result.function_error.is_some() || result.payload.len() >= RESPONSE_LIMIT { fail failed }
     std.text.from_utf8(result.payload) ?? fail failed
 }
 
 priv fn bridge(name: str) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, lambda.Client }
     fails { std.sys.IoError, Problem, aws.Error } {
-    let bytes = std.sys.Stdio.read_all_bytes(8192)?
+    let bytes = std.sys.Stdio.read_all_bytes(REQUEST_LIMIT)?
     defer bytes.zeroize()
     let raw = bytes.to_str() ?? fail Problem { message: "Invalid gateway input" }
     defer std.text.zeroize(mut raw)

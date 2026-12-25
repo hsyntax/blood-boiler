@@ -1,6 +1,97 @@
 Lock {
   deps: [
     LockedDep {
+      name: "aws"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:01faa27e232405e61afef7447dabc5321a303f0724853aa654cf40c87d043e6a"
+      path: "aws/core"
+    }
+    LockedDep {
+      name: "aws.curl"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:e9e410323758dda01b017f430e1592d967844831d50db2cd0aecf1c223d476d0"
+      path: "aws/curl"
+      deps: ["aws", "aws.runtime"]
+      caps: [.Clock, .Env, .Random, .Scheduler]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "aws.mock"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:45ba23baf5bf1bc337f1e9b110d6bce6e5398cf3e811288dcb25358051792ff9"
+      path: "aws/mock"
+      deps: ["aws"]
+      test_only: true
+    }
+    LockedDep {
+      name: "aws.runtime"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:a23c4f1fb808c14b89c624b3b32d43396655e515066e9dbe11adb3db230c5e2d"
+      path: "aws/runtime"
+      deps: ["aws"]
+      caps: [.Clock, .Env, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "aws.xmlcodec"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:3e17939696b0d7f19956b51e5bc1a251def4bc92735955fb54849e14e267c144"
+      path: "aws/xmlcodec"
+      deps: ["aws", "xml"]
+    }
+    LockedDep {
+      name: "lambda"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:bc389d7df05183a5bb5fb020886b2a64e8b2f799c298479b72ed6d5ea1696e2b"
+      path: "aws/lambda"
+      deps: ["aws", "regex"]
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:1600775bc9c6924a394a8f544fa6cff30806f789688640cd02c9d9d86bae07dd"
+      path: "pkg/regex"
+    }
+    LockedDep {
+      name: "s3"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:85cdadd651c25feddc675f73ba3590da2670898f254002cce6cf7021ef2dfb29"
+      path: "aws/s3"
+      deps: ["aws", "aws.xmlcodec", "xml"]
+    }
+    LockedDep {
+      name: "sts"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:54395bf5301f001c458d1fad4961d1ea0e8b03ea4f392ba004bf082b0c8a6aba"
+      path: "aws/sts"
+      deps: ["aws", "aws.xmlcodec"]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -9,6 +100,15 @@ Lock {
       hash: "blake3:dc40d281d9ab28f910596b38fd177a0c8042bfa2a74fbcf88ef51d1455dc1e67"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "xml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
+      path: "pkg/xml"
     }
   ]
 }

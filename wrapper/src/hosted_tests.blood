@@ -32,10 +32,12 @@ test "worker endpoints cannot switch between public and private routes" {
     assert !worker_address("54.2.3.4", "tailnet")
     assert !worker_address("54.2.3.4", "")
     for host in ["100.91.42.2", "127.0.0.1", "169.254.169.254", "10.0.0.1", "172.16.0.3",
+            "192.0.2.1", "198.51.100.2", "203.0.113.3", "192.88.99.1", "198.19.1.2",
             "192.168.0.1", "255.255.255.255", "54.1.2.03", "-oProxyCommand=true", "1.2.3.4\nHost *"] {
         assert !worker_address(host, "public")
     }
     assert worker_alias("i-1234567890abcdef0")
+    assert !worker_alias("i-12345678")
     assert !worker_alias("i-1234567890abcdef*") && !worker_alias("*")
     assert (try key_line("ssh-ed25519 AAAA\n*", "ssh-ed25519")).is_err()
     assert (try key_line("ssh-rsa AAAA", "ssh-ed25519")).is_err()

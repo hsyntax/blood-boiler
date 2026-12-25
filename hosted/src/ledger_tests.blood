@@ -10,6 +10,15 @@ test "metering charges elapsed time at the current rate exactly once" {
     assert (try accrue(second, 100, 102, std.u64.MAX)).is_err()
 }
 
+test "only eligible first requests may claim a stack" {
+    for over in [true, false] {
+        for source in [Network.Public, .Tailnet, .Invalid] {
+            assert (try eligible(.Public, source, over)).is_ok() == (!over && source == .Public)
+            assert (try eligible(.Tailnet, source, over)).is_ok() == !over
+        }
+    }
+}
+
 // Two invocations read before either transaction commits. They may share
 // a user, a requested stack, or neither. Evaluate the actual transaction
 // conditions against the state at commit, including lost-response retries.
@@ -167,11 +176,12 @@ priv struct Budget {
     priv used: u64 = 0,
     priv running: bool = false,
     priv draining: bool = false,
+    priv firewall_failed: bool = false,
     priv granted_over_limit: bool = false,
 }
 
 @derive(Copy)
-priv struct Quotas { priv admit_equal: bool = false, priv skip_stop: bool = false }
+priv struct Quotas { priv admit_equal: bool = false, priv requires_cleanup: bool = false }
 
 impl verify.Named<str> for Quotas {
     fn action_name(_m: Self, a: str) -> str { a.clone() }
@@ -180,7 +190,7 @@ impl verify.Named<str> for Quotas {
 impl verify.Model<Budget, str> for Quotas {
     fn init(_m: Self, mut out: Vec<Budget>) { out.push(Budget {}) }
     fn actions(_m: Self, _s: Budget, mut out: Vec<str>) {
-        for a in ["sample", "acquire", "sweep", "finish", "transient failure"] { out.push(a.clone()) }
+        for a in ["sample", "acquire", "sweep", "finish", "transient failure", "firewall unavailable", "firewall restored"] { out.push(a.clone()) }
     }
     fn step(m: Self, s: Budget, a: str) -> Option<Budget> {
         let n = s
@@ -189,13 +199,15 @@ impl verify.Model<Budget, str> for Quotas {
             hourly_usd_micros: 0, quota_seconds: cfg.quota }
         let blocked = exhausted(cfg, usage) && !(m.admit_equal && s.used == 2)
         match a {
+            "firewall unavailable" => n.firewall_failed = true,
+            "firewall restored" => n.firewall_failed = false,
             "sample" => {
                 if !s.running || s.used == 3 { return .None }
                 n.used += 1
             },
             "acquire" | "sweep" => {
                 if blocked {
-                    if s.running && !m.skip_stop { n.draining = true }
+                    if s.running && !(m.requires_cleanup && s.firewall_failed) { n.draining = true }
                 } else if a == "acquire" && !s.draining {
                     n.running = true
                     n.granted_over_limit = s.used >= 2
@@ -225,7 +237,7 @@ impl verify.Temporal<Budget, str, bool, bool> for Quotas {
     }
     fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
         props.push(.LeadsTo { trigger: true, response: false })
-        // The sweep eventually runs successfully and draining eventually finishes.
+        // The controller and jobs make progress even if the firewall never recovers.
         for law in [true, false] { fair.push(.Weak { law }) }
     }
 }
@@ -240,12 +252,12 @@ test "quota closes admission at the boundary and fair sweeps eventually drain" {
     assert overrun
     spec.liveness(graph, .{ name: "quota drain" })
     let admit = verify.spec<Quotas, Budget, str>(Quotas { admit_equal: true })
-    let leak = verify.spec<Quotas, Budget, str>(Quotas { skip_stop: true })
+    let leak = verify.spec<Quotas, Budget, str>(Quotas { requires_cleanup: true })
     let stuck = leak.explore(.{ name: "overrun" })
     verify.assert_all_break([
         verify.breaks("off by one", admit.try_explore(.{ name: "limit" }).verdict,
             op: .Some("quota"), kind: .Some(.Custom("exhausted"))),
-        verify.breaks("skip drain", leak.try_liveness(stuck, .{ name: "no sweep" }),
+        verify.breaks("stop requires successful cleanup", leak.try_liveness(stuck, .{ name: "firewall outage" }),
             kind: .Some(.Liveness)),
     ])
 }

@@ -20,11 +20,13 @@ priv fn signed_key(info: str) -> Option<str> {
     public_key(fields[1], fields[2])
 }
 
-priv fn peer(connection: str) -> Option<str> {
+priv struct Connection { priv ip: str, priv destination: str }
+
+priv fn peer(connection: str) -> Option<Connection> {
     let fields = connection.split(" ")
     if fields.len() != 4 { return .None }
-    if !canonical_ip(fields[0]) { return .None }
-    .Some(fields[0].clone())
+    if !canonical_ip(fields[0]) || !canonical_ip(fields[2]) { return .None }
+    .Some(Connection { ip: fields[0].clone(), destination: fields[2].clone() })
 }
 
 priv fn canonical_ip(ip: str) -> bool {
