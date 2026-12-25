@@ -17,6 +17,16 @@ variables {
 
 run "standalone_authentication" {
   command = plan
+  # Resolve the bucket ID at plan time so the cloud-init template can render.
+  override_resource {
+    target          = aws_s3_bucket.gateway
+    override_during = plan
+    values          = { id = "test-gateway-artifacts" }
+  }
+  assert {
+    condition     = aws_instance.gateway.instance_type == "t3a.nano" && strcontains(local.gateway_bootstrap, "MaxConnections=64\n")
+    error_message = "The standalone gateway should use t3a.nano and allow 64 concurrent API connections."
+  }
   assert {
     condition     = length(aws_iam_role.service) == 1 && aws_lambda_function.api.package_type == "Image" && toset(keys(aws_lambda_function.api.environment[0].variables)) == toset(["TABLE", "OTP_KEY", "FROM_EMAIL", "PREFIX"])
     error_message = "The auth service requires only its table, OTP key, sender and name."

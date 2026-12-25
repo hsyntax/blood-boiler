@@ -45,7 +45,9 @@ The models assume atomic DynamoDB writes and consistent reads. Expiry and quotas
 
 ## Deploy a standalone gateway
 
-Use a separate Terraform state and AWS environment. This creates a public EC2 gateway, Elastic IP, S3 artifact bucket, ECR repository, Lambda, DynamoDB table, KMS key, IAM roles and logs. The gateway and other resources incur charges. No build capacity is provisioned.
+Use a separate Terraform state and AWS environment. This creates a public EC2 gateway (`t3a.nano`), Elastic IP, S3 artifact bucket, ECR repository, Lambda, DynamoDB table, KMS key, IAM roles and logs. The gateway and other resources incur charges. No build capacity is provisioned.
+
+The gateway's systemd socket allows up to 64 concurrent API requests. SSH sessions waiting for an email code do not occupy a socket connection.
 
 1. Choose a verified regional SES sender, a trusted Ubuntu 24.04 amd64 AMI, a VPC and a public subnet with internet gateway access. Set `AWS_REGION` and `STATE_BUCKET` for an existing encrypted Terraform state bucket. Ensure SES permits sending to the test recipient.
 2. Generate a dedicated, passphrase-free gateway host key on a trusted machine. Store the private key as a Secrets Manager SecretString. Preserve the fingerprint for client verification. Example commands follow.

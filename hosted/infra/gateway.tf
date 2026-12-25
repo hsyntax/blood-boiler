@@ -123,7 +123,7 @@ locals {
 
 resource "aws_instance" "gateway" {
   ami                         = var.gateway_ami_id
-  instance_type               = "t3.micro"
+  instance_type               = "t3a.nano"
   iam_instance_profile        = aws_iam_instance_profile.gateway.name
   user_data                   = local.gateway_bootstrap
   user_data_replace_on_change = true
