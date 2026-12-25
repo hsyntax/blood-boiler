@@ -1,6 +1,12 @@
-# blood-boiler
+# Don’t let compute hold you back
 
-Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. An EC2 worker builds on NVMe and returns the results.
+Working on native code and limited by compute? Trying to start multiple sub-agents and dealing with CPU contention? Use `blood-boiler` and offload all the CPU-intensive tasks to the boiler.
+
+Automatically run compiles, tests and release builds on a beefy EC2 worker and never look back.
+
+Spawn 10 sub-agents! [Build concurrently!](docs/worker.md#build-limits)
+
+Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. The worker sends the results back.
 
 After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
