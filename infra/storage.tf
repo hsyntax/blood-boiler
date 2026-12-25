@@ -52,6 +52,15 @@ resource "aws_s3_bucket_lifecycle_configuration" "builder" {
     filter { prefix = "cache/" }
     expiration { days = 30 }
   }
+  dynamic "rule" {
+    for_each = var.hosted ? [1] : []
+    content {
+      id     = "expire-host-proofs"
+      status = "Enabled"
+      filter { prefix = "enroll/" }
+      expiration { days = 1 }
+    }
+  }
   rule {
     id     = "abort-incomplete"
     status = "Enabled"
@@ -61,16 +70,20 @@ resource "aws_s3_bucket_lifecycle_configuration" "builder" {
 }
 
 locals {
-  artifacts = { for filename in ["worker", "cache", "toolchain.tar.zst"] :
-    filename => filesha256("${var.dist}/${filename}")
-  }
+  artifact_files = merge({ for filename in ["worker", "cache", "toolchain.tar.zst"] :
+    filename => "${var.dist}/${filename}"
+    }, var.hosted ? {
+    "enroll.py"  = "${path.module}/../hosted/worker/enroll.py"
+    "command.py" = "${path.module}/../hosted/worker/command.py"
+  } : {})
+  artifacts = { for filename, path in local.artifact_files : filename => filesha256(path) }
 }
 
 resource "aws_s3_object" "artifact" {
   for_each    = local.artifacts
   bucket      = aws_s3_bucket.builder.id
   key         = "artifacts/${each.value}/${each.key}"
-  source      = "${var.dist}/${each.key}"
+  source      = local.artifact_files[each.key]
   source_hash = each.value
   lifecycle {
     create_before_destroy = true

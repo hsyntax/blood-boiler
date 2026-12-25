@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -I
+"""Invoke only the unqualified API. Client input cannot select a Lambda alias or a trusted identity."""
+import json
+import pathlib
+import subprocess
+import sys
+
+import boto3
+from botocore.config import Config
+
+
+def verified_peer(source, destination, policy):
+    def query(*args):
+        return json.loads(subprocess.check_output(["/usr/bin/tailscale", *args], timeout=3))
+
+    status = query("status", "--json")
+    if (status["BackendState"] != "Running" or destination not in status["TailscaleIPs"]
+            or status["CurrentTailnet"]["StableID"] != policy["tailnet"]):
+        return None
+    peer = query("whois", "--json", source)
+    user = peer["UserProfile"]["ID"]
+    node = peer["Node"]
+    if (node.get("Tags") or user != node["User"] or source + "/32" not in node["Addresses"]
+            or str(user) not in policy["users"]):
+        return None
+    return f"{policy['tailnet']}/{user}"
+
+
+def main():
+    settings = json.loads(pathlib.Path("/etc/boiler-gateway.json").read_text())
+    request = json.load(sys.stdin)
+    request.pop("trusted_peer", None)
+    destination = request.pop("destination", "")
+    policy = pathlib.Path("/etc/boiler-trusted-tailnet.json")
+    if policy.exists() and request["action"] == "whoami" and destination.startswith("100."):
+        request["trusted_peer"] = verified_peer(request["ip"], destination, json.loads(policy.read_text()))
+    client = boto3.client("lambda", region_name=settings["region"],
+                          config=Config(read_timeout=90, retries={"max_attempts": 0}))
+    response = client.invoke(FunctionName=settings["function"], Payload=json.dumps(request).encode())
+    if "FunctionError" in response:
+        sys.exit(1)
+    print(json.dumps(json.load(response["Payload"]), separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,9 +1,12 @@
 data "aws_caller_identity" "current" {}
-data "aws_iam_outbound_web_identity_federation" "account" {}
+data "aws_iam_outbound_web_identity_federation" "account" {
+  count = var.hosted ? 0 : 1
+}
 
 locals {
   account      = data.aws_caller_identity.current.account_id
   function_arn = "arn:aws:lambda:${var.region}:${local.account}:function:${var.name}"
+  enrollment   = "${var.enrollment_function}:${var.name}"
   worker_arn   = "arn:aws:ec2:${var.region}:${local.account}:instance/*"
   cache_arn    = "${aws_s3_bucket.builder.arn}/cache/*"
   principals = {
@@ -36,32 +39,56 @@ resource "aws_iam_instance_profile" "worker" {
   role = aws_iam_role.service["worker"].name
 }
 
+moved {
+  from = tailscale_federated_identity.worker
+  to   = tailscale_federated_identity.worker[0]
+}
+
 resource "tailscale_federated_identity" "worker" {
+  count       = var.hosted ? 0 : 1
   description = "Blood Boiler"
-  issuer      = data.aws_iam_outbound_web_identity_federation.account.issuer_identifier
+  issuer      = data.aws_iam_outbound_web_identity_federation.account[0].issuer_identifier
   subject     = aws_iam_role.service["worker"].arn
   scopes      = ["auth_keys"]
   tags        = ["tag:blood-boiler"]
+}
+
+locals {
+  hosted_permissions = [
+    {
+      Effect   = "Allow"
+      Action   = ["lambda:InvokeFunction"]
+      Resource = "arn:aws:lambda:${var.region}:${local.account}:function:${local.enrollment}"
+    },
+    {
+      # An EC2 role session's user ID binds this proof to its instance ID.
+      # Require create-only writes so later build processes cannot replace it.
+      Effect    = "Allow"
+      Action    = ["s3:PutObject"]
+      Resource  = "${aws_s3_bucket.builder.arn}/enroll/$${aws:userid}/host"
+      Condition = { Null = { "s3:if-none-match" = "false" } }
+    }
+  ]
+  federation_permissions = [for identity in tailscale_federated_identity.worker : {
+    Effect   = "Allow"
+    Action   = ["sts:GetWebIdentityToken"]
+    Resource = "*"
+    Condition = {
+      "ForAnyValue:StringEquals" = { "sts:IdentityTokenAudience" = identity.audience }
+      NumericLessThanEquals      = { "sts:DurationSeconds" = "300" }
+    }
+  }]
 }
 
 resource "aws_iam_role_policy" "worker" {
   role = aws_iam_role.service["worker"].id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["sts:GetWebIdentityToken"]
-        Resource = "*"
-        Condition = {
-          "ForAnyValue:StringEquals" = { "sts:IdentityTokenAudience" = tailscale_federated_identity.worker.audience }
-          NumericLessThanEquals      = { "sts:DurationSeconds" = "300" }
-        }
-      },
+    Statement = concat([for permission in local.hosted_permissions : permission if var.hosted], local.federation_permissions, [
       {
         Effect   = "Allow"
         Action   = ["lambda:InvokeFunction"]
-        Resource = local.function_arn
+        Resource = var.hosted ? "${local.function_arn}:report" : local.function_arn
       },
       {
         Effect   = "Allow"
@@ -79,7 +106,7 @@ resource "aws_iam_role_policy" "worker" {
         Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"]
         Resource = local.cache_arn
       }
-    ]
+    ])
   })
 }
 

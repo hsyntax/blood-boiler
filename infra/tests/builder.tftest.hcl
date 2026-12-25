@@ -31,6 +31,7 @@ mock_provider "aws" {
 mock_provider "tailscale" {}
 
 variables {
+  region                  = "us-east-1"
   controller_image_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 }
 
@@ -184,4 +185,61 @@ run "unavailable_zone" {
     availability_zone = "us-east-1a"
   }
   expect_failures = [aws_subnet.builder]
+}
+
+run "hosted_worker" {
+  command = apply
+  variables {
+    name                = "tenant-001"
+    hosted              = true
+    enrollment_function = "boiler-enroll"
+  }
+  assert {
+    condition = (
+      length(tailscale_federated_identity.worker) == 0 &&
+      length(data.aws_iam_outbound_web_identity_federation.account) == 0 &&
+      !strcontains(local.bootstrap, "--client-id") &&
+      !strcontains(local.bootstrap, "tailscale up --ssh") &&
+      !strcontains(local.bootstrap, "tskey-") &&
+      length(local.bootstrap) < 16384 &&
+      strcontains(yamldecode(local.bootstrap).bootcmd[0], "mask --now ssh.socket ssh.service") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "python3-boto3 openssh-server") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "artifacts/${local.artifacts["enroll.py"]}/enroll.py") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "install -m 0755 command.py /usr/local/bin/boiler-command") &&
+      strcontains(local.bootstrap, "ExecStart=/usr/local/sbin/boiler-enroll") &&
+      strcontains(local.bootstrap, "BLOOD_ENROLLMENT_FUNCTION=boiler-enroll:tenant-001") &&
+      strcontains(local.bootstrap, "ExecStop=-/usr/bin/tailscale logout") &&
+      strcontains(local.bootstrap, "BLOOD_CONTROLLER=tenant-001:report") &&
+      output.tenant.project == var.name && output.tenant.controller == var.name &&
+      output.tenant.worker_role_id == aws_iam_role.service["worker"].unique_id &&
+      output.tenant.bucket == aws_s3_bucket.builder.id &&
+      output.tenant.group == aws_security_group.worker.id && output.tenant.template == aws_launch_template.worker.id
+    )
+    error_message = "Hosted workers must delegate enrollment to their own tenant and only start the restricted SSH service."
+  }
+  assert {
+    condition = (
+      aws_lambda_function.controller.publish &&
+      aws_lambda_alias.report[0].name == "report" &&
+      aws_lambda_function.controller.environment[0].variables["BLOOD_HOSTED_ARN"] == local.function_arn &&
+      !strcontains(aws_iam_role_policy.worker.policy, "sts:GetWebIdentityToken") &&
+      one([for stmt in jsondecode(aws_iam_role_policy.worker.policy).Statement : stmt.Condition.Null["s3:if-none-match"]
+        if stmt.Resource == "${aws_s3_bucket.builder.arn}/enroll/$${aws:userid}/host" && stmt.Action == ["s3:PutObject"]
+      ]) == "false" &&
+      one([for r in aws_s3_bucket_lifecycle_configuration.builder.rule : r.expiration[0].days if r.id == "expire-host-proofs"]) == 1 &&
+      toset([for stmt in jsondecode(aws_iam_role_policy.worker.policy).Statement : stmt.Resource if contains(stmt.Action, "lambda:InvokeFunction")]) == toset([
+        "arn:aws:lambda:us-east-1:123456789012:function:boiler-enroll:tenant-001",
+        "arn:aws:lambda:us-east-1:123456789012:function:tenant-001:report"
+      ])
+    )
+    error_message = "Instance credentials must only invoke the enrollment and report aliases of this tenant."
+  }
+}
+
+run "hosted_missing_enrollment" {
+  command = plan
+  variables {
+    hosted = true
+  }
+  expect_failures = [var.enrollment_function]
 }

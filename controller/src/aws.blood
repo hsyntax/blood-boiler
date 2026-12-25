@@ -66,7 +66,7 @@ priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> 
                 lease.instance = id
                 lease.born = now
                 let _ = commit(cfg, saved, lease)?
-                return Reply { state: "starting" }
+                return worker_reply(lease, "starting")
             },
             .Err(Problem { message, code }) => {
                 if code == "InsufficientInstanceCapacity" {
@@ -85,7 +85,7 @@ priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> 
                 let transient = code == "VcpuLimitExceeded" || code == "InsufficientInstanceCapacity"
                 if transient && elapsed(now, lease.born) < 90 {
                     let _ = commit(cfg, saved, lease)?
-                    return Reply { state: "starting" }
+                    return worker_reply(lease, "starting")
                 }
                 if transient || code == "UnauthorizedOperation" || code == "InvalidParameterValue" {
                     let _ = commit(cfg, saved, Lease {})?
@@ -95,6 +95,11 @@ priv fn start_worker(cfg: Config, mut lease: Lease, previous: str, now: u64) -> 
             },
         }
     }
+}
+
+priv fn worker_reply(lease: Lease, state: str) -> Reply {
+    Reply { state: state.clone(), instance: lease.instance.clone(), born: lease.born,
+        host: if state == "ready" { lease.host.clone() } else { "" } }
 }
 
 priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs { Api } fails { Problem } {
@@ -114,19 +119,27 @@ priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs {
     }
     if event.action == "tick" { reconcile(cfg, lease, now, 180)? }
     if lease.attempting && !lease.token.is_empty() && lease.instance.is_empty() {
-        lease.instance = recover(lease.token)?
+        lease.instance = recover(cfg, lease.token)?
         if !lease.instance.is_empty() { lease.attempting = false }
     }
     let decision = advance(mut lease, event, now, token, cfg)
     if decision is .Reject { return Reply { state: "error" } }
     if decision is .Absent { return Reply { state: "terminated" } }
+    // Reading status must not launch, extend activity, save the transient
+    // observation or terminate anything, even when the lease is overdue.
+    if event.action == "status" {
+        if decision is .Terminate || decision is .Retire || decision is .Drain || lease.stopping {
+            return worker_reply(lease, "draining")
+        }
+        return worker_reply(lease, if decision is .Serve { "ready" } else { "starting" })
+    }
     if decision is .Terminate {
         // Fence out new jobs even if termination succeeds but the final
         // DynamoDB write fails. A later invocation finishes the cleanup.
         lease.terminating = true
         let fenced = commit(cfg, previous, lease)?
         if !lease.instance.is_empty() {
-            let id = recover(lease.token)?
+            let id = recover(cfg, lease.token)?
             if !id.is_empty() && id != lease.instance { fail Problem { message: "lease instance mismatch" } }
             // A stale Describe response does not invalidate the recorded ID.
             terminate(lease.instance) catch {
@@ -142,9 +155,9 @@ priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs {
     let _ = commit(cfg, previous, lease)?
     if decision is .Retire {
         if event.action == "heartbeat" { return Reply { state: "retiring" } }
-        return Reply { state: "draining" }
+        return worker_reply(lease, "draining")
     }
-    if decision is .Serve { return Reply { state: "ready", host: lease.host } }
-    if decision is .Drain { return Reply { state: "draining" } }
-    Reply { state: "starting" }
+    if decision is .Serve { return worker_reply(lease, "ready") }
+    if decision is .Drain || lease.stopping { return worker_reply(lease, "draining") }
+    worker_reply(lease, "starting")
 }

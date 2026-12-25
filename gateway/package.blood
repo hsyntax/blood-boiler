@@ -1,0 +1,6 @@
+Package {
+    name: "gateway"
+    src: "src"
+    entry: "gateway.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

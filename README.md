@@ -3,9 +3,15 @@
 Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. An ephemeral EC2 worker builds on NVMe and sends the result back to your machine.
 By default, after **10 minutes idle**, the worker saves Blood caches and crates.io downloads to S3 and Lambda terminates it. The next worker restores the caches.
 
+## Hosted Boiler
+
+[Sign up over SSH](gateway/README.md) with an Ed25519 key and an email code. [Configure the shims](wrapper/README.md#hosted-boiler) for direct SSH builds on a dedicated worker. Customers can choose public SSH or enroll the worker in their own tailnet. [Operators can install the hosted service](hosted/README.md) in a separate environment.
+
+## Self-hosted Boiler
+
 ![The blood shim asks Lambda for a worker. Changed files and results travel over Tailscale SSH. The worker saves and restores caches through S3. Local commands bypass AWS.](docs/architecture.png)
 
-## Requirements
+### Requirements
 
 | Bring your own | What you need |
 | --- | --- |

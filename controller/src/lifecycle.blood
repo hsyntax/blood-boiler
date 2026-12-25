@@ -10,6 +10,7 @@ priv struct Config {
     priv subnets: str = "",
     priv group: str = "",
     priv project: str = "",
+    priv hosted_arn: str = "",
 }
 
 priv struct Event {
@@ -29,6 +30,7 @@ priv struct Lease {
     priv activity: u64 = 0,
     priv draining: u64 = 0,
     priv terminating: bool = false,
+    priv stopping: bool = false,
     priv subnet: str = "",
     priv attempting: bool = false,
     priv observed: u64 = 0,
@@ -38,34 +40,44 @@ priv struct Lease {
 @derive(std.Json)
 priv struct Reply {
     priv state: str,
+    priv instance: str = "",
+    priv born: u64 = 0,
     priv host: str = "",
 }
 
 @derive(Copy)
 priv enum Decision { Reject, Wait, Launch, Serve, Retire, Drain, Terminate, Absent }
 
-/// Worker endpoints are Tailscale IPv4 addresses. A heartbeat must never
-/// redirect an SSH client outside the tailnet or inject an option.
-priv fn valid_host(host: str) -> bool {
+/// Self-hosted workers must stay on the tailnet. Hosted workers report either
+/// a tailnet or public IPv4 address, verified by the gateway before signing.
+priv fn valid_host(host: str, hosted: bool = false) -> bool {
     let parts = host.split(".")
-    if parts.len() != 4 || parts[0] != "100" { return false }
-    for i in 1..4 {
+    if parts.len() != 4 || (!hosted && parts[0] != "100") { return false }
+    for i in 0..4 {
         let n = std.num.parse_u64(parts[i]) ?? return false
-        if n > 255 || "$n" != parts[i] || (i == 1 && (n < 64 || n > 127)) { return false }
+        if n > 255 || "$n" != parts[i] || (!hosted && i == 1 && (n < 64 || n > 127)) { return false }
     }
     true
 }
 
-priv fn parse_event(raw: str) -> Option<Event> {
+/// A hosted instance profile can invoke only the report alias. The invoked
+/// ARN comes from the Lambda Runtime API, never from the request body.
+priv fn parse_event(raw: str, arn: str = "", invoked: str = "") -> Option<Event> {
     let root = std.json.Cursor.new(raw)
     let action = (root.field("action") ?? return .None).as_str() ?? return .None
-    if action == "acquire" || action == "tick" { return .Some(Event { action }) }
+    let hosted = !arn.is_empty()
+    if !hosted && invoked.split(":").len() > 7 && invoked.ends_with(":report") { return .None }
+    if action == "acquire" || action == "tick" || (hosted && (action == "status" || action == "stop")) {
+        if hosted && invoked != arn { return .None }
+        return .Some(Event { action })
+    }
+    if hosted && invoked != "${arn}:report" { return .None }
     let instance = (root.field("instance") ?? return .None).as_str() ?? return .None
     if instance.is_empty() { return .None }
     if action == "drained" { return .Some(Event { action, instance }) }
     if action != "heartbeat" { return .None }
     let host = (root.field("host") ?? return .None).as_str() ?? return .None
-    if !valid_host(host) { return .None }
+    if !valid_host(host, hosted) { return .None }
     .Some(Event { action, instance, host, busy: (root.field("busy") ?? return .None).as_bool() ?? return .None })
 }
 
@@ -98,6 +110,10 @@ priv fn advance(mut lease: Lease, event: Event, now: u64, token: str, cfg: Confi
         if elapsed(now, lease.draining) >= 600 { return .Terminate }
         return .Drain
     }
+    if event.action == "stop" {
+        if lease.host.is_empty() { return .Terminate }
+        lease.stopping = true
+    }
     if lease.host.is_empty() && age >= 900 { return .Terminate }
     if lease.instance.is_empty() {
         // An ambiguous launch is reconciled by token in handle(). Retry
@@ -126,7 +142,7 @@ priv fn advance(mut lease: Lease, event: Event, now: u64, token: str, cfg: Confi
     if silence >= 90 { return .Wait }
     // Both drain paths require an idle heartbeat under the worker's admission
     // lock. A tick could race a newly queued job.
-    if cfg.maximum - age <= 600 {
+    if lease.stopping || cfg.maximum - age <= 600 {
         if !report || event.busy { return .Retire }
         lease.draining = now
         return .Drain

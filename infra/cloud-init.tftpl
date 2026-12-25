@@ -7,6 +7,11 @@ bootcmd:
     systemd-run --no-block --unit=blood-lifetime --on-boot=${poweroff}s \
       --timer-property=DefaultDependencies=no --property=DefaultDependencies=no --timer-property=AccuracySec=1s \
       /usr/bin/systemctl --no-block poweroff || /usr/bin/systemctl --no-block poweroff
+%{~ if hosted }
+    # Suppress Ubuntu socket activation and the distribution sshd. Only
+    # the certificate-only service installed during enrollment may listen.
+    systemctl --no-block mask --now ssh.socket ssh.service || systemctl --no-block poweroff
+%{~ endif }
 users:
   - default
   - name: builder
@@ -66,7 +71,7 @@ write_files:
       WorkingDirectory=/srv/blood
       Environment=AWS_REGION=${region}
       Environment=AWS_PAGER=
-      Environment=BLOOD_CONTROLLER=${controller}
+      Environment=BLOOD_CONTROLLER=${controller}${hosted ? ":report" : ""}
       Environment=BLOOD_CACHE_BUCKET=${bucket}
       EnvironmentFile=/etc/blood-worker.env
       ExecStart=/usr/local/bin/blood-worker serve
@@ -79,7 +84,7 @@ write_files:
   - path: /etc/systemd/system/blood-tailnet.service
     content: |
       [Unit]
-      Description=Join the ephemeral Blood Boiler to the tailnet
+      Description=${hosted ? "Enroll the ephemeral Blood Boiler" : "Join the ephemeral Blood Boiler to the tailnet"}
       Wants=network-online.target
       After=network-online.target tailscaled.service
       Requires=tailscaled.service
@@ -89,8 +94,17 @@ write_files:
       Type=oneshot
       RemainAfterExit=yes
       Environment=AWS_REGION=${region}
+%{~ if hosted }
+      Environment=BLOOD_CONTROLLER=${controller}
+      Environment=BLOOD_ENROLLMENT_FUNCTION=${enrollment}
+      Environment=BLOOD_CACHE_BUCKET=${bucket}
+      ExecStart=/usr/local/sbin/boiler-enroll
+      ExecStop=-/usr/bin/tailscale logout
+      TimeoutStartSec=5min
+%{~ else }
       ExecStart=/usr/bin/tailscale up --ssh --auth-exchange-attempts=4 --hostname=${controller} --advertise-tags=tag:blood-boiler --client-id=${client_id}?ephemeral=true&preauthorized=true --audience=${audience}
       ExecStop=/usr/bin/tailscale logout
+%{~ endif }
       TimeoutStopSec=10
 
       [Install]
@@ -101,6 +115,9 @@ runcmd:
     systemctl is-active --quiet blood-lifetime.timer
     export DEBIAN_FRONTEND=noninteractive AWS_REGION=${region}
     cd /root
+%{~ if hosted }
+    systemctl mask --now ssh.socket ssh.service
+%{~ endif }
     # Only the single EC2 instance-store disk on supported C8id sizes is eligible.
     disk=$(lsblk -dnpo NAME,MODEL | awk '$2=="Amazon" && $3=="EC2" && $4=="NVMe" && $5=="Instance" && $6=="Storage" {print $1}')
     test -b "$disk"
@@ -118,7 +135,7 @@ runcmd:
     install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
     echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
     apt-get -o Acquire::Retries=4 update
-    apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip \
+    apt-get -y --no-install-recommends install dbus-user-session ${hosted ? "python3-boto3 openssh-server " : ""}tailscale rsync tar zstd unzip \
       clang lld build-essential git libcurl4-openssl-dev pkg-config libssl-dev btop jq ripgrep
     # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
     curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
@@ -154,6 +171,10 @@ runcmd:
     aws s3 cp --only-show-errors s3://${bucket}/${key} ${file}
     echo '${digests[file]}  ${file}' | sha256sum -c -
 %{ endfor }
+%{~ if hosted }
+    install -m 0700 enroll.py /usr/local/sbin/boiler-enroll
+    install -m 0755 command.py /usr/local/bin/boiler-command
+%{~ endif }
     install -m 0755 worker /usr/local/bin/blood-worker
     install -m 0755 cache /usr/local/bin/blood-cache
     mkdir -p /opt/blood

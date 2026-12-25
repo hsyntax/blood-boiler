@@ -395,7 +395,7 @@ priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Puls
             fail Problem { message: "unsafe Cargo output file: $out" }
         }
         let stage = "$dir/.boiler-${s.job}"
-        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-pt", "--", "${s.host}:$remote/$name", stage.clone()])?
+        upload(s, watch, mut pulse, ["rsync", "-e", remote_shell(s), "-pt", "--", "${s.host}:$remote/$name", stage.clone()])?
         if !(std.sys.Fs.lstat(stage)?.kind is .File) { fail Problem { message: "missing executable: $name" } }
         std.sys.Fs.rename(stage, out)?
     }

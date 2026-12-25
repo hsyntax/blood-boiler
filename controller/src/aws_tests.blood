@@ -284,3 +284,52 @@ test "a returning client gets a new quota grace period and full startup window" 
         assert handle(config(), pulse(false), 930, "ready")?.state == "ready"
     }
 }
+
+test "hosted status is observational and identifies the booting worker before its first heartbeat" {
+    provide { std.sys.MemFs, MockAws } {
+        let cfg = config()
+        let status = Event { action: "status" }
+        assert handle(cfg, status, 5, "view")?.state == "terminated"
+        assert !std.sys.Fs.exists("/item")? && !std.sys.Fs.exists("/instance")?
+        let launch = handle(cfg, Event { action: "acquire" }, 10, "request-1")?
+        assert launch.instance == "i-123" && launch.born == 10
+        let pending = handle(cfg, status, 11, "view")?
+        assert pending.state == "starting" && pending.instance == launch.instance && pending.born == 10
+        assert pending.host.is_empty()
+        assert handle(cfg, pulse(false), 15, "beat")?.state == "ready"
+        let before = std.sys.Fs.read_text("/item")?
+        let ready = handle(cfg, status, 60, "view")?
+        assert ready.host == "100.100.0.1" && ready.instance == launch.instance && ready.born == 10
+        assert handle(cfg, status, 22000, "view")?.state == "draining"
+        assert before == std.sys.Fs.read_text("/item")? && !std.sys.Fs.exists("/terminated")?
+    }
+}
+
+test "hosted stop prevents admission, allows busy builds to finish and waits for the snapshot" {
+    provide { std.sys.MemFs, MockAws } {
+        let cfg = config()
+        let stop = Event { action: "stop" }
+        let acquire = Event { action: "acquire" }
+        assert handle(cfg, stop, 5, "stop")?.state == "terminated"
+        assert !std.sys.Fs.exists("/instance")?
+        assert handle(cfg, acquire, 10, "request-1")?.state == "starting"
+        assert handle(cfg, pulse(true), 15, "beat")?.state == "ready"
+        assert handle(cfg, stop, 20, "stop")?.state == "draining"
+        assert handle(cfg, acquire, 21, "new")?.state == "draining"
+        assert handle(cfg, pulse(true), 25, "busy")?.state == "retiring"
+        assert handle(cfg, pulse(false), 35, "quiet")?.state == "draining"
+        assert !std.sys.Fs.exists("/terminated")?
+        let done = Event { action: "drained", instance: "i-123" }
+        assert handle(cfg, done, 40, "saved")?.state == "terminated"
+        assert std.sys.Fs.exists("/terminated")?
+    }
+}
+
+test "stop during boot terminates the assigned worker without awaiting its first heartbeat" {
+    provide { std.sys.MemFs, MockAws } {
+        let cfg = config()
+        assert handle(cfg, Event { action: "acquire" }, 10, "request-1")?.state == "starting"
+        assert handle(cfg, Event { action: "stop" }, 11, "stop")?.state == "terminated"
+        assert std.sys.Fs.exists("/terminated")?
+    }
+}

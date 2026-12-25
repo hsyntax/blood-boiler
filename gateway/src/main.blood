@@ -1,0 +1,184 @@
+namespace gateway;
+
+priv const BACKEND: str = "/usr/local/libexec/boiler-api"
+
+@derive(std.Json)
+priv struct Request {
+    priv action: str,
+    priv key: str,
+    priv ip: str,
+    priv target: str = "",
+    priv email: str = "",
+    priv challenge: str = "",
+    priv code: str = "",
+    priv secret: str = "",
+}
+
+/// Only these fields may come from the client. In particular, the key and
+/// source address are exclusively from sshd, even for JSON operation.
+@derive(std.Json)
+priv struct Input {
+    priv email: str = "",
+    priv challenge: str = "",
+    priv code: str = "",
+    priv secret: str = "",
+}
+
+@derive(std.Json)
+priv struct Reply {
+    priv state: str,
+    priv message: str = "",
+    priv role: str = "",
+    priv account: str = "",
+    priv challenge: str = "",
+}
+
+priv struct Response { priv body: Reply, priv raw: str }
+
+priv fn invoke(request: Request) -> Response needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.command(BACKEND)
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 100_000_000_000)
+    let encoded = std.json.encode(request)
+    defer std.text.zeroize(mut encoded)
+    let bytes = std.bytes.of_str(encoded)
+    defer bytes.zeroize()
+    let child = std.sys.spawn_stdin(cmd)?
+    let error: Option<std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut child, bytes.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    let output = match error {
+        .Some(value) => { std.sys.PipeChild.abort(move child); fail value },
+        .None => std.sys.PipeChild.close(move child)?,
+    }
+    if !(output.status is .Code { code: 0 }) { fail Problem { message: "gateway service unavailable" } }
+    let raw = output.stdout.trim()
+    let body = std.json.decode<Reply>(raw) ?? fail Problem { message: "malformed gateway response" }
+    Response { body, raw }
+}
+
+priv fn role(reply: Reply) -> Role fails { Problem } {
+    if reply.state == "unknown" { return .Unknown }
+    if reply.state == "revoked" { return .Revoked }
+    if reply.state == "ok" && identifier(reply.account, 32) {
+        if reply.role == "agent" { return .Agent }
+        if reply.role == "owner" { return .Owner }
+    }
+    fail Problem { message: "cannot verify account" }
+}
+
+priv fn display(result: Response, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = result.body
+    if json {
+        std.sys.Stdio.write_out("${result.raw}\n")?
+    } else if r.state == "error" {
+        std.sys.Stdio.eprintln("Boiler error — ${r.message}")
+    } else if r.state == "ok" && !r.account.is_empty() && !r.role.is_empty() {
+        std.sys.Stdio.write_out("Signed in to Boiler as ${r.role} (account ${r.account})\n")?
+    } else if r.state == "ready" {
+        std.sys.Stdio.write_out("Worker ready. Run cargo or blood through the Boiler wrappers.\n")?
+    } else {
+        std.sys.Stdio.write_out("${result.raw}\n")?
+    }
+    if r.state == "error" || r.state == "revoked" { 1u8 } else { 0u8 }
+}
+
+priv fn input(prompt: str, max: u64) -> str needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Problem } {
+    let bytes = std.sys.Tty.prompt_no_echo(prompt, max)?
+    defer bytes.zeroize()
+    bytes.to_str() ?? fail Problem { message: "invalid text" }
+}
+
+priv fn enroll(key: str, ip: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Problem } {
+    std.sys.Stdio.write_out("Welcome to Boiler. Verify your email to register this SSH key.\n")?
+    let email = input("Email (hidden) > ", 254)?
+    let issued = invoke(Request { action: "login start", key: key.clone(), ip: ip.clone(), email })?
+    if issued.body.state == "error" { return display(issued, false)? }
+    if issued.body.state != "challenge" || !identifier(issued.body.challenge, 32) {
+        fail Problem { message: "could not start verification" }
+    }
+    let request = Request { action: "login finish", key: key.clone(), ip: ip.clone(),
+        challenge: issued.body.challenge.clone(), code: input("Email verification code > ", 8)? }
+    defer std.text.zeroize(mut request.code)
+    display(invoke(request)?, false)?
+}
+
+priv fn read_input(c: Command) -> Input needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Problem } {
+    if c.action != "tailnet connect" && c.action != "login start" && c.action != "login finish" {
+        return Input {}
+    }
+    if !c.json && c.action == "tailnet connect" && std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.write_out("Use an ephemeral, reusable Tailscale key tagged tag:boiler.\n")?
+        return Input { secret: input("Tailscale auth key > ", 512)? }
+    }
+    if !c.json || std.sys.Stdio.is_tty(0) {
+        fail Problem { message: "use ssh -T with --json and pass one JSON object on stdin, or ssh -t for a hidden prompt" }
+    }
+    let bytes = std.sys.Stdio.read_all_bytes(2048)?
+    defer bytes.zeroize()
+    let text = bytes.to_str() ?? fail Problem { message: "invalid input" }
+    defer std.text.zeroize(mut text)
+    std.json.decode<Input>(text) ?? fail Problem { message: "invalid JSON input" }
+}
+
+priv fn session(original: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { std.sys.IoError, Problem } {
+    let c = parse(if original.is_empty() { "whoami" } else { original.clone() }) ?? fail Problem { message: "unsupported Boiler command" }
+    let path = std.sys.Env.var("SSH_USER_AUTH") ?? fail Problem { message: "missing SSH credentials" }
+    let info = std.sys.Fs.read_text(path) ?? fail Problem { message: "unreadable SSH credentials" }
+    let key = signed_key(info) ?? fail Problem { message: "expected one verified Ed25519 key" }
+    let ip = peer(std.sys.Env.var("SSH_CONNECTION") ?? "") ?? fail Problem { message: "expected IPv4 SSH connection" }
+    let identity = invoke(Request { action: "whoami", key: key.clone(), ip: ip.clone() })?
+    if identity.body.state == "error" { return display(identity, c.json)? }
+    let current = role(identity.body)?
+    if !allowed(current, c.action) { fail Problem { message: "this key cannot perform the requested operation" } }
+    if original.is_empty() && current is .Unknown {
+        if !std.sys.Stdio.is_tty(0) { fail Problem { message: "use ssh -t to register this key or login start --json" } }
+        return enroll(key, ip)?
+    }
+    if c.action == "whoami" { return display(identity, c.json)? }
+    let fields = read_input(c)?
+    defer std.text.zeroize(mut fields.secret)
+    defer std.text.zeroize(mut fields.code)
+    let request = Request { action: c.action.clone(), key, ip, target: c.target.clone() }
+    if c.action == "tailnet connect" { request.secret = fields.secret.clone() }
+    if c.action == "login start" { request.email = fields.email.clone() }
+    if c.action == "login finish" {
+        request.challenge = fields.challenge.clone()
+        request.code = fields.code.clone()
+    }
+    defer std.text.zeroize(mut request.secret)
+    defer std.text.zeroize(mut request.code)
+    display(invoke(request)?, c.json)?
+}
+
+priv fn reject(original: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if original.ends_with(" --json") {
+        let _ = std.sys.Stdio.write_out("${std.json.encode(Reply { state: "error", message: message.clone() })}\n") ?? return 1u8
+    } else {
+        std.sys.Stdio.eprintln(message)
+    }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "authorize" {
+            let .Some(key) = public_key(args[1], args[2]) else { return 1u8 }
+            // This lookup can run before proof of possession. No account
+            // lookup, email, side effects, or worker access at this point.
+            let _ = std.sys.Stdio.write_out("restrict,pty $key\n") ?? return 1u8
+            return 0u8
+        }
+        if args.len() != 1 || args[0] != "session" { return 1u8 }
+        let original = std.sys.Env.var("SSH_ORIGINAL_COMMAND") ?? ""
+        session(original) catch {
+            Problem { message } => reject(original, message),
+            std.sys.IoError { .. } => reject(original, "gateway I/O failure"),
+        }
+    }
+}

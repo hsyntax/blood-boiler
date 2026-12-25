@@ -1,0 +1,209 @@
+namespace gateway;
+
+/// Model the OTP row before the independent key/account uniqueness checks.
+/// The two challenge proofs are distinct. Time is the request timestamp used
+/// in Accounts.finish, including the exact expiration boundary. An expired
+/// row may stay in DynamoDB for any length of time.
+@derive(Copy, Eq, Hash)
+priv struct Challenge {
+    priv now: u64 = 299,
+    priv failures: u64 = 0,
+    priv consumed: bool = false,
+    priv bad_grant: bool = false,
+}
+
+@derive(Copy)
+priv enum ProofFault { None, Key, Challenge, Expiry, Attempts, Replay }
+
+@derive(Copy)
+priv struct ProofCheck { priv omit: ProofFault = .None }
+
+impl verify.Named<str> for ProofCheck {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Challenge, str> for ProofCheck {
+    fn init(_m: Self, mut out: Vec<Challenge>) { out.push(Challenge {}) }
+    fn actions(_m: Self, _s: Challenge, mut out: Vec<str>) {
+        for a in ["expire", "wrong code", "other key", "other challenge", "verify"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: Challenge, a: str) -> Option<Challenge> {
+        let n = s
+        if a == "expire" { n.now = 300; return .Some(n) }
+        if s.consumed && !(m.omit is .Replay) { return .None }
+        if s.now >= 300 && !(m.omit is .Expiry) { return .None }
+        if s.failures >= 5 && !(m.omit is .Attempts) { return .None }
+        if a == "other key" && !(m.omit is .Key) { return .None }
+        if a == "wrong code" || (a == "other challenge" && !(m.omit is .Challenge)) {
+            n.failures = std.num.min(5u64, s.failures + 1)
+        } else {
+            n.consumed = true
+            n.bad_grant = a != "verify" || s.consumed || s.now == 300 || s.failures == 5
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Challenge, mut broken: Vec<verify.FailureId>) {
+        if s.bad_grant {
+            broken.push(verify.FailureId.invariant("challenge", .Custom("invalid redemption")))
+        }
+    }
+}
+
+test "the same proof cannot be transferred, replayed or used after lockout or expiry" {
+    let spec = verify.spec<ProofCheck, Challenge, str>(ProofCheck {})
+    let graph = spec.explore(.{ name: "OTP", deadlock: false })
+    let last_try = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.consumed && s.failures == 4 { last_try = true }
+    }
+    assert last_try
+    for omit in [ProofFault.Key, .Challenge, .Expiry, .Attempts, .Replay] {
+        let bad = verify.spec<ProofCheck, Challenge, str>(ProofCheck { omit })
+        verify.assert_all_break([
+            verify.breaks("omit OTP check", bad.try_explore(.{ name: "OTP", deadlock: false }).verdict,
+                op: .Some("challenge"), kind: .Some(.Custom("invalid redemption"))),
+        ])
+    }
+}
+
+/// Two challenge holders can both complete the read phase before either
+/// commits. The first two cases share a mailbox. The last case uses the same
+/// key for two mailboxes, one of which already has an owner. Enrollment
+/// creates just the first owner. Later explicit promotions are out of scope.
+@derive(Copy, Eq, Hash)
+priv enum Race { NewMailbox, LastSpace, TwoMailboxes }
+
+@derive(Copy, Eq, Hash)
+priv struct Candidate {
+    priv snapshot: Option<u64> = .None,
+    priv role: Role = .Unknown,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Signup {
+    priv race: Race,
+    priv left: Candidate = Candidate {},
+    priv right: Candidate = Candidate {},
+    priv exhausted: bool = false,
+    priv denied_access_used: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct Operation { priv verb: str, priv left: bool }
+
+@derive(Copy)
+priv enum SignupFault { None, IgnoreKey, IgnoreMailbox, IgnoreRevision, RecycleRevoked, IgnoreQuota }
+
+@derive(Copy)
+priv struct Registration { priv fault: SignupFault = .None }
+
+impl verify.Named<Operation> for Registration {
+    fn action_name(_m: Self, a: Operation) -> str {
+        let side = if a.left { "left" } else { "right" }
+        "$side ${a.verb}"
+    }
+}
+
+priv fn registered(c: Candidate) -> bool { !(c.role is .Unknown) }
+
+/// With only additions, a mailbox's key count is also a revision. Revoking
+/// leaves a tombstone and never frees an address or an account key slot.
+priv fn membership(s: Signup, left: bool) -> u64 {
+    if s.race is .TwoMailboxes { return if left { 1u64 } else { 0u64 } }
+    let count = if s.race is .LastSpace { 63u64 } else { 0u64 }
+    if registered(s.left) { count += 1 }
+    if registered(s.right) { count += 1 }
+    count
+}
+
+impl verify.Model<Signup, Operation> for Registration {
+    fn init(_m: Self, mut out: Vec<Signup>) {
+        for race in [Race.NewMailbox, .LastSpace, .TwoMailboxes] { out.push(Signup { race }) }
+    }
+    fn actions(_m: Self, _s: Signup, mut out: Vec<Operation>) {
+        for left in [false, true] {
+            for verb in ["read", "commit", "revoke", "provision", "exhaust"] {
+                out.push(Operation { verb: verb.clone(), left })
+            }
+        }
+    }
+    fn step(m: Self, s: Signup, a: Operation) -> Option<Signup> {
+        let n = s
+        let c = if a.left { s.left } else { s.right }
+        let other = if a.left { s.right } else { s.left }
+        let size = membership(s, a.left)
+        let same_key = s.race is .TwoMailboxes && registered(other)
+        let reuse = m.fault is .RecycleRevoked && other.role is .Revoked
+        match a.verb {
+            "read" => {
+                if !allowed(c.role, "login finish") || c.snapshot is .Some || size >= 64 { return .None }
+                if same_key && !reuse { return .None }
+                c.snapshot = .Some(size)
+            },
+            "commit" => {
+                let .Some(read) = c.snapshot else { return .None }
+                if same_key && !reuse && !(m.fault is .IgnoreKey) { return .None }
+                let conflict = if read == 0 { !(m.fault is .IgnoreMailbox) } else { !(m.fault is .IgnoreRevision) }
+                // On conflict a fresh read can retry the original, still-live OTP.
+                c.snapshot = .None
+                if size == read || !conflict { c.role = if read == 0 { .Owner } else { .Agent } }
+            },
+            "revoke" => {
+                if !(c.role is .Agent) { return .None }
+                c.role = .Revoked
+            },
+            "exhaust" => {
+                if !registered(c) { return .None }
+                n.exhausted = true
+            },
+            "provision" => {
+                if !allowed(c.role, "provision") { return .None }
+                if s.exhausted && !(m.fault is .IgnoreQuota) { return .None }
+                n.denied_access_used = s.exhausted || c.role is .Revoked || !registered(c)
+            },
+            _ => return .None,
+        }
+        if a.left { n.left = c } else { n.right = c }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Signup, mut broken: Vec<verify.FailureId>) {
+        if s.race is .TwoMailboxes && registered(s.left) && registered(s.right) {
+            broken.push(verify.FailureId.invariant("signup", .Custom("key used twice")))
+        }
+        if s.race is .NewMailbox && s.left.role is .Owner && s.right.role is .Owner {
+            broken.push(verify.FailureId.invariant("signup", .Custom("duplicate owner")))
+        }
+        if membership(s, true) > 64 {
+            broken.push(verify.FailureId.invariant("signup", .Custom("key quota exceeded")))
+        }
+        if s.denied_access_used {
+            broken.push(verify.FailureId.invariant("signup", .Custom("unauthorized worker")))
+        }
+    }
+}
+
+test "concurrent registration preserves key uniqueness, the first owner and the account limits" {
+    let spec = verify.spec<Registration, Signup, Operation>(Registration {})
+    let graph = spec.explore(.{ name: "concurrent enrollment", deadlock: false })
+    let conflict = false
+    let joined = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.race is .NewMailbox && s.left.snapshot == .Some(0) && s.right.role is .Owner { conflict = true }
+        if s.race is .NewMailbox && s.left.role is .Agent && s.right.role is .Owner { joined = true }
+    }
+    assert conflict && joined
+    for fault in [SignupFault.IgnoreKey, .IgnoreMailbox, .IgnoreRevision, .RecycleRevoked, .IgnoreQuota] {
+        let reason = match fault {
+            .IgnoreMailbox => "duplicate owner",
+            .IgnoreRevision => "key quota exceeded",
+            .IgnoreQuota => "unauthorized worker",
+            _ => "key used twice",
+        }
+        let bad = verify.spec<Registration, Signup, Operation>(Registration { fault })
+        verify.assert_all_break([
+            verify.breaks("omit enrollment check", bad.try_explore(.{ name: "racing writes", deadlock: false }).verdict,
+                op: .Some("signup"), kind: .Some(.Custom(reason))),
+        ])
+    }
+}

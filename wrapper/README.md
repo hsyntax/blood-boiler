@@ -1,6 +1,6 @@
 # Blood and Cargo clients
 
-The Blood and [Cargo](#rust-and-cargo) shims share a controller configuration. Install each shim separately.
+The Blood and [Cargo](#rust-and-cargo) shims share a remote connection configuration. Install each shim separately.
 
 ## Install or update
 
@@ -25,7 +25,25 @@ install -Dm755 dist/blood "$HOME/.local/blood-boiler/bin/blood"
 
 **Updates stop here.** Keep the worker and client on matching versions.
 
-## Enable for shells, scripts and agents
+## Hosted Boiler
+
+Install the shims and put them first on `PATH`. Use an Ed25519 key outside your source trees. Replace the example hostname with the gateway address or an OpenSSH host alias. Verify the gateway host key fingerprint with the service operator on first use.
+
+```sh
+export BOILER_GATEWAY=boiler.example.com
+export BOILER_IDENTITY="$HOME/.ssh/id_ed25519"
+ssh -o IdentitiesOnly=yes -i "$BOILER_IDENTITY" "boiler@$BOILER_GATEWAY"
+```
+
+Complete the email prompt for a new key. If the key has a passphrase, load it into your local SSH agent before invoking a shim. The key path must be absolute and contain only letters, digits, dots, hyphens, underscores and slashes. The gateway may also be an alias in your SSH configuration. Use a dedicated alias without extra identity files.
+
+Run `BOILER_REMOTE=always blood check` in a trusted Blood project or `BOILER_REMOTE=always cargo build --locked` in a Rust project. Hosted clients use OpenSSH and rsync. Public workers need no AWS or Tailscale client. For a tailnet worker, connect your machine to the configured tailnet and allow TCP 22 to the worker.
+
+The shim requests a worker with `provision --json`. It checks the gateway host key, then verifies the worker's host certificate against the returned CA and instance ID. Each build uses its own temporary SSH configuration and connection. Uploads, lease renewals and downloads all use that connection, so an active build can outlive the login certificate. Losing the connection can require a new invocation.
+
+`BOILER_GATEWAY` takes precedence over the self-hosted settings. Hosted connection and authentication failures stop the build even in `auto` mode. Unsupported commands and flags still run locally. Unset `BOILER_GATEWAY` to return to self-hosted routing.
+
+## Enable self-hosting for shells, scripts and agents
 
 **First install only.** Review the [requirements](../README.md#requirements) and [upload rules](#input-boundary).
 Any project can now upload source and incur AWS charges.
@@ -89,10 +107,10 @@ Local fallback and downloaded programs use the client's resource limits. Out-of-
 
 Check stderr for the routing decision. Diagnostics may show remote paths.
 
-- **Configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the AWS CLI region. Without a target, `auto` runs locally.
+- **Self-hosted configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the AWS CLI region. Without a target, `auto` runs locally.
 - **Project.** Use a Blood workspace or package in a Git working tree with rsync 3.1+, a POSIX shell and `sha256sum`. For ordinary builds, the local and deployed compiler digests must match.
 - **Command.** Absolute source paths, explicit stores, frozen queries, extra output files and [client-specific settings](src/main.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. See the [supported flags](src/plan.blood).
-- **Worker.** In `auto`, acquisition failures, tracked exclusions and compiler mismatches can trigger fallback. For `run`, your temporary directory must allow execution.
+- **Self-hosted worker.** In `auto`, acquisition failures, tracked exclusions and compiler mismatches can trigger fallback. For `run`, your temporary directory must allow execution.
 
 </details>
 
@@ -111,7 +129,7 @@ Ctrl-C, TERM, HUP or two consecutive failed lease renewals trigger cancellation.
 
 On Linux x86-64, keep the rustup proxies in `~/.cargo/bin` or set `CARGO_REAL` to the absolute path of the real Cargo proxy alongside `rustc`. Keep the installed filename `cargo`, since the wrapper uses the executable name to select the toolchain.
 
-Use the [same controller configuration](#enable-for-shells-scripts-and-agents) and put `~/.local/bin` ahead of `~/.cargo/bin` on PATH. Run these commands from the repository root. The link command leaves an existing installation untouched.
+Use the same [hosted](#hosted-boiler) or [self-hosted](#enable-self-hosting-for-shells-scripts-and-agents) settings for both tools and put `~/.local/bin` ahead of `~/.cargo/bin` on PATH. Run these commands from the repository root. The link command leaves an existing installation untouched.
 
 ```sh
 install -Dm755 dist/cargo "$HOME/.local/blood-boiler/bin/cargo"

@@ -103,8 +103,12 @@ priv fn describe(filters: str) -> Vec<Worker> needs { Api } fails { Problem } {
     workers
 }
 
-priv fn recover(token: str) -> str needs { Api } fails { Problem } {
-    let workers = describe("Filter.2.Name=client-token&Filter.2.Value.1=${escape(token)}")?
+priv fn recover(cfg: Config, token: str) -> str needs { Api } fails { Problem } {
+    let filters = "Filter.2.Name=client-token&Filter.2.Value.1=${escape(token)}"
+    filters.push("&Filter.3.Name=tag%3AProject&Filter.3.Value.1=${escape(cfg.project)}")
+    filters.push("&Filter.4.Name=tag%3ARole&Filter.4.Value.1=worker")
+    filters.push("&Filter.5.Name=tag%3Aaws%3Aec2launchtemplate%3Aid&Filter.5.Value.1=${escape(cfg.template)}")
+    let workers = describe(filters)?
     if workers.is_empty() { return "" }
     if workers.len() > 1 { fail Problem { message: "multiple instances for client token" } }
     workers[0].id.clone()

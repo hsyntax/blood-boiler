@@ -72,3 +72,19 @@ variable "dist" {
   type        = string
   default     = "../dist"
 }
+
+variable "hosted" {
+  description = "Dedicated tenant stack managed by the hosted gateway. Use separate state for each tenant."
+  type        = bool
+  default     = false
+}
+
+variable "enrollment_function" {
+  description = "Base name of the same-region enrollment Lambda. Its alias must match the hosted project name."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.hosted ? can(regex("^[a-zA-Z0-9_-]{1,64}$", var.enrollment_function)) && var.enrollment_function != var.name : var.enrollment_function == ""
+    error_message = "Hosted projects require a separate unqualified enrollment function name. Leave it empty when self-hosting."
+  }
+}

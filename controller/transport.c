@@ -77,9 +77,12 @@ uint64_t boiler_request(const char *action, const unsigned char *body, size_t le
     if (curl_easy_perform(client) != CURLE_OK ||
         curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK) goto done;
     if (next) {
-        struct curl_header *id = NULL;
-        if (curl_easy_header(client, "Lambda-Runtime-Aws-Request-Id", 0, CURLH_HEADER, -1, &id) != CURLHE_OK ||
-            !append("\036", 1, 1, &b) || !append(id->value, 1, strlen(id->value), &b)) goto done;
+        const char *names[] = {"Lambda-Runtime-Aws-Request-Id", "Lambda-Runtime-Invoked-Function-Arn"};
+        for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
+            struct curl_header *field = NULL;
+            if (curl_easy_header(client, names[i], 0, CURLH_HEADER, -1, &field) != CURLHE_OK ||
+                !append("\036", 1, 1, &b) || !append(field->value, 1, strlen(field->value), &b)) goto done;
+        }
     }
     *status = (uint64_t)code;
 done:

@@ -2,6 +2,10 @@
 
 Run these checks from the repository root with the [local build tools](../packaging/README.md#requirements). Set `BLOOD_REAL` if your original compiler is outside `~/.blood/bin`. The loopback tests build the clients and worker locally and use real rsync over a [simulated Tailscale connection](loopback/main.blood). They need no AWS credentials or deployed worker.
 
+## Hosted SSH loopback
+
+Run [`./wrapper/test-hosted.sh`](test-hosted.sh) on Linux with OpenSSH client and server, Python 3, jq and a stable Rust toolchain. It starts an unprivileged SSH server on localhost, generates temporary user and host certificates, and exercises the worker's forced command with real rsync traffic. A fixture supplies the gateway response and redirects the simulated worker IP to localhost. The test checks Blood and Cargo artifacts, one connection per build, refusal of mismatched host principals and CAs, and rejection of unauthorized commands and network modes.
+
 ## Cargo loopback test
 
 Run [`./wrapper/test-cargo.sh`](test-cargo.sh) with a numbered stable Rust toolchain and Clippy installed via rustup, `flock` and a readable `/proc/locks`. The dependency-free workspace exercises Cargo commands, artifact downloads and incremental rebuilds with backdated edits. The test also checks rustup locking during a failed installation, [checkpoint ordering](../docs/verification.md#the-checkpoint-race) and propagation of remote exit code 75 without local replay.

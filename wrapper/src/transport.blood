@@ -64,6 +64,7 @@ priv fn acquire(tmp: str, config: Controller) -> str needs { std.sys.Process, st
 
 priv struct Session {
     priv host: str,
+    priv ssh_config: str,
     priv worker: str,
     priv manifest_ns: u64,
     priv requested: u64,
@@ -74,8 +75,20 @@ priv struct Session {
     priv dir: str,
 }
 
+priv fn ssh_args(s: Session) -> Vec<str> {
+    if s.ssh_config.is_empty() { return ["tailscale", "ssh", "builder@${s.host}"] }
+    ["ssh", "-F", s.ssh_config.clone(), s.host.clone()]
+}
+
+priv fn remote_shell(s: Session) -> str {
+    if s.ssh_config.is_empty() { return RSH }
+    "ssh -F ${s.ssh_config}"
+}
+
 priv fn action_command(s: Session, action: str) -> std.sys.Command {
-    std.sys.argv_command(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()])
+    let cmd = std.sys.argv_command(ssh_args(s))
+    for a in [s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()] { cmd.args.push(a.clone()) }
+    cmd
 }
 
 priv fn call(s: Session, action: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
@@ -271,11 +284,11 @@ priv fn prepare_manifest(root: str, tmp: str, cargo: bool) needs { std.sys.Proce
 
 /// --files-from alone leaves stale siblings on the receiver. Walk the
 /// allowlisted tree so --delete-excluded also removes newly ignored files.
-priv fn source_command(root: str, tmp: str, destination: str, cargo: bool) -> Vec<str> {
+priv fn source_command(root: str, tmp: str, destination: str, cargo: bool, rsh: str = RSH) -> Vec<str> {
     // Cargo compares source mtimes to local build fingerprints. Stamp changes
     // on arrival, even when an edit predates the previous remote build.
     let flags = if cargo { "-rlpc" } else { "-rltpc" }
-    let cmd: Vec<str> = ["rsync", "-e", RSH, flags, "--safe-links", "--delete-excluded", "--from0"]
+    let cmd: Vec<str> = ["rsync", "-e", rsh.clone(), flags, "--safe-links", "--delete-excluded", "--from0"]
     for pattern in exclusions(cargo) { cmd.push("--exclude=$pattern") }
     cmd.push("--include-from=$tmp/include")
     cmd.push("--exclude=*")
@@ -303,6 +316,7 @@ priv fn run_session(s: Session, tmp: str, request: Request, mut output: str, p: 
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
+    defer disconnect(s)
     let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer close_watcher(move watch)
     let pulse = Pulse {}
@@ -323,16 +337,16 @@ priv fn run_session(s: Session, tmp: str, request: Request, mut output: str, p: 
     notice("Worker ready · ${elapsed(std.sys.Clock.now() - s.requested)}")
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     let started = std.sys.Clock.now()
-    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", cargo))?
+    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", cargo, remote_shell(s)))?
     let upload_ns = std.sys.Clock.now() - started
     notice(sync_timing(s.manifest_ns, upload_ns, (std.sys.Env.var("BLOOD_BOILER_TIMING") ?? "") == "1"))
-    upload(s, watch, mut pulse, ["rsync", "-e", RSH, "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
-    let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
+    upload(s, watch, mut pulse, ["rsync", "-e", remote_shell(s), "--", "$tmp/request.json", "${s.host}:${s.dir}/request.json"])?
+    let command = ssh_args(s)
     if !seed.is_empty() {
         let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
         let binary = "$ws/seed"
         if !safe_path(binary) { fail Problem { message: "invalid seed path" } }
-        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
+        upload(s, watch, mut pulse, ["rsync", "-e", remote_shell(s), "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
         command.push("env")
         command.push("BLOOD_REAL=$binary")
         command.push("BLOOD_STD_STORE=0")
@@ -347,7 +361,7 @@ priv fn run_session(s: Session, tmp: str, request: Request, mut output: str, p: 
     if code == 0 && binaries {
         output = fetch_binaries(s, watch, mut pulse, result.stdout, p)?
     } else if code == 0 && output != "" {
-        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
+        upload(s, watch, mut pulse, ["rsync", "-e", remote_shell(s), "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
     interrupted(watch)?
     release(s, "release")

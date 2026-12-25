@@ -26,7 +26,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
     }
 
     fn actions(_m: Self, _s: Snapshot, mut out: Vec<str>) {
-        for action in ["time", "acquire", "lost launch", "tick", "busy", "idle", "drained", "stale heartbeat", "stale drain"] {
+        for action in ["time", "acquire", "lost launch", "stop", "tick", "busy", "idle", "drained", "stale heartbeat", "stale drain"] {
             out.push(action.clone())
         }
     }
@@ -48,11 +48,12 @@ impl verify.Model<Snapshot, str> for LeaseModel {
             "stale drain" => Event { action: "drained", instance: "i-old" },
             "drained" => Event { action: "drained", instance: "i-123" },
             "tick" => Event { action: "tick" },
+            "stop" => Event { action: "stop" },
             _ => Event { action: "acquire" },
         }
         let token = lease.token.clone()
         let assigned = !lease.instance.is_empty()
-        let fenced = lease.terminating || lease.draining != 0
+        let fenced = lease.terminating || lease.draining != 0 || lease.stopping
         let request = if token.is_empty() { "first" } else { "retry" }
         let cfg = config()
         cfg.idle = m.idle
@@ -70,7 +71,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
             if action != "lost launch" { lease.instance = "i-123" }
         }
         if decision is .Serve {
-            if fenced || !assigned || !valid_host(lease.host) || elapsed(s.now, lease.heartbeat) >= 90 {
+            if fenced || action == "stop" || !assigned || !valid_host(lease.host) || elapsed(s.now, lease.heartbeat) >= 90 {
                 return violation(s, "served an unavailable worker")
             }
         }

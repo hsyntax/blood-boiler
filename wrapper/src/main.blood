@@ -70,11 +70,12 @@ priv fn workspace_id(root: str, cargo: bool) -> str needs { std.sys.Env, std.sys
 @derive(std.Json)
 priv struct Controller { priv controller: str, priv aws_region: str }
 
-priv enum Target { Host(str), Lambda(Controller) }
+priv enum Target { Host(str), Lambda(Controller), Gateway(Gateway) }
 
 /// Only a user-owned setting or an explicit environment override can
 /// enable uploads. Never look for a controller in the project being built.
 priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if std.sys.Env.var("BOILER_GATEWAY") is .Some(alias) { return .Some(gateway_target(alias)?) }
     if std.sys.Env.var("BLOOD_BOILER_HOST") is .Some(host) { return .Some(.Host(host)) }
     if std.sys.Env.var("BLOOD_CONTROLLER") is .Some(controller) {
         return .Some(.Lambda(Controller { controller, aws_region: "" }))
@@ -105,6 +106,7 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     if !safe_path(worker) || !safe_path(base) { fail Problem { message: "invalid remote path" } }
     let location = match remote.target {
         .Host(_) => "Tailscale",
+        .Gateway(g) => g.alias.clone(),
         .Lambda(config) => if config.aws_region.is_empty() {
             std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "AWS"
         } else { config.aws_region.clone() },
@@ -121,9 +123,11 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
     let host = match remote.target {
         .Host(value) => value.clone(),
         .Lambda(config) => acquire(tmp, config)?,
+        .Gateway(g) => provision(tmp, root, g)?,
     }
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
-    let s = Session { host, worker, manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
+    let ssh_config = if remote.target is .Gateway { "$tmp/ssh" } else { "" }
+    let s = Session { host, worker, ssh_config, manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
         source: "$base/workspaces/$work/src", dir: "$base/jobs/$job" }
     s
 }
@@ -204,15 +208,16 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
             fail Problem { message: "choose a separate output for the new compiler" }
         }
     }
+    let allow_fallback = fallback && !(destination is .Gateway)
     let s = connect(root, path, Remote { cargo, base, job, target: destination }) catch {
         Problem { message, .. } => {
-            if fallback {
+            if allow_fallback {
                 return local(cargo, args, message)?
             }
             fail Problem { message: message.clone() }
         },
         std.sys.IoError { kind, path: problem } => {
-            if fallback {
+            if allow_fallback {
                 return local(cargo, args, "$problem: ${kind.message()}")?
             }
             fail std.sys.io(kind, problem)
@@ -228,7 +233,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     let submitted = false
     let result = run_session(s, path, request, mut output, p, seed, mut submitted) catch {
         Problem { message, code } => {
-            if may_fallback(mode, clean, submitted, code) {
+            if allow_fallback && may_fallback(mode, clean, submitted, code) {
                 return local(cargo, args, message)?
             }
             fail Problem { message, code }
