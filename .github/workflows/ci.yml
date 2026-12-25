@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [controller, worker, cache, wrapper]
+        component: [controller, worker, cache, wrapper, gateway, hosted]
     env:
       BOILER_REMOTE: never
     steps:
@@ -31,7 +31,7 @@ jobs:
         name: Install Blood 0.0.23 and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld libcurl4-openssl-dev rsync zstd dbus-user-session
+          sudo apt-get install -y clang lld libcurl4-openssl-dev libssl-dev openssh-server rsync zstd dbus-user-session
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
           echo '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz' | sha256sum -c -
@@ -47,7 +47,18 @@ jobs:
           "$BLOOD_REAL" check src/
           "$BLOOD_REAL" lint src/
           mkdir -p ../dist
-          "$BLOOD_REAL" build --release ${{ matrix.component }}.main -o ../dist/${{ matrix.component }}
+          entry=${{ matrix.component }}
+          if [[ $entry == hosted ]]; then entry=control; fi
+          "$BLOOD_REAL" build --release "$entry.main" -o "../dist/$entry"
+      - name: Verify SSH gateway
+        if: matrix.component == 'gateway'
+        run: |
+          ./gateway/test-sshd.sh
+      - name: Verify standalone account transactions
+        if: matrix.component == 'hosted'
+        run: |
+          sudo apt-get install -y python3-boto3 python3-cryptography
+          ./hosted/test.sh
       - name: Verify systemd quotas and slot ownership after process death
         if: matrix.component == 'worker'
         run: |
@@ -119,3 +130,10 @@ jobs:
           mkdir -p .terraform/test-dist
           touch .terraform/test-dist/{worker,cache,toolchain.tar.zst}
           terraform test -var=dist=.terraform/test-dist
+      - name: Verify standalone gateway infrastructure
+        working-directory: hosted/infra
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate
+          terraform test

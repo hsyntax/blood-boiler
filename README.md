@@ -11,6 +11,8 @@ After **10 idle minutes** (default), the worker saves Blood caches and crates.io
 
 ![The shim requests a worker from Lambda, syncs files and results over Tailscale SSH, and bypasses AWS for local commands.](docs/architecture.png)
 
+For browser-free signup and SSH key management, [build and test the standalone gateway](hosted/README.md#local-build-and-test). It runs independently of the build workers.
+
 ## Requirements
 
 | Component | Requirements |

@@ -1,0 +1,124 @@
+namespace control;
+
+// Two owners may try to revoke one another, or one may promote an
+// agent while the other revokes that owner or the agent. The initial
+// key reads precede the account reads, just as they do in authenticate.
+@derive(Copy, Eq, Hash)
+priv enum KeyRace { MutualRevocation, RevokePromoter, RevokeAgent }
+
+@derive(Copy, Eq, Hash)
+priv enum KeyPhase { Start, ReadCaller, Planned(KeyChange), Done }
+
+@derive(Eq, Hash)
+priv struct KeyRaceState {
+    priv race: KeyRace,
+    priv left: KeyPhase = .Start,
+    priv right: KeyPhase = .Start,
+    priv a: KeyRole = .Owner,
+    priv b: KeyRole = .Owner,
+    priv agent: KeyRole = .Agent,
+    priv rev: u64 = 1,
+    priv stale: bool = false,
+    priv restored: bool = false,
+}
+
+@derive(Copy)
+priv enum KeyFault { None, Caller, StaleTarget }
+
+@derive(Copy)
+priv struct KeyManagement { priv fault: KeyFault = .None }
+
+impl verify.Named<str> for KeyManagement {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<KeyRaceState, str> for KeyManagement {
+    fn init(_m: Self, mut out: Vec<KeyRaceState>) {
+        for race in [KeyRace.MutualRevocation, .RevokePromoter, .RevokeAgent] {
+            out.push(KeyRaceState { race })
+        }
+    }
+    fn actions(_m: Self, _s: KeyRaceState, mut out: Vec<str>) {
+        out.push("A")
+        out.push("B")
+    }
+    fn step(m: Self, s: KeyRaceState, action: str) -> Option<KeyRaceState> {
+        let n = s.clone()
+        let left = action == "A"
+        let phase = if left { s.left } else { s.right }
+        let caller = if left { s.a } else { s.b }
+        let promote = left && !(s.race is .MutualRevocation)
+        let agent_target = promote || s.race is .RevokeAgent
+        let target = if agent_target { s.agent } else if left { s.b } else { s.a }
+        let target_rev = if target is .Revoked || agent_target && target is .Owner { 2u64 } else { 1u64 }
+        let next = match phase {
+            .Start => {
+                if !(caller is .Owner) { return .None }
+                KeyPhase.ReadCaller
+            },
+            .ReadCaller => {
+                let change = plan_change(.Owner, target, false, promote, 1, s.rev, target_rev) ?? return .None
+                KeyPhase.Planned(change)
+            },
+            .Planned(change) => {
+                let id = if agent_target { "key/agent" } else if left { "key/B" } else { "key/A" }
+                let ops = key_writes(Config { table: "test" }, 10, "account", action, id, Map.new(), Map.new(), change)
+                let .ConditionCheck(auth) = ops[0] else { return .None }
+                let .Put(account) = ops[1] else { return .None }
+                let .Put(edited) = ops[2] else { return .None }
+                assert text(auth.key, "id") == "key/$action"
+                assert text(edited.item, "id") == id && text(account.item, "id") == "user/account"
+                if !(m.fault is .Caller) && auth.condition_expression == "rev = :rev AND attribute_not_exists(revoked)"
+                    && (caller is .Revoked || number(auth.expression_attribute_values, ":rev") != 1) { return .None }
+                if !(m.fault is .StaleTarget) {
+                    if account.condition_expression == .Some("rev = :v")
+                        && number(account.expression_attribute_values, ":v") != s.rev { return .None }
+                    if edited.condition_expression == .Some("rev = :v")
+                        && number(edited.expression_attribute_values, ":v") != target_rev { return .None }
+                }
+                let role = key_role(edited.item)
+                if agent_target { n.agent = role } else if left { n.b = role } else { n.a = role }
+                n.rev = number(account.item, "rev")
+                n.stale = caller is .Revoked
+                n.restored = target is .Revoked && role is .Owner
+                KeyPhase.Done
+            },
+            .Done => return .None,
+        }
+        if left { n.left = next } else { n.right = next }
+        .Some(n)
+    }
+    fn check(_m: Self, s: KeyRaceState, mut broken: Vec<verify.FailureId>) {
+        if s.stale { broken.push(verify.FailureId.invariant("keys", .Custom("stale caller"))) }
+        if s.a is .Revoked && s.b is .Revoked && !(s.agent is .Owner) {
+            broken.push(verify.FailureId.invariant("keys", .Custom("no remaining owner")))
+        }
+        if s.restored { broken.push(verify.FailureId.invariant("keys", .Custom("restored key"))) }
+    }
+}
+
+test "concurrent owner changes cannot orphan an account or restore revoked authority" {
+    let spec = verify.spec<KeyManagement, KeyRaceState, str>(KeyManagement {})
+    let graph = spec.explore(.{ name: "owner changes", deadlock: false })
+    let promoted = false
+    let stale = false
+    let revoked = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.a is .Revoked && s.left is .ReadCaller { stale = true }
+        if s.agent is .Owner { promoted = true }
+        if s.agent is .Revoked { revoked = true }
+    }
+    assert promoted && stale && revoked
+    for fault in [KeyFault.Caller, .StaleTarget] {
+        let bad = verify.spec<KeyManagement, KeyRaceState, str>(KeyManagement { fault })
+        let reason = match fault {
+            .Caller => "stale caller",
+            _ => "restored key",
+        }
+        verify.assert_all_break([
+            verify.breaks(reason, bad.try_explore(.{ name: "owner race", deadlock: false }).verdict,
+                op: .Some("keys"), kind: .Some(.Custom(reason.clone()))),
+        ])
+    }
+}

@@ -1,0 +1,29 @@
+# Standalone sshd for the gateway. Do not include a distribution sshd_config
+# or accept client-supplied environment variables.
+AddressFamily inet
+Port 22
+HostKey /etc/ssh/boiler_ed25519
+PidFile /run/boiler-sshd.pid
+AllowUsers boiler
+UsePAM yes
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PubkeyAcceptedAlgorithms ssh-ed25519
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/bin/boiler-gateway authorize %t %k
+AuthorizedKeysCommandUser nobody
+ExposeAuthInfo yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitUserEnvironment no
+PermitUserRC no
+DisableForwarding yes
+PermitTunnel no
+PermitTTY yes
+MaxAuthTries 4
+MaxSessions 1
+LoginGraceTime 30
+ChannelTimeout session=5m
+UnusedConnectionTimeout 30
+ForceCommand /usr/bin/timeout --kill-after=5s 7m /usr/local/bin/boiler-gateway session

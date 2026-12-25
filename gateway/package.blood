@@ -1,0 +1,17 @@
+Package {
+    name: "gateway"
+    src: "src"
+    entry: "gateway.main"
+    // std.os.unix_connect_nonblocking needs Libc. No application FFI symbols.
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "aws", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/core" } },
+        Dep { name: "lambda", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/lambda" } },
+        Dep { name: "aws.runtime", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/runtime" }, caps: [.Env, .Clock, .Random, .Scheduler] },
+        Dep { name: "aws.curl", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/curl" }, caps: [.Env, .Clock, .Random, .Scheduler], allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood },
+        Dep { name: "aws.mock", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/mock" } }
+    ]
+}

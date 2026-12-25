@@ -1,0 +1,101 @@
+#cloud-config
+# The Ubuntu ssh socket and the Boiler sshd must never share the same port.
+bootcmd:
+  - [systemctl, mask, --now, ssh.socket, ssh.service]
+write_files:
+  - path: /etc/boiler-gateway.json
+    encoding: b64
+    content: ${config}
+  - path: /etc/boiler-sshd
+    encoding: b64
+    content: ${sshd}
+  - path: /etc/systemd/system/boiler-api.socket
+    content: |
+      [Unit]
+      Description=Private gateway API socket
+      [Socket]
+      ListenStream=/run/boiler-api.sock
+      SocketMode=0600
+      SocketUser=boiler
+      Accept=yes
+      MaxConnections=64
+  - path: /etc/systemd/system/boiler-api@.service
+    content: |
+      [Unit]
+      Description=Invoke the hosted Boiler API
+      [Service]
+      User=boiler-api
+      ExecStart=/usr/local/bin/boiler-gateway invoke
+      StandardInput=socket
+      StandardOutput=socket
+      StandardError=null
+      RuntimeMaxSec=97
+      LimitCORE=0
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+      ProtectHome=yes
+      ProtectSystem=strict
+  - path: /usr/local/libexec/boiler-guard
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      set -eu
+      # Keep the instance profile out of user-facing SSH sessions. The
+      # isolated socket service handles the sole permitted Lambda request.
+      for user in boiler nobody; do
+          set -- OUTPUT -d 169.254.169.254/32 -m owner --uid-owner "$user" -j REJECT
+          iptables -w -C "$@" 2>/dev/null || iptables -w -I "$@"
+      done
+      if test -e /etc/boiler-trusted-tailnet.json; then
+          # Only accept CGNAT SSH source addresses over the authenticated TUN device.
+          set -- INPUT -p tcp --dport 22 -s 100.64.0.0/10 ! -i tailscale0 -j DROP
+          iptables -w -C "$@" 2>/dev/null || iptables -w -I "$@"
+      fi
+      install -d -m 0755 /run/sshd
+      /usr/sbin/sshd -t -f /etc/boiler-sshd
+  - path: /etc/systemd/system/boiler-sshd.service
+    content: |
+      [Unit]
+      Description=Boiler SSH gateway
+      Requires=boiler-api.socket
+      After=network-online.target boiler-api.socket
+      [Service]
+      ExecStartPre=/usr/local/libexec/boiler-guard
+      ExecStart=/usr/sbin/sshd -D -e -f /etc/boiler-sshd
+      Restart=on-failure
+      RestartSec=5
+      LimitCORE=0
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - |
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o Acquire::Retries=4 update
+    apt-get -y --no-install-recommends install python3-boto3 openssh-server iptables libcurl4t64
+    # No local password, writable home, API credentials in user data, or
+    # access to the operator's SSH account.
+    install -d -o root -g root -m 0755 /var/empty/boiler
+    useradd --system --no-create-home --home-dir /var/empty/boiler --shell /bin/sh boiler
+    useradd --system --no-create-home --home-dir /var/empty/boiler --shell /usr/sbin/nologin boiler-api
+    umask 077
+    /usr/bin/python3 -I - <<'PY'
+    import base64, hashlib, json, pathlib, subprocess
+    import boto3
+    cfg = json.loads(base64.b64decode("${setup}"))
+    aws = boto3.Session(region_name=cfg["region"])
+    binary = pathlib.Path("/usr/local/bin/boiler-gateway")
+    aws.client("s3").download_file(cfg["bucket"], cfg["key"], str(binary))
+    if hashlib.sha256(binary.read_bytes()).hexdigest() != cfg["digest"]:
+        raise SystemExit("gateway checksum mismatch")
+    binary.chmod(0o755)
+    host = pathlib.Path("/etc/ssh/boiler_ed25519")
+    key = aws.client("secretsmanager").get_secret_value(SecretId=cfg["secret"])["SecretString"]
+    host.write_text(key.rstrip() + "\n")
+    host.chmod(0o600)
+    pub = subprocess.check_output(["ssh-keygen", "-y", "-P", "", "-f", str(host)])
+    if not pub.startswith(b"ssh-ed25519 "):
+        raise SystemExit("expected an Ed25519 host key")
+    PY
+    systemctl daemon-reload
+    systemctl enable --now boiler-sshd.service

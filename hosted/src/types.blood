@@ -1,0 +1,26 @@
+namespace control;
+
+priv struct Config {
+    priv table: str,
+    priv otp_key: str = "",
+    priv from_email: str = "",
+    priv prefix: str = "",
+}
+
+priv struct Problem { priv message: str, priv conflict: bool = false }
+
+priv fn require(ok: bool, message: str) fails { Problem } {
+    if !ok { fail Problem { message: message.clone() } }
+}
+
+@derive(std.Json)
+priv struct Request {
+    priv action: str = "",
+    priv key: str = "",
+    priv ip: str = "",
+    priv email: str = "",
+    priv target: str = "",
+    priv challenge: str = "",
+    priv code: str = "",
+    priv trusted_peer: str = "",
+}

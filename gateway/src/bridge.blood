@@ -1,0 +1,111 @@
+namespace gateway;
+
+priv const TRUST_POLICY: str = "/etc/boiler-trusted-tailnet.json"
+
+@derive(std.Json)
+priv struct BridgeConfig {
+    priv r#region: str,
+    priv r#function: str,
+}
+
+@derive(std.Json)
+priv struct TrustedTailnet {
+    priv tailnet: str,
+    priv users: Vec<str>,
+}
+
+priv fn bridge_config(settings: BridgeConfig) -> aws.Config fails { aws.Error } {
+    let cfg = aws.Config.default_for_region(settings.r#region)?
+    cfg.timeout_ms = 90000
+    cfg.max_attempts = 1
+    cfg
+}
+
+priv fn tailnet_ip(ip: str) -> bool {
+    if !canonical_ip(ip) || !ip.starts_with("100.") { return false }
+    let n = std.num.parse_u64(ip.split(".")[1]) ?? return false
+    n >= 64 && n < 128
+}
+
+/// An allowlisted user must own the exact source address on this gateway's
+/// tailnet. Tagged devices, subnet routes and public sessions get no bypass.
+priv fn verified_peer(source: str, destination: str, policy: TrustedTailnet, status: str, who: str)
+    -> str fails { std.json.Bad } {
+    if !tailnet_ip(source) || !tailnet_ip(destination) || policy.tailnet.is_empty() { return "" }
+    let local = std.json.Cursor.new(status)
+    if local.field("BackendState")?.as_str()? != "Running" ||
+        local.field("CurrentTailnet")?.field("StableID")?.as_str()? != policy.tailnet { return "" }
+    let addresses: Vec<str> = local.field("TailscaleIPs")?.decode()?
+    if !addresses.contains(destination) { return "" }
+    let identity = std.json.Cursor.new(who)
+    let user = identity.field("UserProfile")?.field("ID")?.as_u64()?
+    let node = identity.field("Node")?
+    if user == 0 || node.field("User")?.as_u64()? != user || !policy.users.contains("$user") { return "" }
+    if node.get_field("Tags")? is .Some(field) {
+        let tags: Option<Vec<str>> = field.decode()?
+        if tags is .Some(values) && !values.is_empty() { return "" }
+    }
+    let routes: Vec<str> = node.field("Addresses")?.decode()?
+    if !routes.contains("$source/32") { return "" }
+    "${policy.tailnet}/$user"
+}
+
+priv fn tailscale(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) { fail Problem { message: "Tailscale lookup failed" } }
+    result.stdout
+}
+
+priv fn bridge_request(raw: str) -> Request needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let invalid = Problem { message: "Invalid gateway request" }
+    let message = std.json.decode<SocketRequest>(raw) ?? fail invalid
+    if !canonical_ip(message.request.ip) || !canonical_ip(message.destination) { fail invalid }
+    let req = message.request
+    req.trusted_peer = ""
+    if req.action != "whoami" || !tailnet_ip(req.ip) { return req }
+    let destination = message.destination
+    if !tailnet_ip(destination) || !std.sys.Fs.exists(TRUST_POLICY)? { return req }
+    let bad_policy = Problem { message: "Invalid tailnet configuration" }
+    let contents = std.sys.Fs.read_text(TRUST_POLICY) ?? fail bad_policy
+    let policy = std.json.decode<TrustedTailnet>(contents) ?? fail bad_policy
+    let status = tailscale(["/usr/bin/tailscale", "status", "--json"])?
+    let who = tailscale(["/usr/bin/tailscale", "whois", "--json", req.ip.clone()])?
+    req.trusted_peer = verified_peer(req.ip, destination, policy, status, who) ?? ""
+    req
+}
+
+priv fn invoke_api(name: str, req: Request) -> str needs { lambda.Client } fails { Problem, aws.Error } {
+    let invalid = Problem { message: "Expected unqualified API function name" }
+    if name.is_empty() || name.len() > 64 { fail invalid }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+            fail invalid
+        }
+    }
+    let encoded = std.json.encode(req)
+    defer std.text.zeroize(mut encoded)
+    let result = lambda.Client.invoke(lambda.InvokeInput {
+        function_name: name.clone(), payload: std.bytes.of_str(encoded),
+    })?
+    let failed = Problem { message: "Gateway API unavailable" }
+    if result.status_code != 200 || result.function_error.is_some() || result.payload.len() >= RESPONSE_LIMIT { fail failed }
+    std.text.from_utf8(result.payload) ?? fail failed
+}
+
+priv fn bridge(name: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, lambda.Client }
+    fails { std.sys.IoError, Problem, aws.Error } {
+    let bytes = std.sys.Stdio.read_all_bytes(REQUEST_LIMIT)?
+    defer bytes.zeroize()
+    let raw = bytes.to_str() ?? fail Problem { message: "Invalid gateway input" }
+    defer std.text.zeroize(mut raw)
+    let req = bridge_request(raw)?
+    defer std.text.zeroize(mut req.code)
+    let response = invoke_api(name, req)?
+    std.sys.Stdio.write_out(response)?
+    0
+}
