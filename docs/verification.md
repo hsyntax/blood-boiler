@@ -1,6 +1,6 @@
 # Build protocol verification
 
-[Run the Blood suites](../packaging/README.md#try-it-locally) locally. The graph tests explore every reachable state in each finite model. The Cargo argument, environment and artifact tests sample inputs with fixed seeds.
+[Run the Blood suites](../packaging/README.md#run-the-tests). The graph tests explore every reachable state in each finite model. The Cargo argument, environment and artifact tests sample inputs with fixed seeds.
 
 ## What the models check
 

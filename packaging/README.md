@@ -6,18 +6,19 @@ Run these commands from the repository root.
 
 Use Linux x86-64, Blood 0.0.21 with the sealed standard library, Clang 16+, GNU tar, zstd, GNU coreutils, Git and rsync 3.1+. The controller requires libcurl headers and libraries (`libcurl4-openssl-dev` on Ubuntu 24.04).
 
-## Try it locally
+## Run the tests
 
-Run the four suites locally, including the [protocol models](../docs/verification.md). The [loopback tests](../wrapper/testing.md) also exercise file transfer and execution without a cloud account.
+Run all four suites, including the [protocol models](../docs/verification.md). Without a remote target, `auto` runs locally.
 
 ```sh
 (
-  export BOILER_REMOTE=never
   for component in controller worker cache wrapper; do
     (cd "$component" && blood pkg fetch && blood test src/ && blood check src/ && blood lint src/) || exit 1
   done
 )
 ```
+
+The [loopback tests](../wrapper/testing.md) exercise file transfer and execution without a cloud account.
 
 ## Build and deploy
 

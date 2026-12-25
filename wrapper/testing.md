@@ -22,7 +22,7 @@ For the optional self-hosting test, run `./wrapper/test-blood.sh /absolute/path/
 
 Run [`./wrapper/test-packages.sh`](test-packages.sh) to test cold and warm offline fetches, lockfile preservation and malformed lockfile rejection with a temporary local Git dependency. No network access is required.
 
-Run `(cd worker && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" test src/packages_tests.blood)` for the [fetch model](../worker/src/packages_tests.blood). It covers client and worker offline settings, lockfile presence and fetch outcomes. Cancellation here sets a marker before fetch exits. The systemd check covers stopping a running job.
+Run `(cd worker && blood test src/packages_tests.blood)` for the [fetch model](../worker/src/packages_tests.blood). It covers client and worker offline settings, lockfile presence and fetch outcomes. Cancellation here sets a marker before fetch exits. The systemd check covers stopping a running job.
 
 ## Linux concurrency and cancellation check
 
