@@ -1,0 +1,13 @@
+namespace ssh;
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Malformed, Unsupported, CryptoFailure, InvalidPolicy, Untrusted,
+    InvalidSignature, WrongKind, WrongPrincipal, Expired, NotYetValid,
+}
+
+@derive(Eq)
+pub struct PublicKey { priv data: Vec<u8> }
+
+priv const KEY_TYPE: str = "ssh-ed25519"
+priv const CERT_TYPE: str = "ssh-ed25519-cert-v01@openssh.com"

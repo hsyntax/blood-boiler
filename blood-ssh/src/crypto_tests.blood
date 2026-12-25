@@ -1,0 +1,37 @@
+namespace ssh;
+
+test "Ed25519 matches RFC 8032 section 7.1 test 1 with an empty message" {
+    provide { Crypto } {
+        let seed = std.enc.hex_decode_vec("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+        defer seed.zeroize()
+        let key = from_seed(seed)?
+        defer key.clear()
+        let pubkey = key.public_key()
+        assert std.text.to_hex(pubkey.data) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        let signature = sign_bytes(key, "")?
+        assert std.text.to_hex(signature) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        assert check_bytes(pubkey, "", signature)?
+        assert !check_bytes(pubkey, "x", signature)?
+        assert !check_bytes(pubkey, "", signature.view_of()[0..63])?
+        signature[0] = 0
+        assert !check_bytes(pubkey, "", signature)?
+    }
+}
+
+test "generated keys sign only until cleared and reject a different signer" {
+    provide { Crypto } {
+        let key = PrivateKey.generate()?
+        let peer = PrivateKey.generate()?
+        defer peer.clear()
+        let message = random_bytes(32)?
+        assert message.len() == 32
+        let signature = sign_bytes(key, message)?
+        let pubkey = key.public_key()
+        key.clear()
+        assert key.seed.is_empty()
+        assert (try sign_bytes(key, message)) is .Err(.Malformed)
+        assert (try from_seed("bad")) is .Err(.Malformed)
+        assert check_bytes(pubkey, message, signature)?
+        assert !check_bytes(peer.public_key(), message, signature)?
+    }
+}

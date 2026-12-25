@@ -1,0 +1,61 @@
+namespace ssh;
+
+test "OpenSSH private keys round trip with or without a final newline and reject a cleared seed" {
+    provide { Crypto } {
+        let key = PrivateKey.generate()?
+        defer key.clear()
+        let pem = key.encode()?
+        defer std.text.zeroize(mut pem)
+        let imported = PrivateKey.parse(pem)?
+        defer imported.clear()
+        assert imported.public_key() == key.public_key()
+        assert sign_bytes(imported, "test")? == sign_bytes(key, "test")?
+        let dos = pem.replace("\n", "\r\n")
+        defer std.text.zeroize(mut dos)
+        let again = PrivateKey.parse(dos[0..dos.len() - 2])?
+        assert again.public_key() == key.public_key()
+        again.clear()
+        assert (try again.encode()) is .Err(.Malformed)
+    }
+}
+
+test "private key validation rejects damaged framing, inconsistent key copies, a substituted seed and bad padding" {
+    provide { Crypto } {
+        let key = PrivateKey.generate()?
+        defer key.clear()
+        let pem = key.encode()?
+        defer std.text.zeroize(mut pem)
+        let raw = unarmor(pem)?
+        defer raw.zeroize()
+        assert raw.len() == 234
+        // Magic, cipher, KDF, options, key count, outer public key, block
+        // size, check integer, type, inner public key, seed, public suffix,
+        // comment size and padding in our fixed-size empty-comment export.
+        for i: u64 in [0u64, 19, 27, 34, 38, 62, 97, 98, 110, 125, 161, 193, 228, 230] {
+            raw[i] = raw[i] ^ 1u8
+            let bad = armor(raw)
+            defer std.text.zeroize(mut bad)
+            assert (try PrivateKey.parse(bad)).is_err()
+            raw[i] = raw[i] ^ 1u8
+        }
+        for n: u64 in [0u64, 14, 16, 39, 94, 112, 233] {
+            let cut = armor(raw.view_of()[0..n])
+            defer std.text.zeroize(mut cut)
+            assert (try PrivateKey.parse(cut)).is_err()
+        }
+        // A five-byte comment replaces all padding when the packet aligns.
+        raw[228] = 5
+        let aligned = armor(raw)
+        defer std.text.zeroize(mut aligned)
+        let restored = PrivateKey.parse(aligned)?
+        defer restored.clear()
+        assert restored.public_key() == key.public_key()
+    }
+}
+
+test "armored inputs reject extra keys, noncanonical base64 and broken boundaries" {
+    for bad in ["", "$PEM_BEGIN\n$PEM_END", "$PEM_BEGIN\n!\n$PEM_END", "$PEM_BEGIN\nAA==\n$PEM_END!",
+        "$PEM_BEGIN\nAA==\n$PEM_END\n$PEM_BEGIN\nAA==\n$PEM_END", "$PEM_BEGIN\nA\rA==\n$PEM_END"] {
+        assert (try unarmor(bad)).is_err()
+    }
+}
