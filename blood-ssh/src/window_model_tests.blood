@@ -1,0 +1,74 @@
+namespace ssh;
+
+// Cross boundary values for the clock, lifetime and skew. Validate by
+// measuring distances from now, without recomputing the two endpoints.
+@derive(Copy, Eq, Hash)
+priv struct WindowCase {
+    priv now: u64,
+    priv lifetime: u64,
+    priv skew: u64,
+    priv checked: bool = false,
+    priv interval: Option<(u64, u64)> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum WindowFault { None, ClampStart, ClampEnd, DropSkew, RejectMax }
+
+@derive(Copy)
+priv struct Windows { priv fault: WindowFault = .None }
+
+impl verify.Named<str> for Windows {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<WindowCase, str> for Windows {
+    fn init(_m: Self, mut out: Vec<WindowCase>) {
+        let bounds = [0u64, 1, 60, 900, std.u64.MAX - 1, std.u64.MAX]
+        for now in bounds {
+            for lifetime in bounds {
+                for skew in bounds { out.push(WindowCase { now, lifetime, skew }) }
+            }
+        }
+    }
+    fn actions(_m: Self, s: WindowCase, mut out: Vec<str>) {
+        if !s.checked { out.push("issue") }
+    }
+    fn step(m: Self, s: WindowCase, _a: str) -> Option<WindowCase> {
+        let n = s
+        n.checked = true
+        let skew = match m.fault {
+            .ClampStart => std.num.min(s.skew, s.now),
+            .DropSkew => 0u64,
+            _ => s.skew,
+        }
+        let lifetime = if m.fault == .ClampEnd { std.num.min(s.lifetime, std.u64.MAX - s.now) } else { s.lifetime }
+        n.interval = try window(s.now, lifetime, skew)
+        if m.fault == .RejectMax && n.interval is .Some((_, end)) && end == std.u64.MAX { n.interval = .None }
+        .Some(n)
+    }
+    fn check(_m: Self, s: WindowCase, mut broken: Vec<verify.FailureId>) {
+        if !s.checked { return }
+        let valid = match s.interval {
+            .Some((start, end)) => start <= s.now && end > s.now &&
+                s.now - start == s.skew && end - s.now == s.lifetime,
+            .None => s.skew > s.now || s.lifetime == 0 || s.now > std.u64.MAX - s.lifetime,
+        }
+        if !valid { broken.push(verify.FailureId.invariant("window", .Custom("wrong validity"))) }
+    }
+}
+
+test "validity windows preserve both offsets and reject unrepresentable endpoints" {
+    let graph = verify.spec<Windows, WindowCase, str>(Windows {}).explore(.{ name: "windows", deadlock: false })
+    let checked = 0u64
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.checked { checked += 1 }
+    }
+    assert checked == 6 * 6 * 6
+    for fault in [WindowFault.ClampStart, .ClampEnd, .DropSkew, .RejectMax] {
+        let bad = verify.spec<Windows, WindowCase, str>(Windows { fault })
+        verify.assert_all_break([
+            verify.breaks("change validity", bad.try_explore(.{ name: "windows", deadlock: false }).verdict,
+                op: .Some("window"), kind: .Some(.Custom("wrong validity"))),
+        ])
+    }
+}

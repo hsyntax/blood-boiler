@@ -57,6 +57,13 @@ Parsing checks structure only. Verification checks the original signed bytes, th
 
 ## Verification scope
 
-The [policy model](src/policy_tests.blood) explores bounded time changes, CA rotation, a replacement principal, role confusion and damaged credentials. Eight intentionally broken variants must produce counterexamples. Cryptographic validity is an input to the model.
+Four bounded models run with `blood test --dev src/`. All 19 deliberately broken variants must produce counterexamples.
+
+| Model | What it checks |
+| --- | --- |
+| [Policy](src/policy_tests.blood) | Issuance and verification respect the trusted CA, signature status, role, principal and validity interval. The model takes signature validity as an input. |
+| [Wire format](src/wire_model_tests.blood) | Four issued certificates round-trip with their original claims, keys, signed bytes and signature. Every nonempty combination of critical options, extensions and reserved data is rejected. |
+| [Key lifecycle](src/key_model_tests.blood) | Signing and export work before clearing and fail after one or two clears. The model uses observations from real key operations and stores no secret bytes. It does not verify physical memory erasure or clear independent copies. |
+| [Validity arithmetic](src/window_model_tests.blood) | Across 216 boundary cases, both offsets must be exact. Zero lifetimes, backdating before the epoch and expiry beyond the maximum Unix timestamp must fail. |
 
 The native tests include an Ed25519 reference vector, malformed keys, every truncated prefix and a bit change at every byte position of a sample certificate. The [OpenSSH fixture](test-openssh.sh) exchanges keys and certificates in both directions, then uses a temporary loopback SSH daemon to require both Blood-issued certificates. It rejects missing trust, raw-key fallback, wrong identity, tampering and unsupported certificate fields.
