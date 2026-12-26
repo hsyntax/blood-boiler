@@ -1,0 +1,143 @@
+namespace gateway;
+
+priv const BLOB: str = "AAAAC3NzaC1lZDI1NTE5AAAAIEhkTyiGNxzkTJlQr3TRcUbVgGmx+LvFPSuwHdL805rf"
+
+test "take the proven public key from exactly one SSH authentication" {
+    let key = "ssh-ed25519 $BLOB"
+    assert signed_key("publickey $key\n") == .Some(key.clone())
+    for invalid in ["", "publickey ssh-rsa $BLOB", "publickey $key trailing", "publickey $key\npublickey $key",
+            "keyboard-interactive $key", "publickey ssh-ed25519 ${BLOB}X", "publickey $key\npassword"] {
+        assert signed_key(invalid) is .None
+    }
+    assert public_key("ssh-ed25519", BLOB.replace("z", "b")) is .None
+    assert public_key("ssh-ed25519", BLOB.replace("IEhk", "MEhk")) is .None
+    assert public_key("ssh-ed25519", BLOB.replace("805rf", "805r;")) is .None
+}
+
+test "SSH addresses must be canonical IPv4" {
+    let .Some(conn) = peer("192.0.2.1 12345 10.0.0.1 22") else { assert false; return }
+    assert conn.ip == "192.0.2.1" && conn.destination == "10.0.0.1"
+    for ip in ["192.0.02.1", "10.0.0.1/0", "::1", "-1.0.0.1", "10.0.0.256", "10.0.0", "10..0.1"] {
+        assert peer("$ip 12345 10.0.0.1 22") is .None
+        assert peer("192.0.2.1 12345 $ip 22") is .None
+    }
+    assert peer("192.0.2.1") is .None
+}
+
+test "commands are exact operations and key identifiers are lowercase hex" {
+    let id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    for command in ["keys approve", "keys revoke"] {
+        let .Some(c) = parse("$command $id --json") else { assert false; return }
+        assert c.action == command && c.target == id && c.json
+    }
+    for bad in ["", "sh", "whoami;id", "provision", "usage", "stop", "tailnet connect", "status --json", "status\nstop", "tailnet connect tskey-foo",
+            "keys revoke", "keys approve  $id", "keys revoke ${id}0", "keys list $id", "keys list --json --json"] {
+        assert parse(bad) is .None
+    }
+}
+
+test "unrecognized identities and roles fail closed" {
+    assert (try role(Reply { state: "ok", role: "owner" })).is_err()
+    assert (try role(Reply { state: "ok", account: "0123456789abcdef0123456789abcdef", role: "root" })).is_err()
+    assert role(Reply { state: "revoked", role: "owner" })? is .Revoked
+    assert !allowed(.Owner, "exec")
+    assert !allowed(.Unknown, "tailnet connect")
+    assert !allowed(.Agent, "login start")
+    assert !allowed(.Revoked, "login finish")
+}
+
+/// Explore a new device joining an existing account. The server performs
+/// verification and owner approval. Each SSH session reads the current role
+/// again, including after revocation. A newly verified key is an agent.
+@derive(Copy, Eq, Hash)
+priv struct Access {
+    priv observed: Role = .Unknown,
+    priv verified: bool = false,
+    priv approved: bool = false,
+    priv revoked: bool = false,
+    priv leaked: bool = false,
+}
+
+@derive(Copy)
+priv struct Policy { priv cached: bool = false, priv promote: bool = false }
+
+impl verify.Named<str> for Policy {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<Access, str> for Policy {
+    fn init(_m: Self, mut out: Vec<Access>) { out.push(Access {}) }
+    fn actions(_m: Self, _s: Access, mut out: Vec<str>) {
+        for a in ["verify", "approve", "revoke", "keys list", "keys approve", "keys revoke"] {
+            out.push(a.clone())
+        }
+    }
+    fn step(m: Self, s: Access, action: str) -> Option<Access> {
+        let n = s
+        if action == "verify" && allowed(s.observed, "login finish") {
+            n.verified = true
+            n.observed = if m.promote { .Owner } else { .Agent }
+        } else if action == "approve" && s.verified && !s.revoked {
+            n.approved = true
+            n.observed = .Owner
+        } else if action == "revoke" && s.verified {
+            n.revoked = true
+            if !m.cached { n.observed = .Revoked }
+        } else if allowed(s.observed, action) {
+            if !s.verified || s.revoked || !s.approved { n.leaked = true }
+        } else { return .None }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Access, mut broken: Vec<verify.FailureId>) {
+        if s.leaked { broken.push(verify.FailureId.invariant("access", .Custom("unauthorized command"))) }
+    }
+}
+
+test "revocation blocks fresh sessions and agents cannot grant themselves access" {
+    let spec = verify.spec<Policy, Access, str>(Policy {})
+    let graph = spec.explore(.{ name: "gateway access", deadlock: false })
+    assert graph.states_len() == 5
+    let cached = verify.spec<Policy, Access, str>(Policy { cached: true })
+    let promote = verify.spec<Policy, Access, str>(Policy { promote: true })
+    verify.assert_all_break([
+        verify.breaks("ignore revocation", cached.try_explore(.{ name: "stale", deadlock: false }).verdict,
+            op: .Some("access"), kind: .Some(.Custom("unauthorized command"))),
+        verify.breaks("auto approve", promote.try_explore(.{ name: "auto", deadlock: false }).verdict,
+            op: .Some("access"), kind: .Some(.Custom("unauthorized command"))),
+    ])
+}
+
+@derive(std.Json)
+priv struct Permission {
+    priv action: str,
+    priv roles: Vec<str>,
+    priv targets: Vec<str> = [],
+}
+
+// Both packages run the same contract. Only the API can resolve a target's
+// account and role, so the gateway must forward any syntactically valid ID.
+test "SSH authorization matches the account API command matrix" {
+    provide { std.sys.Host } {
+        let rules = std.json.decode<Vec<Permission>>(std.sys.Fs.read_text("../hosted/tests/permissions.json")?)?
+        assert rules.len() == 7
+        verify.property(seed: 524, trials: 64) { mut t =>
+            for rule in rules {
+                let target = if rule.targets.is_empty() { "" } else { std.enc.hex_str(key_bytes(mut t).view_of()) }
+                let raw = if target.is_empty() { rule.action.clone() } else { "${rule.action} $target" }
+                for json in [false, true] {
+                    let parsed = if json { parse("$raw --json") } else { parse(raw) }
+                    if parsed is .Some(cmd) {
+                        if rule.roles.is_empty() || cmd.action != rule.action || cmd.target != target || cmd.json != json { return false }
+                    } else if !rule.roles.is_empty() { return false }
+                }
+                for name in ["unknown", "agent", "owner", "revoked"] {
+                    let state = if name == "agent" || name == "owner" { "ok" } else { name.clone() }
+                    let reply = Reply { state, role: name.clone(), account: "0123456789abcdef0123456789abcdef" }
+                    let caller = role(reply) ?? return false
+                    if allowed(caller, rule.action) != rule.roles.contains(name) { return false }
+                }
+            }
+            true
+        }
+    }
+}

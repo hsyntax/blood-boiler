@@ -1,0 +1,158 @@
+namespace gateway;
+
+@derive(std.Json)
+priv struct Request {
+    priv action: str,
+    priv key: str,
+    priv ip: str = "",
+    priv target: str = "",
+    priv email: str = "",
+    priv challenge: str = "",
+    priv code: str = "",
+    priv trusted_peer: str = "",
+}
+
+/// Only these fields may come from the client. In particular, the key and
+/// source address are exclusively from sshd, even for JSON operation.
+@derive(std.Json)
+priv struct Input {
+    priv email: str = "",
+    priv challenge: str = "",
+    priv code: str = "",
+}
+
+@derive(std.Json)
+priv struct Reply {
+    priv state: str,
+    priv message: str = "",
+    priv role: str = "",
+    priv account: str = "",
+    priv challenge: str = "",
+}
+
+priv struct Response { priv body: Reply, priv raw: str }
+
+priv fn role(reply: Reply) -> Role fails { Problem } {
+    if reply.state == "unknown" { return .Unknown }
+    if reply.state == "revoked" { return .Revoked }
+    if reply.state == "ok" && identifier(reply.account, 32) {
+        if reply.role == "agent" { return .Agent }
+        if reply.role == "owner" { return .Owner }
+    }
+    fail Problem { message: "cannot verify account" }
+}
+
+priv fn display(result: Response, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = result.body
+    if json {
+        std.sys.Stdio.write_out("${result.raw}\n")?
+    } else if r.state == "error" {
+        std.sys.Stdio.eprintln("Boiler error — ${r.message}")
+    } else if r.state == "ok" && !r.account.is_empty() && !r.role.is_empty() {
+        std.sys.Stdio.write_out("Signed in to Boiler as ${r.role} (account ${r.account})\n")?
+    } else {
+        std.sys.Stdio.write_out("${result.raw}\n")?
+    }
+    if r.state == "error" || r.state == "revoked" { 1u8 } else { 0u8 }
+}
+
+priv fn input(prompt: str, max: u64) -> str needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Problem } {
+    let bytes = std.sys.Tty.prompt_no_echo(prompt, max)?
+    defer bytes.zeroize()
+    bytes.to_str() ?? fail Problem { message: "invalid text" }
+}
+
+priv fn enroll(key: str, connection: Connection) -> u8
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+    fails { std.sys.IoError, Problem } {
+    std.sys.Stdio.write_out("Welcome to Boiler. Verify your email to register this SSH key.\n")?
+    let email = input("Email (hidden) > ", 254)?
+    let issued = invoke(connection, Request { action: "login start", key: key.clone(), email })?
+    if issued.body.state == "error" { return display(issued, false)? }
+    if issued.body.state != "challenge" || !identifier(issued.body.challenge, 32) {
+        fail Problem { message: "could not start verification" }
+    }
+    let request = Request { action: "login finish", key: key.clone(),
+        challenge: issued.body.challenge.clone(), code: input("Email verification code > ", 8)? }
+    display(invoke(connection, move request)?, false)?
+}
+
+priv fn read_input(c: Command) -> Input needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    if c.action != "login start" && c.action != "login finish" {
+        return Input {}
+    }
+    if !c.json || std.sys.Stdio.is_tty(0) {
+        fail Problem { message: "use ssh -T with --json and pass one JSON object on stdin" }
+    }
+    let bytes = std.sys.Stdio.read_all_bytes(2048)?
+    defer bytes.zeroize()
+    let text = bytes.to_str() ?? fail Problem { message: "invalid input" }
+    defer std.text.zeroize(mut text)
+    std.json.decode<Input>(text) ?? fail Problem { message: "invalid JSON input" }
+}
+
+priv fn session(original: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
+    fails { std.sys.IoError, Problem } {
+    let c = parse(if original.is_empty() { "whoami" } else { original.clone() }) ?? fail Problem { message: "unsupported Boiler command" }
+    let path = std.sys.Env.var("SSH_USER_AUTH") ?? fail Problem { message: "missing SSH credentials" }
+    let info = std.sys.Fs.read_text(path) ?? fail Problem { message: "unreadable SSH credentials" }
+    let key = signed_key(info) ?? fail Problem { message: "expected one verified Ed25519 key" }
+    let connection = peer(std.sys.Env.var("SSH_CONNECTION") ?? "") ?? fail Problem { message: "expected IPv4 SSH connection" }
+    let identity = invoke(connection, Request { action: "whoami", key: key.clone() })?
+    if identity.body.state == "error" { return display(identity, c.json)? }
+    let current = role(identity.body)?
+    if !allowed(current, c.action) { fail Problem { message: "this key cannot perform the requested operation" } }
+    if original.is_empty() && current is .Unknown {
+        if !std.sys.Stdio.is_tty(0) { fail Problem { message: "use ssh -t to register this key or login start --json" } }
+        return enroll(key, connection)?
+    }
+    if c.action == "whoami" { return display(identity, c.json)? }
+    let fields = read_input(c)?
+    defer std.text.zeroize(mut fields.code)
+    let request = Request { action: c.action.clone(), key, target: c.target.clone() }
+    if c.action == "login start" { request.email = fields.email.clone() }
+    if c.action == "login finish" {
+        request.challenge = fields.challenge.clone()
+        request.code = fields.code.clone()
+    }
+    display(invoke(connection, move request)?, c.json)?
+}
+
+priv fn reject(original: str, message: str) -> u8 needs { std.sys.Stdio } {
+    if original.ends_with(" --json") {
+        let _ = std.sys.Stdio.write_out("${std.json.encode(Reply { state: "error", message: message.clone() })}\n") ?? return 1u8
+    } else {
+        std.sys.Stdio.eprintln(message)
+    }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "invoke" {
+            // Only the systemd socket service runs this path. Use the
+            // instance role directly, ignoring all credential overrides.
+            let raw = std.sys.Fs.read_text("/etc/boiler-gateway.json") ?? return 1u8
+            let settings = std.json.decode<BridgeConfig>(raw) ?? return 1u8
+            let cfg = bridge_config(settings) ?? return 1u8
+            provide { aws.curl.Raw, aws.runtime.Settings.Fixed(cfg, std.sys.EnvMap.empty()), aws.curl.Backend, lambda.Live() } {
+                return bridge(settings.r#function) ?? 1u8
+            }
+        }
+        if args.len() == 3 && args[0] == "authorize" {
+            let .Some(key) = public_key(args[1], args[2]) else { return 1u8 }
+            // This lookup can run before proof of possession. No account
+            // lookup, email or side effects at this point.
+            let _ = std.sys.Stdio.write_out("restrict,pty $key\n") ?? return 1u8
+            return 0u8
+        }
+        if args.len() != 1 || args[0] != "session" { return 1u8 }
+        let original = std.sys.Env.var("SSH_ORIGINAL_COMMAND") ?? ""
+        session(original) catch {
+            Problem { message } => reject(original, message),
+            std.sys.IoError { .. } => reject(original, "gateway I/O failure"),
+        }
+    }
+}

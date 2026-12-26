@@ -1,0 +1,358 @@
+namespace control;
+
+/// Keep local hashing and tag comparison in OpenSSL. KMS holds the OTP MAC key.
+priv extern service IdentityCrypto {
+    priv fn sha256(data: [u8], mut output: [u8]) -> u64 = "boiler_sha256"
+    priv fn equal(left: [u8], right: [u8]) -> u64 = "boiler_equal"
+}
+
+priv fn digest(data: [u8]) -> str needs { IdentityCrypto } fails { Problem } {
+    let out = [0u8; 32]
+    require(IdentityCrypto.sha256(data, mut out) == 1, "Digest unavailable")?
+    std.enc.hex_32(out)
+}
+
+priv fn fingerprint(key: str) -> str needs { IdentityCrypto } fails { Problem } {
+    let invalid = Problem { message: "Invalid key" }
+    if !key.starts_with("ssh-ed25519 ") || key.len() != 80 { fail invalid }
+    let decoded = [0u8; 51]
+    let blob = key[12..]
+    let len = std.enc.base64_decode_into(blob, .Standard, mut decoded) ?? fail invalid
+    if len != 51 || decoded[0..19] != std.bytes.of_str("\u{0000}\u{0000}\u{0000}\u{000b}ssh-ed25519\u{0000}\u{0000}\u{0000} ").view_of() {
+        fail invalid
+    }
+    digest(decoded)?
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(16) ?? fail Problem { message: "Entropy unavailable" }
+    require(bytes.len() == 16, "Entropy unavailable")?
+    std.text.to_hex(bytes)
+}
+
+priv fn account_digits(s: str, hex: bool) -> bool {
+    for c in s.chars() {
+        if !(c >= '0' && c <= '9' || hex && c >= 'a' && c <= 'f') { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn account_word(s: str, local: bool) -> bool {
+    for c in s.chars() {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+                || c == '_' || c == '-' || local && (c == '+' || c == '.')) { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn valid_email(email: str) -> bool {
+    if email.len() > 254 { return false }
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].len() > 64 || !account_word(parts[0], true) { return false }
+    let labels = parts[1].split(".")
+    for label in labels {
+        if !account_word(label, false) { return false }
+    }
+    labels.len() > 1
+}
+
+priv fn valid_peer(peer: str) -> bool {
+    let parts = peer.split("/")
+    parts.len() == 2 && account_word(parts[0], false) && account_digits(parts[1], false)
+}
+
+priv fn rate_update(cfg: Config, group: str, hash: str, maximum: u64, now: u64) -> dynamodb.UpdateItemInput {
+    let name = "rate/$group/${now / 600}/$hash"
+    let values: Map<str, dynamodb.AttributeValue> = Map.new()
+    values.insert(":exp", .N("${now + 1200}"))
+    values.insert(":one", .N("1"))
+    values.insert(":max", .N("$maximum"))
+    dynamodb.UpdateItemInput {
+        table_name: cfg.table.clone(), key: db_key(name),
+        update_expression: .Some("SET expires = :exp ADD attempts :one"),
+        condition_expression: .Some("attribute_not_exists(attempts) OR attempts < :max"),
+        expression_attribute_values: values,
+    }
+}
+
+// Pin all three counters to the request's start time. A later failure
+// leaves prior increments in place, including an update with a lost reply.
+priv fn login_limits(cfg: Config, ip_hash: str, email_hash: str, key_hash: str, now: u64)
+    -> Vec<dynamodb.UpdateItemInput> {
+    [rate_update(cfg, "ip", ip_hash, 20, now), rate_update(cfg, "email", email_hash, 5, now),
+        rate_update(cfg, "key", key_hash, 5, now)]
+}
+
+priv fn otp_mac(cfg: Config, challenge: str, kid: str, code: str) -> str
+    needs { kms.Client } fails { aws.Error } {
+    let message = "boiler-v1/$challenge/$kid/$code"
+    defer std.text.zeroize(mut message)
+    let result = kms.Client.generate_mac(kms.GenerateMacInput {
+        key_id: cfg.otp_key.clone(), message: std.bytes.of_str(message), mac_algorithm: .HMAC_SHA_256,
+    })?
+    std.text.to_hex(result.mac)
+}
+
+priv fn login_start(cfg: Config, req: Request, kid: str, now: u64) -> str
+    needs { IdentityCrypto, dynamodb.Client, ses.Client, kms.Client, std.sys.Random } fails { Problem, aws.Error } {
+    require(valid_email(req.email), "Invalid email address")?
+    let email = aws.ascii_lower(req.email)
+    for update in login_limits(cfg, digest(req.ip)?, digest(email)?, digest(kid)?, now) {
+        let result = try dynamodb.Client.update_item(update)
+        if result is .Err(err) {
+            if dynamodb.UpdateItemError.classify(err) == .Some(.ConditionalCheckFailedException) {
+                fail Problem { message: "Rate limit reached, try again later" }
+            }
+            fail err
+        }
+    }
+    let challenge = random_id()?
+    let draw = std.rand.below(100000000) ?? fail Problem { message: "Entropy unavailable" }
+    let code = ""
+    code.push_u64_pad_start(draw, 8, std.text.Char(48u32))
+    defer std.text.zeroize(mut code)
+    let otp: Map<str, dynamodb.AttributeValue> = Map.new()
+    otp.insert("email", .S(email.clone()))
+    otp.insert("key", .S(kid.clone()))
+    otp.insert("proof", .S(otp_mac(cfg, challenge, kid, code)?))
+    otp.insert("expires", .N("${now + 300}"))
+    otp.insert("attempts", .N("0"))
+    db_save(cfg, [db_put(cfg, "otp/$challenge", otp, 0)])?
+    let body = "Your Boiler code is $code. It expires in five minutes.\n\n"
+    body.push("Using it grants an SSH key access to your account and builds.\n")
+    body.push("Key ID $kid\nIf you did not request this, ignore this email.")
+    let _ = ses.Client.send_email(ses.SendEmailInput {
+        source: cfg.from_email.clone(),
+        destination: ses.Destination { to_addresses: [email] },
+        message: ses.Message {
+            subject: ses.Content { data: "Register a Boiler SSH key" },
+            body: ses.Body { text: ses.Content { data: body, charset: .Some("UTF-8") } },
+        },
+    })?
+    "{\"state\":\"challenge\",\"challenge\":\"$challenge\"}"
+}
+
+@derive(std.Json)
+priv struct AccountReply {
+    priv state: str = "ok",
+    priv account: str,
+    priv role: str,
+    priv key: str,
+}
+
+priv fn account_reply(uid: str, role: str, kid: str) -> str {
+    std.json.encode(AccountReply { account: uid.clone(), role: role.clone(), key: kid.clone() })
+}
+
+priv fn account_keys(user: Map<str, dynamodb.AttributeValue>) -> Vec<dynamodb.AttributeValue> fails { Problem } {
+    let .Some(.L(keys)) = user.lookup("keys") else { fail Problem { message: "Invalid account" } }
+    keys
+}
+
+priv fn principal_id(kind: str, identity: str) -> str { "$kind/$identity" }
+
+/// Consume the challenge (if any), reserve the key, record the new membership
+/// and claim first ownership in the same DynamoDB transaction.
+priv fn registration_writes(cfg: Config, kind: str, identity: str, kid: str, now: u64, uid: str,
+    existing: Option<Map<str, dynamodb.AttributeValue>>, move ops: Vec<dynamodb.TransactWriteItem>)
+    -> (str, Vec<dynamodb.TransactWriteItem>) fails { Problem } {
+    let role = "agent"
+    let user: Map<str, dynamodb.AttributeValue> = Map.new()
+    let keys: Vec<dynamodb.AttributeValue> = []
+    if existing is .Some(account) {
+        user = account.clone()
+        keys = account_keys(user)?
+        require(flag(user, "active") && keys.len() < 64, "Account unavailable or key limit reached")?
+    } else {
+        role = "owner"
+        user.insert("active", .Bool(true))
+        user.insert("created", .N("$now"))
+        user.insert(kind.clone(), .S(identity.clone()))
+        let claim: Map<str, dynamodb.AttributeValue> = Map.new()
+        claim.insert("account", .S(uid.clone()))
+        ops.push(db_put(cfg, principal_id(kind, identity), claim, 0))
+    }
+    keys.push(.S(kid.clone()))
+    user.insert("keys", .L(keys))
+    let entry: Map<str, dynamodb.AttributeValue> = Map.new()
+    entry.insert("account", .S(uid.clone()))
+    entry.insert("role", .S(role.clone()))
+    entry.insert("created", .N("$now"))
+    ops.push(db_put(cfg, "user/$uid", user, number(user, "rev")))
+    ops.push(db_put(cfg, "key/$kid", entry, 0))
+    (role, ops)
+}
+
+priv fn register(cfg: Config, kind: str, identity: str, kid: str, now: u64, move ops: Vec<dynamodb.TransactWriteItem>) -> str
+    needs { dynamodb.Client, std.sys.Random } fails { Problem, aws.Error } {
+    let binding = db_get(cfg, principal_id(kind, identity))?
+    let uid = text(binding, "account")
+    let existing: Option<Map<str, dynamodb.AttributeValue>> = if binding.is_empty() {
+        uid = random_id()?
+        .None
+    } else { .Some(db_get(cfg, "user/$uid")?) }
+    let (role, writes) = registration_writes(cfg, kind, identity, kid, now, uid, existing, move ops)?
+    db_save(cfg, writes)?
+    account_reply(uid, role, kid)
+}
+
+priv fn otp_reservation(cfg: Config, name: str, mut otp: Map<str, dynamodb.AttributeValue>, kid: str, now: u64)
+    -> Option<dynamodb.TransactWriteItem> {
+    let attempts = number(otp, "attempts")
+    let rev = number(otp, "rev")
+    if rev == 0 || text(otp, "key") != kid || number(otp, "expires") <= now || attempts >= 5 { return .None }
+    otp.insert("attempts", .N("${attempts + 1}"))
+    .Some(db_put(cfg, name, otp, rev))
+}
+
+priv fn otp_consumption(cfg: Config, name: str, rev: u64, now: u64) -> dynamodb.TransactDelete {
+    let values: Map<str, dynamodb.AttributeValue> = Map.new()
+    values.insert(":v", .N("${rev + 1}"))
+    values.insert(":now", .N("$now"))
+    values.insert(":limit", .N("5"))
+    dynamodb.TransactDelete {
+        table_name: cfg.table.clone(), key: db_key(name),
+        condition_expression: .Some("rev = :v AND expires > :now AND attempts <= :limit"),
+        expression_attribute_values: values,
+    }
+}
+
+priv fn login_finish(cfg: Config, req: Request, kid: str, now: u64) -> str
+    needs { IdentityCrypto, dynamodb.Client, kms.Client, std.sys.Random } fails { Problem, aws.Error } {
+    let bad = "Invalid or expired verification code"
+    require(req.challenge.len() == 32 && account_digits(req.challenge, true)
+        && req.code.len() == 8 && account_digits(req.code, false), bad)?
+    let name = "otp/${req.challenge}"
+    let otp = db_get(cfg, name)?
+    // Every check first reserves one attempt, even when KMS times out.
+    let reserve = otp_reservation(cfg, name, mut otp, kid, now) ?? fail Problem { message: bad.clone() }
+    db_save(cfg, [reserve])?
+    let proof = otp_mac(cfg, req.challenge, kid, req.code)?
+    require(IdentityCrypto.equal(proof, text(otp, "proof")) == 1, bad)?
+    let consume = otp_consumption(cfg, name, number(otp, "rev"), now)
+    register(cfg, "email", text(otp, "email"), kid, now, [.Delete(consume)])?
+}
+
+@derive(std.Json)
+priv struct AccountKey {
+    priv key: str,
+    priv role: str,
+    priv revoked: bool,
+    priv created: u64,
+}
+
+@derive(std.Json)
+priv struct AccountKeys {
+    priv state: str = "ok",
+    priv keys: Vec<AccountKey> = [],
+}
+
+// Registration and every key change also advance the account revision.
+// Check the caller inside that revision, not just before reading the account.
+priv fn valid_listing(caller: KeyRole, before: u64, after: u64, active: bool) -> bool {
+    caller is .Owner && active && before != 0 && before == after
+}
+
+priv fn list_keys(cfg: Config, uid: str, kid: str, user: Map<str, dynamodb.AttributeValue>) -> str
+    needs { dynamodb.Client } fails { Problem, aws.Error } {
+    let reply = AccountKeys {}
+    let caller = KeyRole.Revoked
+    for entry in account_keys(user)? {
+        let .S(key) = entry else { fail Problem { message: "Invalid account key" } }
+        let row = db_get(cfg, "key/$key")?
+        require(text(row, "account") == uid, "Invalid account key")?
+        if key == kid { caller = key_role(row) }
+        reply.keys.push(AccountKey { key: key.clone(), role: text(row, "role"),
+            revoked: row.contains("revoked"), created: number(row, "created") })
+    }
+    let current = db_get(cfg, "user/$uid")?
+    require(valid_listing(caller, number(user, "rev"), number(current, "rev"), flag(current, "active")),
+        "Account changed, retry the operation")?
+    std.json.encode(reply)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum KeyRole { Owner, Agent, Revoked }
+
+priv fn key_role(row: Map<str, dynamodb.AttributeValue>) -> KeyRole {
+    if row.contains("revoked") { return .Revoked }
+    match text(row, "role") {
+        "owner" => .Owner,
+        "agent" => .Agent,
+        _ => .Revoked,
+    }
+}
+
+/// The caller can have been revoked between reading its key and reading
+/// the account. Commit must compare its own revision separately.
+@derive(Copy, Eq, Hash)
+priv struct KeyChange {
+    priv caller_rev: u64,
+    priv account_rev: u64,
+    priv target_rev: u64,
+    priv next: KeyRole,
+}
+
+priv fn plan_change(caller: KeyRole, target: KeyRole, same: bool, approve: bool,
+    caller_rev: u64, account_rev: u64, target_rev: u64) -> Option<KeyChange> {
+    if !(caller is .Owner) || same || target is .Revoked { return .None }
+    if caller_rev == 0 || account_rev == 0 || target_rev == 0 { return .None }
+    .Some(KeyChange { caller_rev, account_rev, target_rev, next: if approve { .Owner } else { .Revoked } })
+}
+
+priv fn key_writes(cfg: Config, now: u64, uid: str, kid: str, target: str,
+    user: Map<str, dynamodb.AttributeValue>, move other: Map<str, dynamodb.AttributeValue>,
+    change: KeyChange) -> Vec<dynamodb.TransactWriteItem> {
+    if change.next is .Owner { other.insert("role", .S("owner")) }
+    else { other.insert("revoked", .N("$now")) }
+
+    let revision: Map<str, dynamodb.AttributeValue> = Map.new()
+    revision.insert(":rev", .N("${change.caller_rev}"))
+    let caller = dynamodb.ConditionCheck {
+        table_name: cfg.table.clone(), key: db_key("key/$kid"),
+        condition_expression: "rev = :rev AND attribute_not_exists(revoked)",
+        expression_attribute_values: revision,
+    }
+    [.ConditionCheck(caller),
+        db_put(cfg, "user/$uid", user, change.account_rev), db_put(cfg, target, other, change.target_rev)]
+}
+
+priv fn change_key(cfg: Config, req: Request, now: u64, uid: str, kid: str,
+    key: Map<str, dynamodb.AttributeValue>, user: Map<str, dynamodb.AttributeValue>) -> str
+    needs { dynamodb.Client } fails { Problem, aws.Error } {
+    require(account_keys(user)?.contains(.S(req.target.clone())), "Choose another key in your account")?
+    let target = "key/${req.target}"
+    let other = db_get(cfg, target)?
+    require(text(other, "account") == uid, "Access denied")?
+    let change = plan_change(key_role(key), key_role(other), kid == req.target, req.action == "keys approve",
+        number(key, "rev"), number(user, "rev"), number(other, "rev")) ?? fail Problem { message: "Access denied" }
+    db_save(cfg, key_writes(cfg, now, uid, kid, target, user, move other, change))?
+    r#"{"state":"ok"}"#
+}
+
+priv fn authenticate(cfg: Config, req: Request, now: u64) -> str
+    needs { IdentityCrypto, dynamodb.Client, ses.Client, kms.Client, std.sys.Random } fails { Problem, aws.Error } {
+    let kid = fingerprint(req.key)?
+    let key = db_get(cfg, "key/$kid")?
+    if key.is_empty() {
+        if req.action == "whoami" {
+            if req.trusted_peer.is_empty() { return r#"{"state":"unknown"}"# }
+            require(valid_peer(req.trusted_peer), "Access denied")?
+            return register(cfg, "tailscale", req.trusted_peer, kid, now, [])?
+        }
+        if req.action == "login start" { return login_start(cfg, req, kid, now)? }
+        if req.action == "login finish" { return login_finish(cfg, req, kid, now)? }
+        fail Problem { message: "Register this SSH key first" }
+    }
+    let uid = text(key, "account")
+    let user = db_get(cfg, "user/$uid")?
+    let role = key_role(key)
+    if role is .Revoked || !flag(user, "active") { return r#"{"state":"revoked"}"# }
+    if req.action == "whoami" { return account_reply(uid, text(key, "role"), kid) }
+    require(role is .Owner, "Access denied")?
+    match req.action {
+        "keys list" => list_keys(cfg, uid, kid, user)?,
+        "keys approve" | "keys revoke" => change_key(cfg, req, now, uid, kid, key, user)?,
+        _ => fail Problem { message: "Access denied" },
+    }
+}

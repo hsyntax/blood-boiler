@@ -1,0 +1,55 @@
+namespace control;
+
+priv fn setting(name: str) -> str needs { std.sys.Env } fails { Problem } {
+    let value = std.sys.Env.var(name) ?? ""
+    require(!value.is_empty(), "Invalid configuration")?
+    value
+}
+
+priv fn config() -> Config needs { std.sys.Env } fails { Problem } {
+    Config { table: setting("TABLE")?, prefix: setting("PREFIX")?, otp_key: setting("OTP_KEY")?,
+        from_email: setting("FROM_EMAIL")? }
+}
+
+priv fn handle(cfg: Config, body: str, arn: str, now: u64) -> str
+    needs { IdentityCrypto, aws.Transport, std.sys.Random } fails { aws.Error, Problem } {
+    let parts = arn.split(":")
+    require(parts.len() == 7 && parts[2] == "lambda" && parts[5] == "function" &&
+        parts[6] == "${cfg.prefix}-api", "Invalid invocation")?
+    let req = std.json.decode<Request>(body) ?? fail Problem { message: "Invalid request" }
+    provide { dynamodb.Live(), kms.Live(), ses.Live() } {
+        authenticate(cfg, req, now)?
+    }
+}
+
+priv fn serve() needs { Transport, IdentityCrypto, aws.Transport, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Problem } {
+    let cfg = config()?
+    while true {
+        let raw = runtime("/next", "")?
+        let fields = raw.split("\u{001e}")
+        require(fields.len() == 3 && !fields[1].is_empty(), "Invalid Runtime API metadata")?
+        let id = fields[1]
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+        let reply = handle(cfg, fields[0], fields[2], now) catch {
+            Problem { message, .. } => "{\"state\":\"error\",\"message\":${std.json.encode(message)}}",
+            _ => {
+                // Never log AWS error messages, request payloads or secrets.
+                std.sys.Stdio.eprintln("AWS request failed ($id)")
+                r#"{"state":"error","message":"Service unavailable"}"#
+            },
+        }
+        let _ = runtime("/$id/response", reply)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Transport, IdentityCrypto, aws.curl.Raw } {
+        let cfg = aws.runtime.from_env() ?? return 1u8
+        let env = aws.runtime.capture_credential_env()
+        provide { aws.runtime.Settings.Fixed(cfg, env), aws.curl.Backend } {
+            serve() catch { Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1u8 } }
+        }
+        0u8
+    }
+}

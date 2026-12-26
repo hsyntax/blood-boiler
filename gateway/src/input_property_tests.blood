@@ -1,0 +1,87 @@
+namespace gateway;
+
+priv fn key_bytes(mut t: std.Tape) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _ in 0..32 { bytes.push(t.pick(256).to_u8()) }
+    bytes
+}
+
+test "SSH accepts one Ed25519 record and rejects damaged wire headers and extra proofs" {
+    verify.property(name: "SSH records", trials: 128) { mut t =>
+        let wire = std.bytes.Bytes.new()
+        wire.push_u32_be(11)
+        wire.push_str("ssh-ed25519")
+        wire.push_u32_be(32)
+        let header = wire.len()
+        wire.push_bytes(key_bytes(mut t).view_of())
+        let blob = std.enc.base64_str(wire.view_of(), .Standard)
+        let key = "ssh-ed25519 $blob"
+        let record = "publickey $key\n"
+        let pos = t.pick(header)
+        let bytes = std.bytes.Bytes.into_vec(move wire)
+        bytes[pos] = bytes[pos] ^ 1u8
+        let damaged = std.enc.base64_str(bytes.view_of(), .Standard)
+        let i = t.pick(blob.len())
+        signed_key(record) == .Some(key.clone())
+            && signed_key("$record$record").is_none()
+            && signed_key("publickey ssh-ed25519 $damaged").is_none()
+            && signed_key("publickey ssh-ed25519 ${blob[0..i]}!${blob[i+1..blob.len()]}").is_none()
+    }
+}
+
+test "key commands round trip exact IDs and reject malformed IDs and extra arguments" {
+    verify.property(name: "key commands", trials: 128) { mut t =>
+        let id = std.enc.hex_str(key_bytes(mut t).view_of())
+        let action = if t.bool() { "keys approve" } else { "keys revoke" }
+        let json = t.bool()
+        let flag = if json { " --json" } else { "" }
+        let .Some(c) = parse("$action $id$flag") else { return false }
+        let invalid = ["A", "g", "\u{0000}", " ", "\n", "\t", "é", ""]
+        let bad = invalid[t.pick(invalid.len())]
+        let i = t.pick(id.len())
+        let malformed = "${id[0..i]}$bad${id[i+1..id.len()]}"
+        let commands = ["whoami", "keys list", "login start", "login finish", "$action $id"]
+        let command = commands[t.pick(commands.len())]
+        let extra = t.utf8(12)
+        c.action == action && c.target == id && c.json == json
+            && parse("$action $malformed$flag").is_none()
+            && parse("$action ${id}0$flag").is_none()
+            && parse("$command$flag extra-$extra").is_none()
+            && parse("$command --json --json").is_none()
+    }
+}
+
+priv fn login_input(action: str, bytes: [u8]) -> Option<Input> {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(bytes)
+        try read_input(Command { action: action.clone(), json: true })
+    }
+}
+
+test "login stdin requires one complete UTF-8 JSON object with string fields" {
+    verify.property(name: "login JSON", trials: 128) { mut t =>
+        let action = if t.bool() { "login start" } else { "login finish" }
+        let fields = Input { email: t.utf8(24), challenge: t.utf8(24), code: t.utf8(8) }
+        let json = std.json.encode(fields)
+        let bytes = std.bytes.of_str(json)
+        let .Some(parsed) = login_input(action, bytes.view_of()) else { return false }
+        let names = ["email", "challenge", "code"]
+        let name = names[t.pick(names.len())]
+        let wrong_type = "{\"$name\":${t.pick(100)}}"
+        let invalid = std.bytes.of_str("{\"$name\":\"X\"}")
+        invalid[invalid.len() - 3] = 255u8
+        parsed.email == fields.email && parsed.challenge == fields.challenge && parsed.code == fields.code
+            && login_input(action, bytes.view_of()[0..t.pick(bytes.len())]).is_none()
+            && login_input(action, std.bytes.of_str("$json$json").view_of()).is_none()
+            && login_input(action, std.bytes.of_str(wrong_type).view_of()).is_none()
+            && login_input(action, invalid.view_of()).is_none()
+    }
+}
+
+test "login stdin accepts 2048 bytes and rejects a longer valid JSON document" {
+    let bytes = std.bytes.of_str(r#"{"email":"test@example.org"}"#)
+    while bytes.len() < 2048 { bytes.push(32u8) }
+    assert login_input("login start", bytes.view_of()).is_some()
+    bytes.push(32u8)
+    assert login_input("login start", bytes.view_of()).is_none()
+}

@@ -1,0 +1,92 @@
+namespace control;
+
+// Start after authenticate read the caller as owner. Another owner can
+// revoke this caller or promote an agent between any two consistent reads.
+// A registration changes membership and the revision in one transaction.
+@derive(Copy, Eq, Hash)
+priv enum ListingPhase { Account, Caller, Agent, Validate, Returned }
+
+@derive(Copy, Eq, Hash)
+priv struct Listing {
+    priv phase: ListingPhase = .Account,
+    priv rev: u64 = 1,
+    priv caller: KeyRole = .Owner,
+    priv agent: KeyRole = .Agent,
+    priv added: bool = false,
+    priv before: u64 = 0,
+    priv read_caller: KeyRole = .Revoked,
+    priv read_agent: KeyRole = .Revoked,
+    priv read_added: bool = false,
+}
+
+@derive(Copy)
+priv enum ListingFault { None, TrustInitialRole, SkipRevision }
+
+@derive(Copy)
+priv struct ListKeys { priv fault: ListingFault = .None }
+
+impl verify.Named<str> for ListKeys {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<Listing, str> for ListKeys {
+    fn init(_m: Self, mut out: Vec<Listing>) { out.push(Listing {}) }
+    fn actions(_m: Self, s: Listing, mut out: Vec<str>) {
+        if s.phase is .Returned { return }
+        for action in ["read", "revoke caller", "promote agent", "register"] { out.push(action.clone()) }
+    }
+    fn step(m: Self, s: Listing, action: str) -> Option<Listing> {
+        let n = s
+        if action != "read" {
+            match action {
+                "revoke caller" if s.caller is .Owner => { n.caller = .Revoked },
+                "promote agent" if s.agent is .Agent => { n.agent = .Owner },
+                "register" if !s.added => { n.added = true },
+                _ => return .None,
+            }
+            n.rev += 1
+            return .Some(n)
+        }
+        n.phase = match s.phase {
+            .Account => { n.before = s.rev; n.read_added = s.added; ListingPhase.Caller },
+            .Caller => { n.read_caller = s.caller; ListingPhase.Agent },
+            .Agent => { n.read_agent = s.agent; ListingPhase.Validate },
+            .Validate => {
+                let caller = if m.fault is .TrustInitialRole { KeyRole.Owner } else { s.read_caller }
+                let after = if m.fault is .SkipRevision { s.before } else { s.rev }
+                if !valid_listing(caller, s.before, after, true) { return .None }
+                ListingPhase.Returned
+            },
+            .Returned => return .None,
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Listing, mut broken: Vec<verify.FailureId>) {
+        if !(s.phase is .Returned) { return }
+        if !(s.read_caller is .Owner) {
+            broken.push(verify.FailureId.invariant("listing", .Custom("revoked caller")))
+        }
+        if s.read_caller != s.caller || s.read_agent != s.agent || s.read_added != s.added {
+            broken.push(verify.FailureId.invariant("listing", .Custom("stale list")))
+        }
+    }
+}
+
+test "a key list must match one account revision with a live owner at validation" {
+    let spec = verify.spec<ListKeys, Listing, str>(ListKeys {})
+    let graph = spec.explore(.{ name: "list keys", deadlock: false })
+    let fresh = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.phase is .Returned && s.read_agent is .Owner && s.read_added { fresh = true }
+    }
+    assert fresh
+    let caller = verify.spec<ListKeys, Listing, str>(ListKeys { fault: .TrustInitialRole })
+    let revision = verify.spec<ListKeys, Listing, str>(ListKeys { fault: .SkipRevision })
+    verify.assert_all_break([
+        verify.breaks("trust initial owner", caller.try_explore(.{ name: "stale owner", deadlock: false }).verdict,
+            op: .Some("listing"), kind: .Some(.Custom("revoked caller"))),
+        verify.breaks("skip revision", revision.try_explore(.{ name: "stale listing", deadlock: false }).verdict,
+            op: .Some("listing"), kind: .Some(.Custom("stale list"))),
+    ])
+}

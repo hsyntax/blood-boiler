@@ -1,0 +1,79 @@
+namespace gateway;
+
+priv struct Problem { priv message: str }
+
+/// OpenSSH has verified the signature by the time session runs. Match only
+/// the canonical wire encoding of string("ssh-ed25519"), string(32 bytes).
+priv fn public_key(kind: str, blob: str) -> Option<str> {
+    if kind != "ssh-ed25519" || blob.len() != 68 { return .None }
+    let decoded = [0u8; 51]
+    let len = std.enc.base64_decode_into(std.bytes.of_str(blob).view_of(), .Standard, mut decoded) ?? return .None
+    if len != 51 || decoded[0..19] != std.bytes.of_str("\u{0000}\u{0000}\u{0000}\u{000b}ssh-ed25519\u{0000}\u{0000}\u{0000} ").view_of() {
+        return .None
+    }
+    .Some("$kind $blob")
+}
+
+priv fn signed_key(info: str) -> Option<str> {
+    let fields = info.trim().split(" ")
+    if fields.len() != 3 || fields[0] != "publickey" { return .None }
+    public_key(fields[1], fields[2])
+}
+
+priv struct Connection { priv ip: str, priv destination: str }
+
+priv fn peer(connection: str) -> Option<Connection> {
+    let fields = connection.split(" ")
+    if fields.len() != 4 { return .None }
+    if !canonical_ip(fields[0]) || !canonical_ip(fields[2]) { return .None }
+    .Some(Connection { ip: fields[0].clone(), destination: fields[2].clone() })
+}
+
+priv fn canonical_ip(ip: str) -> bool {
+    let parts = ip.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return false
+        if n > 255 || "$n" != part { return false }
+    }
+    true
+}
+
+priv fn identifier(id: str, size: u64) -> bool {
+    if id.len() != size { return false }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'f' || c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv struct Command {
+    priv action: str,
+    priv target: str = "",
+    priv json: bool = false,
+}
+
+priv fn parse(command: str) -> Option<Command> {
+    if command.len() > 128 { return .None }
+    let json = command.ends_with(" --json")
+    let name = if json { command[0..command.len() - 7].clone() } else { command.clone() }
+    for action in ["whoami", "keys list", "login start", "login finish"] {
+        if name == action { return .Some(Command { action: name.clone(), json }) }
+    }
+    let fields = name.split(" ")
+    if fields.len() != 3 || fields[0] != "keys" || !identifier(fields[2], 64) { return .None }
+    if fields[1] != "approve" && fields[1] != "revoke" { return .None }
+    .Some(Command { action: "keys ${fields[1]}", target: fields[2].clone(), json })
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Role { Unknown, Agent, Owner, Revoked }
+
+/// The backend also checks the current binding before carrying out a command.
+/// Do not even ask for secrets when the current key lacks permission.
+priv fn allowed(role: Role, action: str) -> bool {
+    if role is .Revoked { return false }
+    if action == "whoami" { return true }
+    if action == "login start" || action == "login finish" { return role is .Unknown }
+    role is .Owner && (action == "keys list" || action == "keys approve" || action == "keys revoke")
+}
