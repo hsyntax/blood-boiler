@@ -84,13 +84,15 @@ priv struct Signup {
     priv race: Race,
     priv left: Candidate = Candidate {},
     priv right: Candidate = Candidate {},
+    priv exhausted: bool = false,
+    priv denied_access_used: bool = false,
 }
 
 @derive(Eq, Hash)
 priv struct Operation { priv verb: str, priv left: bool }
 
 @derive(Copy)
-priv enum SignupFault { None, IgnoreKey, IgnoreMailbox, IgnoreRevision, RecycleRevoked }
+priv enum SignupFault { None, IgnoreKey, IgnoreMailbox, IgnoreRevision, RecycleRevoked, IgnoreQuota }
 
 @derive(Copy)
 priv struct Registration { priv fault: SignupFault = .None }
@@ -120,7 +122,7 @@ impl verify.Model<Signup, Operation> for Registration {
     }
     fn actions(_m: Self, _s: Signup, mut out: Vec<Operation>) {
         for left in [false, true] {
-            for verb in ["read", "commit", "revoke"] {
+            for verb in ["read", "commit", "revoke", "provision", "exhaust"] {
                 out.push(Operation { verb: verb.clone(), left })
             }
         }
@@ -150,6 +152,15 @@ impl verify.Model<Signup, Operation> for Registration {
                 if !(c.role is .Agent) { return .None }
                 c.role = .Revoked
             },
+            "exhaust" => {
+                if !registered(c) { return .None }
+                n.exhausted = true
+            },
+            "provision" => {
+                if !allowed(c.role, "provision") { return .None }
+                if s.exhausted && !(m.fault is .IgnoreQuota) { return .None }
+                n.denied_access_used = s.exhausted || c.role is .Revoked || !registered(c)
+            },
             _ => return .None,
         }
         if a.left { n.left = c } else { n.right = c }
@@ -165,6 +176,9 @@ impl verify.Model<Signup, Operation> for Registration {
         if membership(s, true) > 64 {
             broken.push(verify.FailureId.invariant("signup", .Custom("key quota exceeded")))
         }
+        if s.denied_access_used {
+            broken.push(verify.FailureId.invariant("signup", .Custom("unauthorized worker")))
+        }
     }
 }
 
@@ -179,10 +193,11 @@ test "concurrent registration preserves key uniqueness, the first owner and the 
         if s.race is .NewMailbox && s.left.role is .Agent && s.right.role is .Owner { joined = true }
     }
     assert conflict && joined
-    for fault in [SignupFault.IgnoreKey, .IgnoreMailbox, .IgnoreRevision, .RecycleRevoked] {
+    for fault in [SignupFault.IgnoreKey, .IgnoreMailbox, .IgnoreRevision, .RecycleRevoked, .IgnoreQuota] {
         let reason = match fault {
             .IgnoreMailbox => "duplicate owner",
             .IgnoreRevision => "key quota exceeded",
+            .IgnoreQuota => "unauthorized worker",
             _ => "key used twice",
         }
         let bad = verify.spec<Registration, Signup, Operation>(Registration { fault })

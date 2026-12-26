@@ -45,7 +45,7 @@ test "an email challenge consumes three quotas, persists only the verifier, then
     provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
             aws.mock.Backend([account_empty(), account_empty(), account_empty(), account_empty(), account_mac(), account_empty(), sent]) } {
         let result = authenticate(cfg, req, 600)?
-        assert result.contains("challenge")
+        assert result is .Reply(json) && json.contains("challenge")
         let calls = aws.mock.Recorder.requests()
         assert calls.len() == 7
         assert std.text.from_utf8(calls[1].body)?.contains("rate/ip/1/")
@@ -61,8 +61,8 @@ test "an email challenge consumes three quotas, persists only the verifier, then
     let limit = aws.mock.text(400, r#"{"__type":"ConditionalCheckFailedException"}"#)
     provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
             aws.mock.Backend([account_empty(), limit]) } {
-        let result = authenticate(cfg, req, 600) catch { Problem { message, .. } => message.clone(), _ => ? }
-        assert result.starts_with("Rate limit")
+        let result = authenticate(cfg, req, 600) catch { Problem { message, .. } => Auth.Reply(message.clone()), _ => ? }
+        assert result is .Reply(message) && message.starts_with("Rate limit")
         assert aws.mock.Recorder.requests().len() == 2
     }
 }
@@ -75,7 +75,7 @@ test "the last OTP attempt is reserved before KMS and consumed atomically with r
     provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
             aws.mock.Backend([account_empty(), aws.mock.text(200, raw), account_empty(), account_mac(), account_empty(), account_empty()]) } {
         let result = authenticate(cfg, req, 899)?
-        assert result.contains("owner")
+        assert result is .Reply(json) && json.contains("owner")
         let calls = aws.mock.Recorder.requests()
         assert calls.len() == 6 && calls[3].service_name == "kms"
         assert std.text.from_utf8(calls[2].body)?.contains(r#""attempts":{"N":"5"}"#)
@@ -88,14 +88,14 @@ test "the last OTP attempt is reserved before KMS and consumed atomically with r
         let now = if bad == raw { 900u64 } else { 899u64 }
         provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
                 aws.mock.Backend([account_empty(), aws.mock.text(200, bad)]) } {
-            let result = authenticate(cfg, req, now) catch { Problem { message, .. } => message.clone(), _ => ? }
-            assert result.starts_with("Invalid or expired")
+            let result = authenticate(cfg, req, now) catch { Problem { message, .. } => Auth.Reply(message.clone()), _ => ? }
+            assert result is .Reply(message) && message.starts_with("Invalid or expired")
             assert aws.mock.Recorder.requests().len() == 2
         }
     }
 }
 
-test "a key mutation atomically checks the caller and account revision" {
+test "a key mutation atomically checks the caller and the issuance lock" {
     let cfg = Config { table: "accounts" }
     let owner = r#"{"Item":{"id":{"S":"key/KEY"},"account":{"S":"owner"},"rev":{"N":"2"},"role":{"S":"owner"}}}"#.replace("KEY", EXAMPLE_KID)
     let user = r#"{"Item":{"id":{"S":"user/owner"},"active":{"BOOL":true},"keys":{"L":[{"S":"other"}]},"rev":{"N":"4"}}}"#
@@ -105,9 +105,10 @@ test "a key mutation atomically checks the caller and account revision" {
         provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
                 aws.mock.Backend([aws.mock.text(200, owner), aws.mock.text(200, user), aws.mock.text(200, other), account_empty()]) } {
             let result = authenticate(cfg, req, 600)?
-            assert result.contains("ok")
+            assert result is .Reply(reply) && reply.contains("ok")
             let commit = std.text.from_utf8(aws.mock.Recorder.requests()[3].body)?
             assert commit.contains("rev = :rev AND attribute_not_exists(revoked)") && commit.contains("key/$EXAMPLE_KID")
+            assert commit.contains("lock/owner") && commit.contains("attribute_not_exists(id) OR expires < :now")
             assert commit.contains("user/owner") && commit.contains("key/other")
         }
     }
@@ -125,7 +126,8 @@ test "list keys rechecks the caller and account revision around the key reads" {
         let current = if change == "new revision" { aws.mock.text(200, changed) } else { aws.mock.text(200, user) }
         provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
             aws.mock.Backend([aws.mock.text(200, key), aws.mock.text(200, user), move listed, move current]) } {
-            let reply = authenticate(cfg, req, 600) catch { Problem { message, .. } => message.clone(), _ => ? }
+            let result = authenticate(cfg, req, 600) catch { Problem { message, .. } => Auth.Reply(message.clone()), _ => ? }
+            let .Reply(reply) = result else { assert false; return }
             if change == "none" { assert reply.contains(EXAMPLE_KID) }
             else { assert reply.starts_with("Account changed") }
         }

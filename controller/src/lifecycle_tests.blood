@@ -80,3 +80,22 @@ test "lifetime closes admission and waits for a quiet final snapshot" {
     assert advance(mut lease, pulse(false), 21035, "idle", config()) is .Drain
     assert advance(mut lease, Event { action: "tick" }, 21605, "hard", config()) is .Terminate
 }
+
+test "hosted management and worker reports are separated by the runtime ARN" {
+    let arn = "arn:aws:lambda:us-east-1:123456789012:function:tenant-001"
+    let reporter = "${arn}:report"
+    for action in ["acquire", "tick", "status", "stop"] {
+        let request = "{\"action\":\"$action\",\"invoked\":\"$arn\"}"
+        assert parse_event(request, arn, arn) is .Some(_)
+        assert parse_event(request, arn, reporter) is .None
+        assert parse_event(request, arn, "") is .None
+        assert parse_event(request, arn, "another-tenant") is .None
+    }
+    let pulse = "{\"action\":\"heartbeat\",\"instance\":\"i-1\",\"host\":\"203.0.113.4\",\"busy\":false}"
+    assert parse_event(pulse, arn, reporter) is .Some(_)
+    assert parse_event(pulse, arn, arn) is .None
+    assert parse_event(pulse) is .None
+    assert parse_event(pulse.replace("203.0.113.4", "203.0.113.4 -p 23"), arn, reporter) is .None
+    assert parse_event("{\"action\":\"stop\"}") is .None
+    assert parse_event("{\"action\":\"acquire\"}", "", reporter) is .None
+}

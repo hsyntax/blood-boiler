@@ -9,11 +9,15 @@ Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. The worker 
 
 After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
+## Hosted Boiler
+
+[Sign up over SSH](gateway/README.md) with an Ed25519 key and an email code. [Configure the shims](wrapper/README.md#hosted-boiler) for direct SSH builds on a dedicated worker. Customers can choose public SSH or enroll the worker in their own tailnet. [Operators can install the hosted service](hosted/README.md) in a separate environment.
+
+## Self-hosted Boiler
+
 ![The shim requests a worker from Lambda, syncs files and results over Tailscale SSH, and bypasses AWS for local commands.](docs/architecture.png)
 
-For browser-free signup and SSH key management, [build and test the standalone gateway](hosted/README.md#local-build-and-test). It runs independently of the build workers.
-
-## Requirements
+### Requirements
 
 | Component | Requirements |
 | --- | --- |
@@ -23,7 +27,7 @@ For browser-free signup and SSH key management, [build and test the standalone g
 
 > **Use only with trusted people and code.** Builds share a Unix account, caches and an AWS role. Returned binaries can run on your machine.
 
-## Get started
+### Get started
 
 1. [Package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md) once.
 2. On each client, [review uploads](wrapper/README.md#input-boundary) before [installing the shim](wrapper/README.md#install-or-update). The shim syncs uncommitted edits and non-ignored untracked files.

@@ -9,6 +9,7 @@ priv struct Request {
     priv email: str = "",
     priv challenge: str = "",
     priv code: str = "",
+    priv secret: str = "",
     priv trusted_peer: str = "",
 }
 
@@ -19,6 +20,7 @@ priv struct Input {
     priv email: str = "",
     priv challenge: str = "",
     priv code: str = "",
+    priv secret: str = "",
 }
 
 @derive(std.Json)
@@ -50,6 +52,8 @@ priv fn display(result: Response, json: bool) -> u8 needs { std.sys.Stdio } fail
         std.sys.Stdio.eprintln("Boiler error — ${r.message}")
     } else if r.state == "ok" && !r.account.is_empty() && !r.role.is_empty() {
         std.sys.Stdio.write_out("Signed in to Boiler as ${r.role} (account ${r.account})\n")?
+    } else if r.state == "ready" {
+        std.sys.Stdio.write_out("Worker ready. Run cargo or blood through the Boiler wrappers.\n")?
     } else {
         std.sys.Stdio.write_out("${result.raw}\n")?
     }
@@ -77,12 +81,16 @@ priv fn enroll(key: str, connection: Connection) -> u8
     display(invoke(connection, move request)?, false)?
 }
 
-priv fn read_input(c: Command) -> Input needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
-    if c.action != "login start" && c.action != "login finish" {
+priv fn read_input(c: Command) -> Input needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Problem } {
+    if c.action != "tailnet connect" && c.action != "login start" && c.action != "login finish" {
         return Input {}
     }
+    if !c.json && c.action == "tailnet connect" && std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.write_out("Use an ephemeral, reusable Tailscale key tagged tag:boiler.\n")?
+        return Input { secret: input("Tailscale auth key > ", 512)? }
+    }
     if !c.json || std.sys.Stdio.is_tty(0) {
-        fail Problem { message: "use ssh -T with --json and pass one JSON object on stdin" }
+        fail Problem { message: "use ssh -T with --json and pass one JSON object on stdin, or ssh -t for a hidden prompt" }
     }
     let bytes = std.sys.Stdio.read_all_bytes(2048)?
     defer bytes.zeroize()
@@ -109,8 +117,10 @@ priv fn session(original: str) -> u8
     }
     if c.action == "whoami" { return display(identity, c.json)? }
     let fields = read_input(c)?
+    defer std.text.zeroize(mut fields.secret)
     defer std.text.zeroize(mut fields.code)
     let request = Request { action: c.action.clone(), key, target: c.target.clone() }
+    if c.action == "tailnet connect" { request.secret = fields.secret.clone() }
     if c.action == "login start" { request.email = fields.email.clone() }
     if c.action == "login finish" {
         request.challenge = fields.challenge.clone()
@@ -144,7 +154,7 @@ pub fn main() -> u8 {
         if args.len() == 3 && args[0] == "authorize" {
             let .Some(key) = public_key(args[1], args[2]) else { return 1u8 }
             // This lookup can run before proof of possession. No account
-            // lookup, email or side effects at this point.
+            // lookup, email, side effects, or worker access at this point.
             let _ = std.sys.Stdio.write_out("restrict,pty $key\n") ?? return 1u8
             return 0u8
         }

@@ -5,6 +5,7 @@ priv struct Permission {
     priv action: str,
     priv roles: Vec<str>,
     priv targets: Vec<str> = [],
+    priv fleet: bool = false,
 }
 
 priv fn permission_key(id: str, role: str) -> Result<aws.Response, aws.Error> {
@@ -49,7 +50,7 @@ test "the API enforces the SSH command matrix and checks target membership befor
     let rules = provide { std.sys.Host } {
         std.json.decode<Vec<Permission>>(std.sys.Fs.read_text("tests/permissions.json")?)?
     }
-    assert rules.len() == 7
+    assert rules.len() == 14
     let cfg = Config { table: "accounts", otp_key: "alias/otp", from_email: "test@example.net" }
     for rule in rules {
         let targets: Vec<str> = if rule.targets.is_empty() { [""] } else { ["self", "agent", "owner", "revoked", "foreign", "missing"] }
@@ -63,7 +64,13 @@ test "the API enforces the SSH command matrix and checks target membership befor
                 let permit = rule.roles.contains(caller) && (target.is_empty() || rule.targets.contains(target))
                 provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
                           aws.mock.Backend(permission_replies(caller, req, target)) } {
-                    let reply = authenticate(cfg, req, 600) catch { Problem { message, .. } => message.clone(), _ => ? }
+                    let result = authenticate(cfg, req, 600) catch { Problem { message, .. } => Auth.Reply(message.clone()), _ => ? }
+                    if permit && rule.fleet {
+                        assert result is .Fleet(uid) && uid == "u"
+                        assert aws.mock.Recorder.remaining() == 0
+                        continue
+                    }
+                    let .Reply(reply) = result else { assert false; return }
                     if permit {
                         let state = if req.action == "login start" { "challenge" }
                             else if caller == "unknown" && req.action == "whoami" { "unknown" } else { "ok" }

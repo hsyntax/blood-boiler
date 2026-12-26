@@ -30,8 +30,10 @@ locals {
     region      = var.region
     bucket      = aws_s3_bucket.builder.id
     controller  = var.name
-    audience    = tailscale_federated_identity.worker.audience
-    client_id   = tailscale_federated_identity.worker.id
+    hosted      = var.hosted
+    enrollment  = local.enrollment
+    audience    = var.hosted ? "" : tailscale_federated_identity.worker[0].audience
+    client_id   = var.hosted ? "" : tailscale_federated_identity.worker[0].id
     profile     = local.worker_profiles[var.instance_type]
     poweroff    = var.max_seconds + 120
     artifacts   = { for key, obj in aws_s3_object.artifact : key => obj.key }

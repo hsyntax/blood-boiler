@@ -7,18 +7,38 @@ priv fn setting(name: str) -> str needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn config() -> Config needs { std.sys.Env } fails { Problem } {
+    let invalid = Problem { message: "Invalid configuration" }
     Config { table: setting("TABLE")?, prefix: setting("PREFIX")?, otp_key: setting("OTP_KEY")?,
-        from_email: setting("FROM_EMAIL")? }
+        from_email: setting("FROM_EMAIL")?, signer: setting("SIGNER")?,
+        rate: std.num.parse_u64(setting("PRICE")?) ?? fail invalid,
+        quota: std.num.parse_u64(setting("QUOTA")?) ?? fail invalid }
+}
+
+priv fn registry(cfg: Config) -> Map<str, Stack> needs { dynamodb.Client } fails { aws.Error, Problem } {
+    let raw = text(db_get(cfg, "pool")?, "config")
+    std.json.decode<Map<str, Stack>>(raw) ?? fail Problem { message: "Invalid worker registry" }
 }
 
 priv fn handle(cfg: Config, body: str, arn: str, now: u64) -> str
-    needs { IdentityCrypto, aws.Transport, std.sys.Random } fails { aws.Error, Problem } {
+    needs { IdentityCrypto, aws.Transport, std.sys.Clock, std.sys.Random } fails { aws.Error, Problem } {
+    let denied = Problem { message: "Invalid request" }
     let parts = arn.split(":")
-    require(parts.len() == 7 && parts[2] == "lambda" && parts[5] == "function" &&
-        parts[6] == "${cfg.prefix}-api", "Invalid invocation")?
-    let req = std.json.decode<Request>(body) ?? fail Problem { message: "Invalid request" }
-    provide { dynamodb.Live(), kms.Live(), ses.Live() } {
-        authenticate(cfg, req, now)?
+    if parts.len() < 7 || parts[2] != "lambda" || parts[5] != "function" { fail denied }
+    let req = std.json.decode<Request>(body) ?? fail denied
+    provide { dynamodb.Live(), lambda.Live(), kms.Live(), ses.Live(), secretsmanager.Live(), s3.Live(), ec2.Live() } {
+        if parts[6] == "${cfg.prefix}-sweep" && parts.len() == 7 {
+            if req.action == "secrets" { return sweep_secrets(cfg, now)? }
+            let uid = text(db_get(cfg, "tenant/${req.project}")?, "account")
+            if uid.is_empty() { return state_reply("ok") }
+            return fleet(cfg, uid, Request { action: "sweep" }, now)?
+        }
+        if parts[6] != "${cfg.prefix}-api" { fail denied }
+        if parts.len() == 8 { return enroll(cfg, registry(cfg)?, parts[7], req, now)? }
+        if parts.len() != 7 { fail denied }
+        match authenticate(cfg, req, now)? {
+            .Reply(json) => json,
+            .Fleet(uid) => fleet(cfg, uid, req, now)?,
+        }
     }
 }
 
@@ -31,6 +51,7 @@ priv fn serve() needs { Transport, IdentityCrypto, aws.Transport, std.sys.Env, s
         require(fields.len() == 3 && !fields[1].is_empty(), "Invalid Runtime API metadata")?
         let id = fields[1]
         let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+        let route = "response"
         let reply = handle(cfg, fields[0], fields[2], now) catch {
             Problem { message, .. } => "{\"state\":\"error\",\"message\":${std.json.encode(message)}}",
             _ => {
@@ -39,7 +60,11 @@ priv fn serve() needs { Transport, IdentityCrypto, aws.Transport, std.sys.Env, s
                 r#"{"state":"error","message":"Service unavailable"}"#
             },
         }
-        let _ = runtime("/$id/response", reply)?
+        if fields[2].ends_with(":${cfg.prefix}-sweep") && reply.starts_with(r#"{"state":"error""#) {
+            route = "error"
+            reply = r#"{"errorMessage":"Sweep failed","errorType":"SweepError"}"#
+        }
+        let _ = runtime("/$id/$route", reply)?
     }
 }
 

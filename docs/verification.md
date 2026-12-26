@@ -15,6 +15,26 @@
 | [Snapshot publication](../cache/src/model_tests.blood) | Interruptions and lost acknowledgements cannot leave dangling blob references or discard the verified fallback. |
 | [Rust toolchains](../worker/src/rust_tests.blood) | The compiler probe must pass. Clippy also requires a successful component check or install. |
 
+## Hosted control plane
+
+The [hosted suite](../hosted/README.md#verification) verifies the decisions used by the running API. Run `blood test --dev src/` from `hosted/`. The separate [gateway models](../gateway/src/enrollment_tests.blood) cover one-time codes, signup races and initial ownership.
+
+| Model | Property |
+| --- | --- |
+| [Tenant allocation](../hosted/src/ledger_tests.blood) | Concurrent assignments preserve a one-to-one binding between accounts and stacks. First provisioning checks the source and quota before making the assignment. |
+| [Enrollment](../hosted/src/access_tests.blood) | Two calls may both validate the same worker. Only one can reserve enrollment and proceed to fetch a secret. A concurrent account update invalidates the snapshot. A reported failure keeps the grant consumed and fair sweeps stop the worker. |
+| [Secret cleanup](../hosted/src/secret_tests.blood) | Publishing a key fences off deletion. Fair retries eventually remove retired and abandoned keys, including after a lost reply. |
+| [Network changes](../hosted/src/access_tests.blood) | Switching networks requires a stopped worker and closed public ingress. A failed private join cannot authorize a public grant. |
+| [Key changes](../hosted/src/account_model_tests.blood) | Racing promotions and revocations preserve an owner. Revocation cannot commit during locked issuance. |
+| [Certificate admission](../hosted/src/access_tests.blood) | A new credential requires a valid key and a ready worker with matching enrollment, tenant and network. Revocation does not invalidate credentials already delivered. |
+| [CA initialization](../hosted/src/signer_model_tests.blood) | Two simultaneous initializers must use the stored key. An ambiguous create response cannot authorize signing. |
+| [Signing authority](../hosted/src/signer_model_tests.blood) | Only the signer endpoint selects a CA. User and host credentials use distinct secret names and return the opposite trust key. |
+| [Issuance policy](../hosted/src/signer_model_tests.blood) | Requests require an Ed25519 key, a valid worker instance and a supported role. Grants bind that subject and instance with the exact backdate and lifetime. |
+| [Certificate renewal](../hosted/src/renewal_model_tests.blood) | A request in flight must use the current enrollment and key. A replacement at the same address needs a certificate for its own instance ID. Renewing or revoking a key leaves the original certificate's expiry unchanged. |
+| [Metering](../hosted/src/ledger_tests.blood) | Repeated observations never double-charge a second or change the price of an earlier interval. |
+| [Quota](../hosted/src/ledger_tests.blood) | Exhaustion blocks acquisition. Running work eventually drains given fair controller calls and job completion, even during a persistent firewall outage. |
+| [Locking](../hosted/src/ledger_tests.blood) | A crashed invocation loses its lock after expiry. A delayed unlock cannot delete a successor's lock. |
+
 ## The checkpoint race
 
 A timer can see an idle worker just before a build starts. If the build marks the cache dirty before locking it, the timer can snapshot the old cache and clear the marker, leaving new writes unmarked.

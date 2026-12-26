@@ -72,6 +72,16 @@ Lock {
       deps: ["aws"]
     }
     LockedDep {
+      name: "ec2"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:1ec0de29c3818f300f24424f8a7c68e63e879c72cb6893d54f87152b3d2d6828"
+      path: "aws/ec2"
+      deps: ["aws", "aws.xmlcodec"]
+    }
+    LockedDep {
       name: "kms"
       url: "https://github.com/hsyntax/blood-aws.git"
       version: "0.3.0-beta.1"
@@ -80,6 +90,46 @@ Lock {
       hash: "blake3:b945a01f4c8cb4a7ec4ab8cbaffcc5e70c454df3ed42328643e0aa860d581798"
       path: "aws/kms"
       deps: ["aws", "aws.jsonrpc"]
+    }
+    LockedDep {
+      name: "lambda"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:bc389d7df05183a5bb5fb020886b2a64e8b2f799c298479b72ed6d5ea1696e2b"
+      path: "aws/lambda"
+      deps: ["aws", "regex"]
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:694abf513f0defd8bd3113ea156bf25a4aebecebce52cfe3962bcba4ca3a3578"
+      path: "pkg/regex"
+    }
+    LockedDep {
+      name: "s3"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:85cdadd651c25feddc675f73ba3590da2670898f254002cce6cf7021ef2dfb29"
+      path: "aws/s3"
+      deps: ["aws", "aws.xmlcodec", "xml"]
+    }
+    LockedDep {
+      name: "secretsmanager"
+      url: "https://github.com/hsyntax/blood-aws.git"
+      version: "0.3.0-beta.1"
+      ref: "refs/tags/v0.3.0-beta.1"
+      commit: "3fa55f0bad55b3902417c41028aa8f52be545a94"
+      hash: "blake3:cd21bccee4146450e6b5d6dccc4961c93b56527d97110b7c5ce70f39421d376c"
+      path: "aws/secretsmanager"
+      deps: ["aws", "aws.jsonrpc"]
+      caps: [.Random]
     }
     LockedDep {
       name: "ses"

@@ -105,6 +105,7 @@ priv fn bridge_request(raw: str) -> Request needs { std.sys.Process, std.sys.Fs 
 }
 
 priv fn invoke_api(name: str, req: Request) -> str needs { lambda.Client } fails { Problem, aws.Error } {
+    // Alias invocations have a different trust boundary for worker enrollment.
     let invalid = Problem { message: "Expected unqualified API function name" }
     if name.is_empty() || name.len() > 64 { fail invalid }
     for c in name.chars() {
@@ -131,6 +132,7 @@ priv fn bridge(name: str) -> u8
     defer std.text.zeroize(mut raw)
     let req = bridge_request(raw)?
     defer std.text.zeroize(mut req.code)
+    defer std.text.zeroize(mut req.secret)
     let response = invoke_api(name, req)?
     std.sys.Stdio.write_out(response)?
     0

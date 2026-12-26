@@ -1,0 +1,254 @@
+namespace control;
+
+// Two calls race on the same instance. A successful reserve consumes the
+// grant even if its signer, secret read, or delivery subsequently fails.
+@derive(Copy, Eq, Hash)
+priv struct Boot {
+    priv pending: u64 = 0,
+    priv changed: bool = false,
+    priv taken: bool = false,
+    priv failed: bool = false,
+    priv stopped: bool = false,
+    priv violation: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum BootFault { None, Replace, Revision, Proof, Generation, Reissue, SkipStop }
+@derive(Copy)
+priv struct Bootstrap { priv fault: BootFault = .None }
+
+impl verify.Named<str> for Bootstrap {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Boot, str> for Bootstrap {
+    fn init(_m: Self, mut out: Vec<Boot>) { out.push(Boot {}) }
+    fn actions(_m: Self, _s: Boot, mut out: Vec<str>) {
+        for a in ["read", "stale", "forged", "inactive", "ready", "switch", "reserve", "lost reply", "sweep"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: Boot, a: str) -> Option<Boot> {
+        let n = s
+        if a == "switch" { n.changed = true }
+        else if a == "lost reply" {
+            if !s.taken { return .None }
+            n.failed = true
+            if m.fault == .Reissue { n.taken = false }
+        } else if a == "sweep" {
+            if s.failed && m.fault != .SkipStop { n.stopped = true }
+        } else if a == "reserve" {
+            if s.pending == 0 { return .None }
+            let ops = reserve(Config { table: "auth" }, Map.new(), "u", 1, "worker")
+            let .ConditionCheck(check) = ops[0] else { return .None }
+            let .Put(write) = ops[1] else { return .None }
+            assert text(check.key, "id") == "user/u" && text(write.item, "id") == "instance/worker"
+            if s.taken && write.condition_expression == .Some("attribute_not_exists(id)") && m.fault != .Replace { return .None }
+            if s.changed && check.condition_expression == "rev = :rev" &&
+                number(check.expression_attribute_values, ":rev") == 1 && m.fault != .Revision { return .None }
+            n.violation = s.taken || s.changed
+            n.pending -= 1
+            n.taken = true
+        } else {
+            if s.changed || s.pending == 2 { return .None }
+            if !can_enroll(a != "inactive", a != "ready", a != "stale" || m.fault == .Generation,
+                    a != "forged" || m.fault == .Proof, s.taken) { return .None }
+            n.violation = a != "read"
+            n.pending += 1
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Boot, mut broken: Vec<verify.FailureId>) {
+        if s.violation || (s.failed && !s.taken) { broken.push(verify.FailureId.invariant("boot", .Custom("invalid enrollment"))) }
+    }
+}
+
+impl verify.Temporal<Boot, str, bool, bool> for Bootstrap {
+    fn law_bit(_m: Self, law: bool) -> u8 { if law { 1 } else { 0 } }
+    fn law(_m: Self, a: str) -> Option<bool> {
+        if a == "sweep" { .Some(true) } else { .None }
+    }
+    fn holds(_m: Self, failed: bool, s: Boot) -> bool {
+        if failed { s.failed } else { s.stopped }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.LeadsTo { trigger: true, response: false })
+        fair.push(.Weak { law: true })
+    }
+}
+
+test "only the verified current worker may reserve one enrollment" {
+    let spec = verify.spec<Bootstrap, Boot, str>(Bootstrap {})
+    let graph = spec.explore(.{ name: "boot" })
+    spec.liveness(graph, .{ name: "failed enrollment drains" })
+    let stuck = verify.spec<Bootstrap, Boot, str>(Bootstrap { fault: .SkipStop })
+    verify.assert_all_break([
+        verify.breaks("ignore reported failure", stuck.try_liveness(stuck.explore(.{ name: "boot" }),
+            .{ name: "ignored failure" }), kind: .Some(.Liveness)),
+    ])
+    let race = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) { if s.taken && s.pending == 1 { race = true } }
+    }
+    assert race
+    for fault in [BootFault.Replace, .Revision, .Proof, .Generation, .Reissue] {
+        let bad = verify.spec<Bootstrap, Boot, str>(Bootstrap { fault })
+        verify.assert_all_break([
+            verify.breaks("omit enrollment fence", bad.try_explore(.{ name: "boot", deadlock: false }).verdict,
+                op: .Some("boot"), kind: .Some(.Custom("invalid enrollment"))),
+        ])
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Route {
+    priv mode: Network = .Public,
+    priv running: bool = false,
+    priv open: bool = false,
+    priv failed: bool = false,
+    priv switched_live: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum RouteFault { None, Active, SkipClose, Fallback }
+@derive(Copy)
+priv struct NetworkPolicy { priv fault: RouteFault = .None }
+
+impl verify.Named<str> for NetworkPolicy {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Route, str> for NetworkPolicy {
+    fn init(_m: Self, mut out: Vec<Route>) { out.push(Route {}) }
+    fn actions(_m: Self, _s: Route, mut out: Vec<str>) {
+        for a in ["start", "join failure", "stop", "switch", "close", "public", "private"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: Route, a: str) -> Option<Route> {
+        let n = s
+        match a {
+            "start" => {
+                if s.running { return .None }
+                n.running = true
+                n.failed = false
+            },
+            "join failure" => {
+                if s.mode != .Tailnet || !s.running { return .None }
+                n.failed = true
+            },
+            // EC2 termination may precede the next firewall sweep.
+            "stop" => n.running = false,
+            "close" => n.open = false,
+            "switch" => {
+                match switch_step(!s.running || m.fault == .Active, !s.open || m.fault == .SkipClose) {
+                    .Deny => return .None,
+                    .Close => { n.open = false; return .Some(n) },
+                    .Commit => (),
+                }
+                n.switched_live = s.running
+                n.mode = if s.mode == .Public { .Tailnet } else { .Public }
+            },
+            _ => {
+                let actual: Network = if a == "public" { Network.Public } else { .Tailnet }
+                let decision = admit(s.mode, actual, s.running && !s.failed, true, true)
+                if decision == .Public || m.fault == .Fallback && s.failed && s.running { n.open = true }
+            },
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Route, mut broken: Vec<verify.FailureId>) {
+        if s.switched_live || s.mode == .Tailnet && s.open {
+            broken.push(verify.FailureId.invariant("network", .Custom("unsafe switch")))
+        }
+    }
+}
+
+test "private workers stay private after join failure, stale rules and switch retries" {
+    let graph = verify.spec<NetworkPolicy, Route, str>(NetworkPolicy {}).explore(.{ name: "network", deadlock: false })
+    let grant = false
+    let failed = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) {
+            if s.open { grant = true }
+            if s.failed && s.mode == .Tailnet { failed = true }
+        }
+    }
+    assert grant && failed
+    for fault in [RouteFault.Active, .SkipClose, .Fallback] {
+        let bad = verify.spec<NetworkPolicy, Route, str>(NetworkPolicy { fault })
+        verify.assert_all_break([
+            verify.breaks("omit network fence", bad.try_explore(.{ name: "network", deadlock: false }).verdict,
+                op: .Some("network"), kind: .Some(.Custom("unsafe switch"))),
+        ])
+    }
+}
+
+// Enrollment records are indexed by instance. Replacing a worker invalidates
+// the old record for issuance, even when its IP is reused.
+@derive(Copy, Eq, Hash)
+priv struct Session {
+    priv enrolled: bool = false,
+    priv revoked: bool = false,
+    priv ready: bool = false,
+    priv issued: bool = false,
+    priv invalid: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum IssueFault { None, Key, Instance, Ready, Mode }
+@derive(Copy)
+priv struct Issuance { priv fault: IssueFault = .None }
+
+impl verify.Named<str> for Issuance {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Session, str> for Issuance {
+    fn init(_m: Self, mut out: Vec<Session>) { out.push(Session {}) }
+    fn actions(_m: Self, _s: Session, mut out: Vec<str>) {
+        for a in ["enroll", "ready", "replace", "revoke", "sign", "foreign tenant", "wrong network"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: Session, a: str) -> Option<Session> {
+        let n = s
+        match a {
+            "enroll" => n.enrolled = true,
+            "ready" => n.ready = true,
+            "replace" => { n.ready = false; n.enrolled = false },
+            "revoke" => n.revoked = true,
+            _ => {
+                let actual: Network = if a == "wrong network" && m.fault != .Mode { Network.Tailnet } else { .Public }
+                let bound = s.enrolled && a != "foreign tenant"
+                if admit(.Public, actual, s.ready || m.fault == .Ready, bound || m.fault == .Instance,
+                        !s.revoked || m.fault == .Key) == .Deny { return .None }
+                n.issued = true
+                n.invalid = a != "sign" || !s.ready || !s.enrolled || s.revoked
+            },
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Session, mut broken: Vec<verify.FailureId>) {
+        if s.invalid { broken.push(verify.FailureId.invariant("certificate", .Custom("wrong grant"))) }
+    }
+}
+
+test "new credentials require the current key, instance, tenant, network and ready state" {
+    let graph = verify.spec<Issuance, Session, str>(Issuance {}).explore(.{ name: "certificate", deadlock: false })
+    let issued = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) { if s.issued && s.revoked { issued = true } }
+    }
+    assert issued
+    for fault in [IssueFault.Key, .Instance, .Ready, .Mode] {
+        let bad = verify.spec<Issuance, Session, str>(Issuance { fault })
+        verify.assert_all_break([
+            verify.breaks("omit signing fence", bad.try_explore(.{ name: "certificate", deadlock: false }).verdict,
+                op: .Some("certificate"), kind: .Some(.Custom("wrong grant"))),
+        ])
+    }
+}
+
+test "network modes require canonical addresses and valid secrets" {
+    for bad in ["", "100.63.0.999", "0.1.1.1", "127.0.0.1", "10.0.0.1", "192.168.1.1", "198.51.100.7",
+            "172.16.1.1", "1.2.3", "1.2.3.04", "169.254.169.254", "224.0.0.1"] { assert address_mode(bad) == .Invalid }
+    assert address_mode("100.64.0.0") == .Tailnet && address_mode("100.127.255.255") == .Tailnet
+    assert address_mode("100.128.0.1") == .Public && address_mode("18.23.4.5") == .Public
+    assert !valid_secret("tskey-auth-123") && !valid_secret("tskey-auth-0123456789\n")
+    assert valid_secret("tskey-auth-Abc_123-4567")
+}

@@ -40,6 +40,7 @@ priv fn exchange(fd: std.os.Fd, encoded: str, deadline: u64) -> str
 priv fn invoke(connection: Connection, move request: Request) -> Response
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let message = SocketRequest { destination: connection.destination.clone(), request: move request }
+    defer std.text.zeroize(mut message.request.secret)
     defer std.text.zeroize(mut message.request.code)
     message.request.ip = connection.ip.clone()
     let encoded = std.json.encode(message)

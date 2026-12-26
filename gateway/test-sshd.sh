@@ -46,7 +46,7 @@ def handle(r):
             answer.update(role=role, account="f"*32)
     elif r["action"] == "login start":
         assert role == "unknown" and r["email"] == "user@example.org"
-        assert not r["target"]
+        assert not r["target"] and not r["secret"]
         answer = {"state":"challenge", "challenge":"a"*32}
     elif r["action"] == "login finish":
         assert role == "unknown" and r["challenge"] == "a"*32
@@ -55,9 +55,11 @@ def handle(r):
             answer.update(role="owner", account="f"*32)
         else:
             answer = {"state":"error", "message":"bad code"}
-    elif r["action"] == "keys list":
-        assert role == "owner"
-        answer["keys"] = []
+    elif r["action"] == "tailnet connect":
+        assert role == "owner" and r["secret"] == "fixture-secret"
+    elif r["action"] == "provision":
+        assert role in ("agent", "owner")
+        answer["state"] = "starting"
     else:
         (here / "unexpected").touch()
         raise AssertionError()
@@ -117,13 +119,12 @@ denied 'status; id --json'
 remote login start --json <<<'{"email":"user@example.org","key":"other","ip":"127.0.0.2","destination":"127.0.0.3","trusted_peer":"forged/42","target":"admin"}' | grep -q challenge
 denied login finish --json <<<'{"challenge":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","code":"00000000"}'
 remote login finish --json <<<'{"challenge":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","code":"12345678"}' | grep -q owner
-remote keys list --json | grep -q keys
-denied provision --json
+remote tailnet connect --json <<<'{"secret":"fixture-secret"}' | grep -q '"ok"'
 touch oversize
 denied whoami --json
 rm oversize
 echo agent >role
-remote whoami --json | grep -q agent
+remote provision --json | grep -q starting
 denied keys list --json
 denied stop --json
 denied tailnet connect --json </dev/null
@@ -160,5 +161,6 @@ def session(command, answers, expected):
                 p.kill()
 
 session([], [(b"Email (hidden)", b"user@example.org"), (b"verification code", b"12345678")], b"owner")
+session(["tailnet", "connect"], [(b"auth key >", b"fixture-secret")], b'"ok"')
 PY
 echo 'Gateway login, agent permissions, hidden prompts and revocation passed over OpenSSH.'

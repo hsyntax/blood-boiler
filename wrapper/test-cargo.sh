@@ -1,6 +1,7 @@
 #!/bin/sh
 # End-to-end test using the real compiler, rustup and rsync, without AWS.
 set -eu
+unset BOILER_GATEWAY
 cd "$(dirname "$0")/.."
 sandbox=$(mktemp -d /tmp/boiler-cargo.XXXXXXXX)
 trap 'rm -rf -- "$sandbox"' EXIT

@@ -14,7 +14,7 @@ test "take the proven public key from exactly one SSH authentication" {
     assert public_key("ssh-ed25519", BLOB.replace("805rf", "805r;")) is .None
 }
 
-test "SSH addresses must be canonical IPv4" {
+test "only a canonical SSH client IPv4 can become an ingress rule" {
     let .Some(conn) = peer("192.0.2.1 12345 10.0.0.1 22") else { assert false; return }
     assert conn.ip == "192.0.2.1" && conn.destination == "10.0.0.1"
     for ip in ["192.0.02.1", "10.0.0.1/0", "::1", "-1.0.0.1", "10.0.0.256", "10.0.0", "10..0.1"] {
@@ -30,7 +30,7 @@ test "commands are exact operations and key identifiers are lowercase hex" {
         let .Some(c) = parse("$command $id --json") else { assert false; return }
         assert c.action == command && c.target == id && c.json
     }
-    for bad in ["", "sh", "whoami;id", "provision", "usage", "stop", "tailnet connect", "status --json", "status\nstop", "tailnet connect tskey-foo",
+    for bad in ["", "sh", "whoami;id", "provision 123", "status\nstop", "tailnet connect tskey-foo",
             "keys revoke", "keys approve  $id", "keys revoke ${id}0", "keys list $id", "keys list --json --json"] {
         assert parse(bad) is .None
     }
@@ -68,7 +68,8 @@ impl verify.Named<str> for Policy {
 impl verify.Model<Access, str> for Policy {
     fn init(_m: Self, mut out: Vec<Access>) { out.push(Access {}) }
     fn actions(_m: Self, _s: Access, mut out: Vec<str>) {
-        for a in ["verify", "approve", "revoke", "keys list", "keys approve", "keys revoke"] {
+        for a in ["verify", "approve", "revoke", "provision", "status", "usage", "stop", "keys list",
+                "keys approve", "keys revoke", "tailnet connect", "tailnet disconnect", "tailnet status"] {
             out.push(a.clone())
         }
     }
@@ -84,7 +85,8 @@ impl verify.Model<Access, str> for Policy {
             n.revoked = true
             if !m.cached { n.observed = .Revoked }
         } else if allowed(s.observed, action) {
-            if !s.verified || s.revoked || !s.approved { n.leaked = true }
+            let build = action == "provision" || action == "status" || action == "usage"
+            if !s.verified || s.revoked || (!build && !s.approved) { n.leaked = true }
         } else { return .None }
         .Some(n)
     }
@@ -119,7 +121,7 @@ priv struct Permission {
 test "SSH authorization matches the account API command matrix" {
     provide { std.sys.Host } {
         let rules = std.json.decode<Vec<Permission>>(std.sys.Fs.read_text("../hosted/tests/permissions.json")?)?
-        assert rules.len() == 7
+        assert rules.len() == 14
         verify.property(seed: 524, trials: 64) { mut t =>
             for rule in rules {
                 let target = if rule.targets.is_empty() { "" } else { std.enc.hex_str(key_bytes(mut t).view_of()) }

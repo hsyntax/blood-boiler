@@ -4,6 +4,10 @@ Run from the repository root with the [build tools](../packaging/README.md#requi
 
 Loopback tests build the clients and worker locally, run rsync over [simulated Tailscale](loopback/main.blood) and check compiler job counts under `BOILER_CPUS`. No AWS account required.
 
+## Hosted SSH loopback
+
+Run [`./wrapper/test-hosted.sh`](test-hosted.sh) on Linux with OpenSSH client and server, Python 3, jq and a stable Rust toolchain. It starts an unprivileged SSH server on localhost, generates temporary user and host certificates, and exercises the worker's forced command with real rsync traffic. A fixture supplies the gateway response and redirects the simulated worker IP to localhost. The test checks Blood and Cargo artifacts, one connection per build, refusal of mismatched host principals and CAs, and rejection of unauthorized commands and network modes.
+
 ## Cargo loopback test
 
 [`./wrapper/test-cargo.sh`](test-cargo.sh) requires a numbered stable Rust toolchain and Clippy via rustup, `flock` and readable `/proc/locks`.

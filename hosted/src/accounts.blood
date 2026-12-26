@@ -1,5 +1,7 @@
 namespace control;
 
+priv enum Auth { Reply(str), Fleet(str) }
+
 /// Keep local hashing and tag comparison in OpenSSL. KMS holds the OTP MAC key.
 priv extern service IdentityCrypto {
     priv fn sha256(data: [u8], mut output: [u8]) -> u64 = "boiler_sha256"
@@ -93,7 +95,7 @@ priv fn otp_mac(cfg: Config, challenge: str, kid: str, code: str) -> str
     std.text.to_hex(result.mac)
 }
 
-priv fn login_start(cfg: Config, req: Request, kid: str, now: u64) -> str
+priv fn login_start(cfg: Config, req: Request, kid: str, now: u64) -> Auth
     needs { IdentityCrypto, dynamodb.Client, ses.Client, kms.Client, std.sys.Random } fails { Problem, aws.Error } {
     require(valid_email(req.email), "Invalid email address")?
     let email = aws.ascii_lower(req.email)
@@ -129,7 +131,7 @@ priv fn login_start(cfg: Config, req: Request, kid: str, now: u64) -> str
             body: ses.Body { text: ses.Content { data: body, charset: .Some("UTF-8") } },
         },
     })?
-    "{\"state\":\"challenge\",\"challenge\":\"$challenge\"}"
+    .Reply("{\"state\":\"challenge\",\"challenge\":\"$challenge\"}")
 }
 
 @derive(std.Json)
@@ -140,8 +142,8 @@ priv struct AccountReply {
     priv key: str,
 }
 
-priv fn account_reply(uid: str, role: str, kid: str) -> str {
-    std.json.encode(AccountReply { account: uid.clone(), role: role.clone(), key: kid.clone() })
+priv fn account_reply(uid: str, role: str, kid: str) -> Auth {
+    .Reply(std.json.encode(AccountReply { account: uid.clone(), role: role.clone(), key: kid.clone() }))
 }
 
 priv fn account_keys(user: Map<str, dynamodb.AttributeValue>) -> Vec<dynamodb.AttributeValue> fails { Problem } {
@@ -168,6 +170,7 @@ priv fn registration_writes(cfg: Config, kind: str, identity: str, kid: str, now
         user.insert("active", .Bool(true))
         user.insert("created", .N("$now"))
         user.insert(kind.clone(), .S(identity.clone()))
+        user.insert("network", .S("public"))
         let claim: Map<str, dynamodb.AttributeValue> = Map.new()
         claim.insert("account", .S(uid.clone()))
         ops.push(db_put(cfg, principal_id(kind, identity), claim, 0))
@@ -183,7 +186,7 @@ priv fn registration_writes(cfg: Config, kind: str, identity: str, kid: str, now
     (role, ops)
 }
 
-priv fn register(cfg: Config, kind: str, identity: str, kid: str, now: u64, move ops: Vec<dynamodb.TransactWriteItem>) -> str
+priv fn register(cfg: Config, kind: str, identity: str, kid: str, now: u64, move ops: Vec<dynamodb.TransactWriteItem>) -> Auth
     needs { dynamodb.Client, std.sys.Random } fails { Problem, aws.Error } {
     let binding = db_get(cfg, principal_id(kind, identity))?
     let uid = text(binding, "account")
@@ -217,7 +220,7 @@ priv fn otp_consumption(cfg: Config, name: str, rev: u64, now: u64) -> dynamodb.
     }
 }
 
-priv fn login_finish(cfg: Config, req: Request, kid: str, now: u64) -> str
+priv fn login_finish(cfg: Config, req: Request, kid: str, now: u64) -> Auth
     needs { IdentityCrypto, dynamodb.Client, kms.Client, std.sys.Random } fails { Problem, aws.Error } {
     let bad = "Invalid or expired verification code"
     require(req.challenge.len() == 32 && account_digits(req.challenge, true)
@@ -253,7 +256,7 @@ priv fn valid_listing(caller: KeyRole, before: u64, after: u64, active: bool) ->
     caller is .Owner && active && before != 0 && before == after
 }
 
-priv fn list_keys(cfg: Config, uid: str, kid: str, user: Map<str, dynamodb.AttributeValue>) -> str
+priv fn list_keys(cfg: Config, uid: str, kid: str, user: Map<str, dynamodb.AttributeValue>) -> Auth
     needs { dynamodb.Client } fails { Problem, aws.Error } {
     let reply = AccountKeys {}
     let caller = KeyRole.Revoked
@@ -268,7 +271,7 @@ priv fn list_keys(cfg: Config, uid: str, kid: str, user: Map<str, dynamodb.Attri
     let current = db_get(cfg, "user/$uid")?
     require(valid_listing(caller, number(user, "rev"), number(current, "rev"), flag(current, "active")),
         "Account changed, retry the operation")?
-    std.json.encode(reply)
+    .Reply(std.json.encode(reply))
 }
 
 @derive(Copy, Eq, Hash)
@@ -313,12 +316,21 @@ priv fn key_writes(cfg: Config, now: u64, uid: str, kid: str, target: str,
         condition_expression: "rev = :rev AND attribute_not_exists(revoked)",
         expression_attribute_values: revision,
     }
-    [.ConditionCheck(caller),
+    // A provision holds this lock through certificate issuance. Either this
+    // mutation wins before its key reread, or the owner has to retry.
+    let when: Map<str, dynamodb.AttributeValue> = Map.new()
+    when.insert(":now", .N("$now"))
+    let unlocked = dynamodb.ConditionCheck {
+        table_name: cfg.table.clone(), key: db_key("lock/$uid"),
+        condition_expression: "attribute_not_exists(id) OR expires < :now",
+        expression_attribute_values: when,
+    }
+    [.ConditionCheck(caller), .ConditionCheck(unlocked),
         db_put(cfg, "user/$uid", user, change.account_rev), db_put(cfg, target, other, change.target_rev)]
 }
 
 priv fn change_key(cfg: Config, req: Request, now: u64, uid: str, kid: str,
-    key: Map<str, dynamodb.AttributeValue>, user: Map<str, dynamodb.AttributeValue>) -> str
+    key: Map<str, dynamodb.AttributeValue>, user: Map<str, dynamodb.AttributeValue>) -> Auth
     needs { dynamodb.Client } fails { Problem, aws.Error } {
     require(account_keys(user)?.contains(.S(req.target.clone())), "Choose another key in your account")?
     let target = "key/${req.target}"
@@ -327,16 +339,16 @@ priv fn change_key(cfg: Config, req: Request, now: u64, uid: str, kid: str,
     let change = plan_change(key_role(key), key_role(other), kid == req.target, req.action == "keys approve",
         number(key, "rev"), number(user, "rev"), number(other, "rev")) ?? fail Problem { message: "Access denied" }
     db_save(cfg, key_writes(cfg, now, uid, kid, target, user, move other, change))?
-    r#"{"state":"ok"}"#
+    .Reply(r#"{"state":"ok"}"#)
 }
 
-priv fn authenticate(cfg: Config, req: Request, now: u64) -> str
+priv fn authenticate(cfg: Config, req: Request, now: u64) -> Auth
     needs { IdentityCrypto, dynamodb.Client, ses.Client, kms.Client, std.sys.Random } fails { Problem, aws.Error } {
     let kid = fingerprint(req.key)?
     let key = db_get(cfg, "key/$kid")?
     if key.is_empty() {
         if req.action == "whoami" {
-            if req.trusted_peer.is_empty() { return r#"{"state":"unknown"}"# }
+            if req.trusted_peer.is_empty() { return .Reply(r#"{"state":"unknown"}"#) }
             require(valid_peer(req.trusted_peer), "Access denied")?
             return register(cfg, "tailscale", req.trusted_peer, kid, now, [])?
         }
@@ -347,12 +359,14 @@ priv fn authenticate(cfg: Config, req: Request, now: u64) -> str
     let uid = text(key, "account")
     let user = db_get(cfg, "user/$uid")?
     let role = key_role(key)
-    if role is .Revoked || !flag(user, "active") { return r#"{"state":"revoked"}"# }
+    if role is .Revoked || !flag(user, "active") { return .Reply(r#"{"state":"revoked"}"#) }
     if req.action == "whoami" { return account_reply(uid, text(key, "role"), kid) }
+    if req.action == "status" || req.action == "usage" || req.action == "provision" { return .Fleet(uid) }
     require(role is .Owner, "Access denied")?
     match req.action {
         "keys list" => list_keys(cfg, uid, kid, user)?,
         "keys approve" | "keys revoke" => change_key(cfg, req, now, uid, kid, key, user)?,
+        "stop" | "tailnet status" | "tailnet connect" | "tailnet disconnect" => .Fleet(uid),
         _ => fail Problem { message: "Access denied" },
     }
 }

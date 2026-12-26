@@ -86,11 +86,14 @@ priv fn checkpoint(root: str, final_save: bool)
 
 priv fn serve(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let instance = std.sys.Env.var("BLOOD_INSTANCE_ID") ?? fail std.sys.io(.Invalid, "BLOOD_INSTANCE_ID")
-    let cmd = std.sys.command("tailscale")
-    cmd.args = ["ip", "-4"]
-    let ip = std.sys.Process.run_status(cmd)?
-    if !(ip.status is .Code { code: 0 }) || ip.stdout.trim().is_empty() { return 1 }
-    let host = ip.stdout.trim()
+    let host = std.sys.Env.var("BLOOD_HOST") ?? {
+        let cmd = std.sys.command("tailscale")
+        cmd.args = ["ip", "-4"]
+        let ip = std.sys.Process.run_status(cmd)?
+        if !(ip.status is .Code { code: 0 }) { return 1 }
+        ip.stdout.trim()
+    }
+    if host.is_empty() { return 1 }
     std.sys.Fs.make_dir_all("$root/workspaces")?
     if !std.sys.Fs.exists("$root/cache")? { let _ = snapshot(root, "restore") }
     std.sys.Fs.make_dir_all("$root/cache/objects")?

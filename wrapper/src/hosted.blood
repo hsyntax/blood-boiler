@@ -1,0 +1,145 @@
+namespace wrapper;
+
+priv struct Gateway { priv alias: str, priv identity: str }
+
+@derive(std.Json)
+priv struct Provision {
+    priv state: str,
+    priv message: str = "",
+    priv host: str = "",
+    priv instance: str = "",
+    priv certificate: str = "",
+    priv host_ca: str = "",
+    priv network: str = "",
+}
+
+priv fn gateway_target(alias: str) -> Target needs { std.sys.Env } fails { Problem } {
+    if !safe_host(alias) { fail Problem { message: "invalid BOILER_GATEWAY host" } }
+    let identity = std.sys.Env.var("BOILER_IDENTITY") ?? ""
+    if !safe_path(identity) {
+        fail Problem { message: "set BOILER_IDENTITY to an absolute SSH key path without spaces or special characters" }
+    }
+    .Gateway(Gateway { alias: alias.clone(), identity })
+}
+
+/// Keep both remote peer names and SSH configuration single-valued. In
+/// particular a failed tailnet login must never select a public endpoint.
+priv fn worker_address(host: str, network: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    let octets: Vec<u64> = []
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? return false
+        if n > 255 || "$n" != part { return false }
+        octets.push(n)
+    }
+    let a = octets[0]
+    let b = octets[1]
+    let c = octets[2]
+    let tailnet = a == 100 && b >= 64 && b <= 127
+    if network == "tailnet" { return tailnet }
+    network == "public" && !tailnet && a > 0 && a < 224 && a != 10 && a != 127 &&
+        !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) &&
+        !(a == 192 && (b == 168 || b == 0 && (c == 0 || c == 2) || b == 88 && c == 99)) &&
+        !(a == 198 && (b == 18 || b == 19 || b == 51 && c == 100)) && !(a == 203 && b == 0 && c == 113)
+}
+
+priv fn worker_alias(id: str) -> bool {
+    if !id.starts_with("i-") || id.len() != 19 { return false }
+    for c in id[2..id.len()].chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// Only copy the algorithm and key data. OpenSSH verifies the actual key
+/// material and certificate. Comments have no place in the known_hosts file.
+priv fn key_line(value: str, algorithm: str) -> str fails { Problem } {
+    let parts = value.trim().split(" ")
+    if parts.len() < 2 || parts[0] != algorithm || parts[1].is_empty() {
+        fail Problem { message: "unexpected gateway SSH credential" }
+    }
+    for c in parts[1].chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '/' || c == '+' || c == '=') { fail Problem { message: "invalid gateway SSH credential" } }
+    }
+    "$algorithm ${parts[1]}"
+}
+
+priv fn configure_worker(tmp: str, gateway: Gateway, r: Provision)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !worker_address(r.host, r.network) || !worker_alias(r.instance) {
+        fail Problem { message: "invalid gateway worker endpoint" }
+    }
+    let ca = key_line(r.host_ca, "ssh-ed25519")?
+    let cert = key_line(r.certificate, "ssh-ed25519-cert-v01@openssh.com")?
+    std.sys.write_text("$tmp/hosts", "@cert-authority ${r.instance} $ca\n")?
+    std.sys.write_text("$tmp/cert", "$cert\n")?
+    // A separate socket per invocation carries the build, rsync and lease
+    // renewals even after the short-lived login certificate has expired.
+    let config = "User builder\nPort 22\nBatchMode yes\nIdentitiesOnly yes\n"
+    config.push("IdentityFile ${gateway.identity}\nCertificateFile $tmp/cert\n")
+    config.push("HostKeyAlias ${r.instance}\nStrictHostKeyChecking yes\n")
+    config.push("UserKnownHostsFile $tmp/hosts\nGlobalKnownHostsFile /dev/null\n")
+    config.push("HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com\n")
+    config.push("PubkeyAcceptedAlgorithms ssh-ed25519-cert-v01@openssh.com,ssh-ed25519\n")
+    config.push("ClearAllForwardings yes\nForwardAgent no\nForwardX11 no\nRequestTTY no\n")
+    config.push("ControlMaster auto\nControlPersist 60\nControlPath $tmp/socket\nConnectTimeout 15\n")
+    std.sys.write_text("$tmp/ssh", config)?
+}
+
+priv fn provision_command(gateway: Gateway) -> std.sys.Command {
+    let cmd = std.sys.argv_command(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", "IdentitiesOnly=yes", "-o", "PreferredAuthentications=publickey", "-o", "ControlPath=none",
+        "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+        "-i", gateway.identity.clone(), "boiler@${gateway.alias}", "provision", "--json"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    cmd
+}
+
+priv fn provision(tmp: str, root: str, gateway: Gateway) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !safe_path(tmp) || tmp.len() > 80 { fail Problem { message: "choose a short, shell-safe TMPDIR for SSH" } }
+    if std.path.is_under_in(std.path.host_flavor(), std.sys.Fs.resolve(gateway.identity)?, std.sys.Fs.resolve(root)?) {
+        fail Problem { message: "BOILER_IDENTITY must be outside the source tree" }
+    }
+    let cmd = provision_command(gateway)
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    let last = ""
+    while std.sys.Clock.now() < deadline {
+        let result = std.sys.Process.run_status(cmd)?
+        let r = std.json.decode<Provision>(result.stdout) ?? fail Problem { message: "gateway provisioning failed" }
+        if r.state == "error" {
+            if r.message == "Tailnet enrollment failed" {
+                fail Problem { message: "tailnet enrollment failed. Check tag:boiler and replace expired keys with ssh -t boiler@${gateway.alias} tailnet connect" }
+            }
+            if r.message == "No available worker stacks" || r.message == "Worker quota exhausted" {
+                fail Problem { message: r.message.clone() }
+            }
+        }
+        if status(result.status) != 0 { fail Problem { message: "gateway provisioning failed" } }
+        if r.state == "ready" {
+            configure_worker(tmp, gateway, r)?
+            return r.host
+        }
+        if r.state != "starting" && r.state != "draining" {
+            fail Problem { message: "gateway could not provision a worker" }
+        }
+        if last != r.state {
+            notice(if r.state == "starting" { "Starting worker…" } else { "Waiting for previous worker to shut down…" })
+            last = r.state.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(3000))
+    }
+    fail Problem { message: "timed out provisioning worker" }
+}
+
+priv fn disconnect(s: Session) needs { std.sys.Process } {
+    if s.ssh_config.is_empty() { return }
+    let cmd = std.sys.argv_command(["ssh", "-F", s.ssh_config.clone(), "-O", "exit", s.host.clone()])
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    // A failed preflight can leave no master. ControlPersist also bounds idle cleanup.
+    let _ = std.sys.Process.run_status(cmd) ?? return
+}

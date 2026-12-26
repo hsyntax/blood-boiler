@@ -28,4 +28,8 @@ provider "aws" {
   }
 }
 
-provider "tailscale" {}
+provider "tailscale" {
+  # The provider requires a nonempty key even for zero resources. Hosted
+  # stacks have no Tailscale API resources and never use operator credentials.
+  api_key = var.hosted ? "disabled" : null
+}

@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+unset BOILER_GATEWAY
 source_repo=${1:-}
 cd "$(dirname "$0")/.."
 export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"

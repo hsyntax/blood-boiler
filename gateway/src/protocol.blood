@@ -57,7 +57,8 @@ priv fn parse(command: str) -> Option<Command> {
     if command.len() > 128 { return .None }
     let json = command.ends_with(" --json")
     let name = if json { command[0..command.len() - 7].clone() } else { command.clone() }
-    for action in ["whoami", "keys list", "login start", "login finish"] {
+    for action in ["whoami", "provision", "status", "usage", "stop", "keys list",
+            "tailnet connect", "tailnet status", "tailnet disconnect", "login start", "login finish"] {
         if name == action { return .Some(Command { action: name.clone(), json }) }
     }
     let fields = name.split(" ")
@@ -75,5 +76,9 @@ priv fn allowed(role: Role, action: str) -> bool {
     if role is .Revoked { return false }
     if action == "whoami" { return true }
     if action == "login start" || action == "login finish" { return role is .Unknown }
-    role is .Owner && (action == "keys list" || action == "keys approve" || action == "keys revoke")
+    if role is .Unknown { return false }
+    if action == "provision" || action == "status" || action == "usage" { return true }
+    if !(role is .Owner) { return false }
+    action == "stop" || action == "keys list" || action == "keys approve" || action == "keys revoke" ||
+        action == "tailnet connect" || action == "tailnet status" || action == "tailnet disconnect"
 }

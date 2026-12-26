@@ -1,0 +1,65 @@
+namespace wrapper;
+
+test "hosted clients require an explicit identity and verify the gateway" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BLOOD_CONTROLLER", "legacy")
+        std.sys.Env.Test.set("BOILER_GATEWAY", "hosted")
+        assert (try gateway_target("hosted")).is_err()
+        std.sys.Env.Test.set("BOILER_IDENTITY", "/keys/user")
+        let .Some(.Gateway(g)) = target()? else { assert false; return }
+        let cmd = provision_command(g)
+        assert cmd.program == "ssh" && cmd.args.contains("boiler@hosted")
+        assert cmd.args.contains("StrictHostKeyChecking=yes") && cmd.args.contains("BatchMode=yes")
+        assert cmd.args.contains("IdentitiesOnly=yes") && cmd.args.contains("/keys/user")
+        assert cmd.args.contains("ForwardAgent=no") && cmd.args.contains("ControlPath=none")
+        assert cmd.args.contains("provision") && cmd.args.contains("--json")
+        for bad in ["-oxy", "host;echo", "boiler@host", "host\nHostName bad", ""] {
+            assert (try gateway_target(bad)).is_err()
+        }
+        for bad in ["relative", "/tmp/../key", "/key\nProxyCommand echo hi", "/keys/%h"] {
+            std.sys.Env.Test.set("BOILER_IDENTITY", bad)
+            assert (try gateway_target("hosted")).is_err()
+        }
+    }
+}
+
+test "worker endpoints cannot switch between public and private routes" {
+    assert worker_address("100.64.0.1", "tailnet")
+    assert worker_address("100.127.255.254", "tailnet")
+    assert !worker_address("100.63.0.1", "tailnet")
+    assert !worker_address("100.128.0.1", "tailnet")
+    assert worker_address("54.2.3.4", "public")
+    assert !worker_address("54.2.3.4", "tailnet")
+    assert !worker_address("54.2.3.4", "")
+    for host in ["100.91.42.2", "127.0.0.1", "169.254.169.254", "10.0.0.1", "172.16.0.3",
+            "192.0.2.1", "198.51.100.2", "203.0.113.3", "192.88.99.1", "198.19.1.2",
+            "192.168.0.1", "255.255.255.255", "54.1.2.03", "-oProxyCommand=true", "1.2.3.4\nHost *"] {
+        assert !worker_address(host, "public")
+    }
+    assert worker_alias("i-1234567890abcdef0")
+    assert !worker_alias("i-12345678")
+    assert !worker_alias("i-1234567890abcdef*") && !worker_alias("*")
+    assert (try key_line("ssh-ed25519 AAAA\n*", "ssh-ed25519")).is_err()
+    assert (try key_line("ssh-rsa AAAA", "ssh-ed25519")).is_err()
+    assert key_line("ssh-ed25519 AAAA comment\n", "ssh-ed25519")? == "ssh-ed25519 AAAA"
+}
+
+test "hosted worker pins the instance principal and uses one private SSH config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/job")?
+        let g = Gateway { alias: "hosted", identity: "/keys/user" }
+        let r = Provision { state: "ready", instance: "i-1234567890abcdef0", network: "public",
+            host: "54.2.3.4", certificate: "ssh-ed25519-cert-v01@openssh.com AAAA", host_ca: "ssh-ed25519 BBBB" }
+        configure_worker("/tmp/job", g, r)?
+        let cfg = std.sys.Fs.read_text("/tmp/job/ssh")?
+        assert cfg.contains("HostKeyAlias i-1234567890abcdef0\n")
+        assert cfg.contains("ControlPath /tmp/job/socket\n")
+        assert cfg.contains("StrictHostKeyChecking yes\n")
+        assert cfg.contains("CertificateFile /tmp/job/cert\n")
+        assert std.sys.Fs.read_text("/tmp/job/hosts")? == "@cert-authority i-1234567890abcdef0 ssh-ed25519 BBBB\n"
+        let s = Session { ssh_config: "/tmp/job/ssh", host: "54.2.3.4", worker: "/worker", work: "ws",
+            job: "job", root: "/client", source: "/srv/src", dir: "/srv/dir", manifest_ns: 1, requested: 1 }
+        assert action_command(s, "renew").args == ["-F", "/tmp/job/ssh", "54.2.3.4", "/worker", "renew", "ws", "job"]
+        assert remote_shell(s) == "ssh -F /tmp/job/ssh"
+    }
+}

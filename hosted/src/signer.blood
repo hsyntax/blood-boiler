@@ -1,0 +1,117 @@
+namespace control;
+
+// This entry point runs only in the signer Lambda, under the CA-only role.
+@derive(std.Json)
+priv struct SignRequest {
+    priv r#type: str,
+    priv instance: str,
+    priv key: str,
+}
+
+priv fn signing_kind(kind: str, instance: str) -> ssh.Kind fails { Problem } {
+    let invalid = Problem { message: "Invalid certificate request" }
+    if !valid_instance(instance) { fail invalid }
+    match kind { "host" => .Host, "user" => .User, _ => fail invalid }
+}
+
+priv fn signing_lifetime(kind: ssh.Kind) -> u64 {
+    match kind { .User => 900, .Host => 25200 }
+}
+
+priv fn authority_name(prefix: str, kind: ssh.Kind) -> str {
+    match kind { .User => "$prefix/ca/user", .Host => "$prefix/ca/host" }
+}
+
+priv fn peer_kind(kind: ssh.Kind) -> ssh.Kind {
+    match kind { .User => .Host, .Host => .User }
+}
+
+@derive(Copy, Eq)
+priv enum PublishCA { UseCandidate, ReadWinner, Abort }
+
+priv fn publication(created: bool, conflict: bool) -> PublishCA {
+    if created { return .UseCandidate }
+    if conflict { return .ReadWinner }
+    .Abort
+}
+
+priv fn decode_ca(move value: secretsmanager.GetSecretValueOutput) -> ssh.PrivateKey needs { ssh.Crypto } fails { ssh.Error } {
+    defer std.text.zeroize(mut value.secret_string)
+    ssh.PrivateKey.parse(value.secret_string)?
+}
+
+// Only an explicit absence allows creation. The loser of a first-use race
+// discards its candidate. An ambiguous write fails this invocation.
+priv fn load_ca(name: str) -> ssh.PrivateKey needs { secretsmanager.Client, ssh.Crypto }
+    fails { aws.Error, ssh.Error, Problem } {
+    match try secretsmanager.Client.get_secret_value(secretsmanager.GetSecretValueInput { secret_id: name.clone() }) {
+        .Ok(value) => return decode_ca(move value)?,
+        .Err(err) => {
+            if secretsmanager.GetSecretValueError.classify(err) != .Some(.ResourceNotFoundException) { fail err }
+        },
+    }
+    let candidate = ssh.PrivateKey.generate()?
+    errdefer candidate.clear()
+    let input = secretsmanager.CreateSecretInput { name: name.clone(), secret_string: candidate.encode()? }
+    defer std.text.zeroize(mut input.secret_string)
+    let result = try secretsmanager.Client.create_secret(input)
+    let conflict = result is .Err(err) && secretsmanager.CreateSecretError.classify(err) == .Some(.ResourceExistsException)
+    match publication(result.is_ok(), conflict) {
+        .UseCandidate => candidate,
+        .ReadWinner => {
+            candidate.clear()
+            let winner = secretsmanager.Client.get_secret_value(secretsmanager.GetSecretValueInput { secret_id: name.clone() })?
+            decode_ca(move winner)?
+        },
+        .Abort => fail Problem { message: "CA initialization failed" },
+    }
+}
+
+priv fn certificate_request(body: str, now: u64) -> (ssh.PublicKey, ssh.Claims)
+    needs { ssh.Crypto } fails { Problem, ssh.Error } {
+    let req = std.json.decode<SignRequest>(body) ?? fail Problem { message: "Invalid certificate request" }
+    let kind = signing_kind(req.r#type, req.instance)?
+    let subject = ssh.PublicKey.parse(req.key)?
+    let claims = ssh.Claims.timed(kind, req.instance, now, signing_lifetime(kind), 60)?
+    (subject, claims)
+}
+
+priv fn issue_certificate(prefix: str, body: str, now: u64) -> str
+    needs { secretsmanager.Client, ssh.Crypto } fails { aws.Error, Problem, ssh.Error } {
+    let (subject, claims) = certificate_request(body, now)?
+    let kind = claims.kind
+    let signer = load_ca(authority_name(prefix, kind))?
+    defer signer.clear()
+    let peer = load_ca(authority_name(prefix, peer_kind(kind)))?
+    let trust = peer.public_key()
+    peer.clear()
+    require(signer.public_key() != trust, "CA keys must be distinct")?
+    let certificate = ssh.issue(signer, subject, claims)?.encode()
+    let field = if kind == .User { "host_ca" } else { "user_ca" }
+    "{\"certificate\":${std.json.encode(certificate)},\"$field\":${std.json.encode(trust.encode())}}"
+}
+
+priv fn signer_invocation(prefix: str, invocation: str) -> bool {
+    let arn = invocation.split(":")
+    arn.len() == 7 && arn[2] == "lambda" && arn[5] == "function" && arn[6] == "$prefix-sign"
+}
+
+pub fn serve_signer() needs { Transport, std.sys.Env, std.sys.Clock, secretsmanager.Client, ssh.Crypto }
+    fails { Problem } {
+    let prefix = setting("PREFIX")?
+    while true {
+        let raw = runtime("/next", "")?
+        let fields = raw.split("\u{001e}")
+        require(fields.len() == 3 && !fields[1].is_empty(), "Invalid Runtime API metadata")?
+        let id = fields[1]
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+        let result: Option<str> = if signer_invocation(prefix, fields[2]) {
+            try issue_certificate(prefix, fields[0], now)
+        } else { .None }
+        if result is .Some(reply) {
+            let _ = runtime("/$id/response", reply)?
+        } else {
+            let _ = runtime("/$id/error", r#"{"errorMessage":"Signing failed","errorType":"SigningError"}"#)?
+        }
+    }
+}

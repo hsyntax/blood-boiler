@@ -1,42 +1,19 @@
 namespace controller;
 
-priv struct Problem { priv message: str, priv code: str = "" }
-priv struct Response { priv status: u64, priv body: str }
-
-priv service Api {
-    fn request(action: str, body: str) -> Response fails { Problem }
-}
+priv struct Problem { priv message: str }
 
 priv extern service Transport {
     priv fn request(action: std.ffi.CStr, body: [u8], mut out: [u8], mut status: u64) -> u64 = "boiler_request";
 }
 
-priv layer Direct: Api needs { Transport } {
-    fn request(action: str, body: str) -> Response fails { Problem } {
-        provide { std.mem.Arena } {
-            let op = std.ffi.CStr.from_str(action) ?? fail Problem { message: "invalid action" }
-            let bytes = std.bytes.Bytes.zeroed(4194304)
-            let status = 0u64
-            let size = Transport.request(op, std.bytes.of_str(body), mut bytes.slice_mut(0, 4194304), mut status)
-            if status == 0 { fail Problem { message: "$action transport failed" } }
-            bytes.resize(size, 0u8)
-            Response { status, body: bytes.to_str() ?? fail Problem { message: "invalid response encoding" } }
-        }
+priv fn runtime(path: str, body: str) -> str needs { Transport } fails { Problem } {
+    provide { std.mem.Arena } {
+        let op = std.ffi.CStr.from_str(path) ?? fail Problem { message: "invalid Runtime API path" }
+        let bytes = std.bytes.Bytes.zeroed(4194304)
+        let status = 0u64
+        let size = Transport.request(op, std.bytes.of_str(body), mut bytes.slice_mut(0, 4194304), mut status)
+        if status < 200 || status >= 300 { fail Problem { message: "Runtime API HTTP $status" } }
+        bytes.resize(size, 0u8)
+        bytes.to_str() ?? fail Problem { message: "invalid Runtime API response encoding" }
     }
-}
-
-priv fn runtime(path: str, body: str) -> str needs { Api } fails { Problem } {
-    let reply = Api.request(path, body)?
-    if reply.status < 200 || reply.status >= 300 { fail Problem { message: "Runtime API HTTP ${reply.status}" } }
-    reply.body
-}
-
-priv fn dynamo(action: str, body: str) -> str needs { Api } fails { Problem } {
-    let reply = Api.request(action, body)?
-    if reply.status != 200 {
-        let kind = std.json.Cursor.new(reply.body).field("__type") ?? fail Problem { message: "$action HTTP ${reply.status}" }
-        let code = kind.as_str() ?? "unknown"
-        fail Problem { message: "$action HTTP ${reply.status} ($code)" }
-    }
-    reply.body
 }

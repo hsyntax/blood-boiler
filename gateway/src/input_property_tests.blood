@@ -51,7 +51,7 @@ test "key commands round trip exact IDs and reject malformed IDs and extra argum
     }
 }
 
-priv fn login_input(action: str, bytes: [u8]) -> Option<Input> {
+priv fn login_input(action: str, bytes: [u8]) -> Option<Input> needs { std.sys.Tty } {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed(bytes)
         try read_input(Command { action: action.clone(), json: true })
@@ -59,29 +59,34 @@ priv fn login_input(action: str, bytes: [u8]) -> Option<Input> {
 }
 
 test "login stdin requires one complete UTF-8 JSON object with string fields" {
-    verify.property(name: "login JSON", trials: 128) { mut t =>
-        let action = if t.bool() { "login start" } else { "login finish" }
-        let fields = Input { email: t.utf8(24), challenge: t.utf8(24), code: t.utf8(8) }
-        let json = std.json.encode(fields)
-        let bytes = std.bytes.of_str(json)
-        let .Some(parsed) = login_input(action, bytes.view_of()) else { return false }
-        let names = ["email", "challenge", "code"]
-        let name = names[t.pick(names.len())]
-        let wrong_type = "{\"$name\":${t.pick(100)}}"
-        let invalid = std.bytes.of_str("{\"$name\":\"X\"}")
-        invalid[invalid.len() - 3] = 255u8
-        parsed.email == fields.email && parsed.challenge == fields.challenge && parsed.code == fields.code
-            && login_input(action, bytes.view_of()[0..t.pick(bytes.len())]).is_none()
-            && login_input(action, std.bytes.of_str("$json$json").view_of()).is_none()
-            && login_input(action, std.bytes.of_str(wrong_type).view_of()).is_none()
-            && login_input(action, invalid.view_of()).is_none()
+    provide { std.sys.Tty.Live } {
+        verify.property(name: "login JSON", trials: 128) { mut t =>
+            let actions = ["login start", "login finish", "tailnet connect"]
+            let action = actions[t.pick(actions.len())]
+            let fields = Input { email: t.utf8(24), challenge: t.utf8(24), code: t.utf8(8), secret: t.utf8(32) }
+            let json = std.json.encode(fields)
+            let bytes = std.bytes.of_str(json)
+            let .Some(parsed) = login_input(action, bytes.view_of()) else { return false }
+            let names = ["email", "challenge", "code", "secret"]
+            let name = names[t.pick(names.len())]
+            let wrong_type = "{\"$name\":${t.pick(100)}}"
+            let invalid = std.bytes.of_str("{\"$name\":\"X\"}")
+            invalid[invalid.len() - 3] = 255u8
+            parsed.email == fields.email && parsed.challenge == fields.challenge && parsed.code == fields.code && parsed.secret == fields.secret
+                && login_input(action, bytes.view_of()[0..t.pick(bytes.len())]).is_none()
+                && login_input(action, std.bytes.of_str("$json$json").view_of()).is_none()
+                && login_input(action, std.bytes.of_str(wrong_type).view_of()).is_none()
+                && login_input(action, invalid.view_of()).is_none()
+        }
     }
 }
 
 test "login stdin accepts 2048 bytes and rejects a longer valid JSON document" {
-    let bytes = std.bytes.of_str(r#"{"email":"test@example.org"}"#)
-    while bytes.len() < 2048 { bytes.push(32u8) }
-    assert login_input("login start", bytes.view_of()).is_some()
-    bytes.push(32u8)
-    assert login_input("login start", bytes.view_of()).is_none()
+    provide { std.sys.Tty.Live } {
+        let bytes = std.bytes.of_str(r#"{"email":"test@example.org"}"#)
+        while bytes.len() < 2048 { bytes.push(32u8) }
+        assert login_input("login start", bytes.view_of()).is_some()
+        bytes.push(32u8)
+        assert login_input("login start", bytes.view_of()).is_none()
+    }
 }

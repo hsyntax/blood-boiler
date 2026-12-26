@@ -1,0 +1,44 @@
+namespace worker;
+
+priv const TEST_WS: str = "abababababababababababababababababababababababababababababababab"
+priv const TEST_JOB: str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+
+test "forced SSH operations have exact IDs and no inherited environment" {
+    let pair = "$TEST_WS $TEST_JOB"
+    for action in ["reserve $pair", "reserve $pair cargo", "run $pair", "renew $pair", "cancel $pair", "release $pair",
+        "rust $pair 1.95.0 clippy", "rust $pair nightly-2026-01-02"] {
+        let line = "$SSH_WORKER $action"
+        let .Some(cmd) = ssh_command(line) else { assert false; return }
+        assert cmd.argv == line.split(" ") && cmd.env.len() == 5 && cmd.env.get("BLOOD_REAL").is_none()
+    }
+    let seed = "$SSH_ROOT/workspaces/$TEST_WS/seed"
+    let env = "env BLOOD_REAL=$seed BLOOD_STD_STORE=0 BLOOD_TOOLCHAIN_ACTIVE=1"
+    let .Some(cmd) = ssh_command("$env $SSH_WORKER run $pair") else { assert false; return }
+    assert cmd.argv == [SSH_WORKER, "run", TEST_WS, TEST_JOB]
+    assert cmd.env.get("BLOOD_REAL") == .Some(seed) && cmd.env.get("BLOOD_TOOLCHAIN_ACTIVE") == .Some("1")
+    for bad in ["$env $SSH_WORKER run ${TEST_WS.replace("a", "1")} $TEST_JOB", "$env $SSH_WORKER reserve $pair",
+        "$SSH_WORKER run $pair; date", "$SSH_WORKER run $pair\n", "$SSH_WORKER run $pair ", "$SSH_WORKER rust $pair --help",
+        "$SSH_WORKER serve", "$SSH_WORKER enroll", "$SSH_WORKER ssh-command", "sh", "", "é"] {
+        assert ssh_command(bad).is_none()
+    }
+}
+
+test "forced rsync commands match only the paths and modes used by the shims" {
+    let ws = "$SSH_ROOT/workspaces/$TEST_WS"
+    let job = "$SSH_ROOT/jobs/$TEST_JOB"
+    for request in ["-ltprce.iLsfxCIvu --delete-excluded --safe-links . $ws/src/",
+        "-lprce.iLsfxCIvu --delete-excluded --safe-links . $ws/src/", "-tpce.LsfxCIvu . $ws/seed",
+        "-e.LsfxCIvu . $job/request.json", "--sender -tpIe.LsfxCIvu . $job/out/artifact",
+        "--sender -tpe.LsfxCIvu . $ws/target/debug/hello-world"] {
+        let line = "rsync --server $request"
+        let .Some(cmd) = ssh_command(line) else { assert false; return }
+        assert cmd.argv == "/usr/bin/$line".split(" ")
+        for bad in ["$line/..", "$line extra", line.replace(" . ", " --delete . "), line.replace(SSH_ROOT, "/etc")] {
+            assert ssh_command(bad).is_none()
+        }
+    }
+    for bad in ["-e.LsfxCIvu . $ws/seed", "--sender -tpe.LsfxCIvu . $ws/target/../keys",
+        "--sender -tpIe.LsfxCIvu . $job/request.json"] {
+        assert ssh_command("rsync --server $bad").is_none()
+    }
+}

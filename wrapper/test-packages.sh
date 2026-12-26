@@ -1,6 +1,7 @@
 #!/bin/sh
 # Real compiler and local Git dependency. No cloud resources or network required.
 set -eu
+unset BOILER_GATEWAY
 cd "$(dirname "$0")/.."
 sandbox=$(mktemp -d /tmp/boiler-fetch.XXXXXXXX)
 trap 'rm -rf -- "$sandbox"' EXIT

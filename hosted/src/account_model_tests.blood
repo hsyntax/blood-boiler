@@ -18,12 +18,14 @@ priv struct KeyRaceState {
     priv b: KeyRole = .Owner,
     priv agent: KeyRole = .Agent,
     priv rev: u64 = 1,
+    priv locked: bool = false,
     priv stale: bool = false,
+    priv raced: bool = false,
     priv restored: bool = false,
 }
 
 @derive(Copy)
-priv enum KeyFault { None, Caller, StaleTarget }
+priv enum KeyFault { None, Caller, Lock, StaleTarget }
 
 @derive(Copy)
 priv struct KeyManagement { priv fault: KeyFault = .None }
@@ -41,9 +43,11 @@ impl verify.Model<KeyRaceState, str> for KeyManagement {
     fn actions(_m: Self, _s: KeyRaceState, mut out: Vec<str>) {
         out.push("A")
         out.push("B")
+        out.push("toggle lock")
     }
     fn step(m: Self, s: KeyRaceState, action: str) -> Option<KeyRaceState> {
         let n = s.clone()
+        if action == "toggle lock" { n.locked = !s.locked; return .Some(n) }
         let left = action == "A"
         let phase = if left { s.left } else { s.right }
         let caller = if left { s.a } else { s.b }
@@ -64,12 +68,15 @@ impl verify.Model<KeyRaceState, str> for KeyManagement {
                 let id = if agent_target { "key/agent" } else if left { "key/B" } else { "key/A" }
                 let ops = key_writes(Config { table: "test" }, 10, "account", action, id, Map.new(), Map.new(), change)
                 let .ConditionCheck(auth) = ops[0] else { return .None }
-                let .Put(account) = ops[1] else { return .None }
-                let .Put(edited) = ops[2] else { return .None }
-                assert text(auth.key, "id") == "key/$action"
+                let .ConditionCheck(lock) = ops[1] else { return .None }
+                let .Put(account) = ops[2] else { return .None }
+                let .Put(edited) = ops[3] else { return .None }
+                assert text(auth.key, "id") == "key/$action" && text(lock.key, "id") == "lock/account"
                 assert text(edited.item, "id") == id && text(account.item, "id") == "user/account"
                 if !(m.fault is .Caller) && auth.condition_expression == "rev = :rev AND attribute_not_exists(revoked)"
                     && (caller is .Revoked || number(auth.expression_attribute_values, ":rev") != 1) { return .None }
+                if !(m.fault is .Lock) && lock.condition_expression == "attribute_not_exists(id) OR expires < :now"
+                    && s.locked { return .None }
                 if !(m.fault is .StaleTarget) {
                     if account.condition_expression == .Some("rev = :v")
                         && number(account.expression_attribute_values, ":v") != s.rev { return .None }
@@ -80,6 +87,7 @@ impl verify.Model<KeyRaceState, str> for KeyManagement {
                 if agent_target { n.agent = role } else if left { n.b = role } else { n.a = role }
                 n.rev = number(account.item, "rev")
                 n.stale = caller is .Revoked
+                n.raced = s.locked
                 n.restored = target is .Revoked && role is .Owner
                 KeyPhase.Done
             },
@@ -93,6 +101,7 @@ impl verify.Model<KeyRaceState, str> for KeyManagement {
         if s.a is .Revoked && s.b is .Revoked && !(s.agent is .Owner) {
             broken.push(verify.FailureId.invariant("keys", .Custom("no remaining owner")))
         }
+        if s.raced { broken.push(verify.FailureId.invariant("keys", .Custom("concurrent issuance"))) }
         if s.restored { broken.push(verify.FailureId.invariant("keys", .Custom("restored key"))) }
     }
 }
@@ -110,10 +119,11 @@ test "concurrent owner changes cannot orphan an account or restore revoked autho
         if s.agent is .Revoked { revoked = true }
     }
     assert promoted && stale && revoked
-    for fault in [KeyFault.Caller, .StaleTarget] {
+    for fault in [KeyFault.Caller, .Lock, .StaleTarget] {
         let bad = verify.spec<KeyManagement, KeyRaceState, str>(KeyManagement { fault })
         let reason = match fault {
             .Caller => "stale caller",
+            .Lock => "concurrent issuance",
             _ => "restored key",
         }
         verify.assert_all_break([

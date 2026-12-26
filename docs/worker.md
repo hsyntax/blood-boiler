@@ -6,7 +6,7 @@
 4. **Execute.** For Blood projects with `package.lock` at the synced root, the selected compiler [fetches locked dependencies](../worker/src/packages.blood) into `cache/packages` within the build scope. The command runs from the mirrored working directory. The client streams output and downloads successful executable builds. Supported [`run` commands](../wrapper/README.md#operation) execute the downloaded program locally.
 5. **Drain.** The worker reports every 30 seconds. On failure, retries start at 500–999 ms with exponential backoff and jitter up to 30 seconds. After ten idle minutes by default, the worker closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration covers abrupt host loss.
 
-The controller uses [libcurl](../controller/transport.c) for Lambda events and replies and reuses HTTPS connections for DynamoDB and EC2 requests signed with the Lambda role's temporary credentials. The client and worker use AWS CLI v2 to invoke Lambda. The worker also uses it for S3 transfers.
+The controller uses [libcurl](../controller/transport.c) for Lambda events and replies and [blood-aws](../controller/package.blood) with its curl backend for DynamoDB and EC2. The SDK signs requests with the Lambda role's temporary credentials. The client and worker use AWS CLI v2 to invoke Lambda. The worker also uses it for S3 transfers.
 
 ## Shutdown and recovery
 

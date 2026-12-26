@@ -2,7 +2,13 @@ Package {
     name: "controller"
     src: "src"
     entry: "controller.main"
-    deps: [Dep { name: "xml", source: .Blood }]
+    deps: [
+        Dep { name: "aws", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/core" } }
+        Dep { name: "aws.runtime", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/runtime" }, caps: [.Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "aws.curl", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/curl" }, caps: [.Env, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "dynamodb", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/dynamodb" } }
+        Dep { name: "ec2", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/ec2" } }
+    ]
     ffi: Ffi {
         symbols: ["boiler_request"]
         linux: Link {
@@ -11,5 +17,8 @@ Package {
             libs: ["curl"]
         }
     }
-    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "aws.mock", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.3.0-beta.1", path: "aws/mock" } }
+    ]
 }

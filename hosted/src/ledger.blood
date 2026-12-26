@@ -1,0 +1,172 @@
+namespace control;
+
+// The lease outlasts the 85s invocation deadline. Every invocation uses a
+// fresh token. Expiry is tested in the write, independently of TTL cleanup.
+priv fn lock_request(cfg: Config, uid: str, now: u64, token: str) -> dynamodb.PutItemInput {
+    let item = db_key("lock/$uid")
+    item.insert("expires", dynamodb.AttributeValue.n_u64(now + 100))
+    item.insert("token", .S(token.clone()))
+    let values: Map<str, dynamodb.AttributeValue> = Map.new()
+    values.insert(":now", dynamodb.AttributeValue.n_u64(now))
+    dynamodb.PutItemInput { table_name: cfg.table.clone(), item: move item,
+        condition_expression: .Some("attribute_not_exists(id) OR expires < :now"),
+        expression_attribute_values: move values }
+}
+
+priv fn unlock_request(cfg: Config, uid: str, token: str) -> dynamodb.DeleteItemInput {
+    let names: Map<str, str> = Map.new()
+    names.insert("#t", "token")
+    let values: Map<str, dynamodb.AttributeValue> = Map.new()
+    values.insert(":token", .S(token.clone()))
+    dynamodb.DeleteItemInput { table_name: cfg.table.clone(), key: db_key("lock/$uid"),
+        condition_expression: .Some("#t = :token"), expression_attribute_names: move names,
+        expression_attribute_values: move values }
+}
+
+priv fn lock(cfg: Config, uid: str, now: u64, token: str) -> bool
+    needs { dynamodb.Client } fails { Problem, aws.Error } {
+    require(!token.is_empty() && now <= std.u64.MAX - 100, "Invalid lock")?
+    let result = try dynamodb.Client.put_item(lock_request(cfg, uid, now, token))
+    if result is .Err(err) {
+        if dynamodb.PutItemError.classify(err) is .Some(.ConditionalCheckFailedException) { return false }
+        fail err
+    }
+    true
+}
+
+priv fn unlock(cfg: Config, uid: str, token: str) needs { dynamodb.Client } fails { aws.Error } {
+    let _ = dynamodb.Client.delete_item(unlock_request(cfg, uid, token))?
+}
+
+// Keep the entire original deployment identity in DynamoDB. Changing any
+// resource in a previously assigned stack requires explicit reconciliation.
+priv fn stack_value(stack: Stack) -> dynamodb.AttributeValue {
+    let fields: Map<str, dynamodb.AttributeValue> = Map.new()
+    fields.insert("project", .S(stack.project.clone()))
+    fields.insert("region", .S(stack.r#region.clone()))
+    fields.insert("worker_role", .S(stack.worker_role.clone()))
+    fields.insert("worker_role_id", .S(stack.worker_role_id.clone()))
+    fields.insert("controller", .S(stack.controller.clone()))
+    fields.insert("group", .S(stack.group.clone()))
+    fields.insert("template", .S(stack.template.clone()))
+    fields.insert("bucket", .S(stack.bucket.clone()))
+    .M(move fields)
+}
+
+// Commit the two directions atomically. A competing allocation invalidates
+// either the absence condition on the project or the user revision.
+priv fn claim_stack(cfg: Config, uid: str, user: Map<str, dynamodb.AttributeValue>, stack: Stack)
+    -> Vec<dynamodb.TransactWriteItem> fails { Problem } {
+    let rev = number(user, "rev")
+    require(rev > 0 && rev < std.u64.MAX && !user.contains("project"), "Account already assigned")?
+    let binding: Map<str, dynamodb.AttributeValue> = Map.new()
+    binding.insert("account", .S(uid.clone()))
+    binding.insert("stack", stack_value(stack))
+    let assigned = user.clone()
+    assigned.insert("network", .S(account_network(user)))
+    assigned.insert("project", .S(stack.project.clone()))
+    [db_put(cfg, "tenant/${stack.project}", binding, 0), db_put(cfg, "user/$uid", assigned, rev)]
+}
+
+priv fn tenant(cfg: Config, pool: Map<str, Stack>, uid: str, user: Map<str, dynamodb.AttributeValue>,
+    allocate: bool) -> Option<Stack> needs { dynamodb.Client } fails { Problem, aws.Error } {
+    let changed = "Tenant configuration changed"
+    if user.contains("project") {
+        let name = text(user, "project")
+        let .Some(stack) = pool.lookup(name) else { fail Problem { message: changed } }
+        let bound = db_get(cfg, "tenant/$name")?
+        require(stack.project == name && text(bound, "account") == uid &&
+            bound.lookup("stack") == .Some(stack_value(stack)), changed)?
+        return .Some(move stack)
+    }
+    if !allocate { return .None }
+    let names: Vec<str> = []
+    for name in pool.keys_view() { names.push(name.clone()) }
+    names.sort()
+    for name in names {
+        if !db_get(cfg, "tenant/$name")?.is_empty() { continue }
+        let .Some(stack) = pool.lookup(name) else { fail Problem { message: changed } }
+        require(stack.project == name, changed)?
+        let ops = claim_stack(cfg, uid, user, stack)?
+        db_save(cfg, ops) catch {
+            Problem { message, conflict } => {
+                // Only try another stack when our user snapshot is still current.
+                if conflict && db_get(cfg, "user/$uid")? == user { continue }
+                fail Problem { message, conflict }
+            },
+            _ => ?,
+        }
+        return .Some(move stack)
+    }
+    fail Problem { message: "No available worker stacks" }
+}
+
+@derive(std.Json)
+priv struct Usage {
+    priv state: str = "ok",
+    priv worker_seconds: u64,
+    priv estimated_usd_micros: u64,
+    priv hourly_usd_micros: u64,
+    priv quota_seconds: u64,
+}
+
+priv fn exhausted(cfg: Config, usage: Usage) -> bool {
+    cfg.quota != 0 && usage.worker_seconds >= cfg.quota
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Totals {
+    priv until: u64 = 0,
+    priv seconds: u64 = 0,
+    priv amount: u64 = 0,
+}
+
+// One worker at a time per account. Keep a monotone high-water mark even
+// when the controller returns an empty lease between observations.
+priv fn accrue(previous: Totals, born: u64, now: u64, rate: u64) -> Totals fails { Problem } {
+    let start = std.num.max(previous.until, born)
+    if now <= start { return previous }
+    let seconds = now - start
+    require(seconds <= std.u64.MAX - previous.seconds && rate <= (std.u64.MAX - previous.amount) / seconds,
+        "Usage limit exceeded")?
+    Totals { until: now, seconds: previous.seconds + seconds, amount: previous.amount + rate * seconds }
+}
+
+priv fn meter(cfg: Config, uid: str, status: Status, now: u64) -> Usage
+    needs { dynamodb.Client } fails { Problem, aws.Error } {
+    let name = "usage/$uid"
+    let previous = db_get(cfg, name)?
+    if !previous.is_empty() {
+        // A damaged or out-of-range counter must never become a fresh budget.
+        for field in ["seconds", "until", "microdollar_seconds", "rev"] {
+            let value = previous.lookup(field) ?? fail Problem { message: "Invalid metering record" }
+            require(value.as_u64().is_some(), "Invalid metering record")?
+        }
+        let rev = number(previous, "rev")
+        require(rev > 0 && rev < std.u64.MAX, "Invalid metering record")?
+    }
+    let totals = Totals { seconds: number(previous, "seconds"), until: number(previous, "until"),
+        amount: number(previous, "microdollar_seconds") }
+    if !status.instance.is_empty() {
+        require(status.born > 0, "Missing worker start time")?
+        let next = accrue(totals, status.born, now, cfg.rate)?
+        if next != totals {
+            let start = std.num.max(totals.until, status.born)
+            let charge: Map<str, dynamodb.AttributeValue> = Map.new()
+            charge.insert("account", .S(uid.clone()))
+            charge.insert("instance", .S(status.instance.clone()))
+            charge.insert("start", dynamodb.AttributeValue.n_u64(start))
+            charge.insert("end", dynamodb.AttributeValue.n_u64(now))
+            charge.insert("hourly", dynamodb.AttributeValue.n_u64(cfg.rate))
+            let usage: Map<str, dynamodb.AttributeValue> = Map.new()
+            usage.insert("until", dynamodb.AttributeValue.n_u64(next.until))
+            usage.insert("seconds", dynamodb.AttributeValue.n_u64(next.seconds))
+            usage.insert("microdollar_seconds", dynamodb.AttributeValue.n_u64(next.amount))
+            db_save(cfg, [db_put(cfg, "charge/$uid/${status.instance}/$start", charge, 0),
+                db_put(cfg, name, usage, number(previous, "rev"))])?
+            totals = next
+        }
+    }
+    Usage { worker_seconds: totals.seconds, estimated_usd_micros: totals.amount / 3600,
+        hourly_usd_micros: cfg.rate, quota_seconds: cfg.quota }
+}
