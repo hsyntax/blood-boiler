@@ -1,16 +1,28 @@
-data "aws_ami" "ubuntu" {
-  most_recent = true
-  owners      = ["099720109477"]
-  dynamic "filter" {
-    for_each = var.ami_id == null ? [] : [var.ami_id]
-    content {
-      name   = "image-id"
-      values = [filter.value]
-    }
+data "aws_ami" "worker" {
+  owners = [local.account]
+  filter {
+    name   = "image-id"
+    values = [var.ami_id]
   }
   filter {
     name   = "name"
-    values = ["ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"]
+    values = ["blood-boiler-ubuntu-26.10-amd64-*"]
+  }
+  filter {
+    name   = "tag:BloodBoilerImage"
+    values = ["ubuntu-26.10-v1"]
+  }
+  filter {
+    name   = "is-public"
+    values = ["false"]
+  }
+  filter {
+    name   = "architecture"
+    values = ["x86_64"]
+  }
+  filter {
+    name   = "root-device-type"
+    values = ["ebs"]
   }
   filter {
     name   = "state"
@@ -36,14 +48,14 @@ locals {
     poweroff    = var.max_seconds + 120
     artifacts   = { for key, obj in aws_s3_object.artifact : key => obj.key }
     digests     = local.artifacts
-    cache_scope = sha256("v2:linux-x86_64:${data.aws_ami.ubuntu.id}:${local.artifacts["toolchain.tar.zst"]}:${local.artifacts["cache"]}")
+    cache_scope = sha256("v2:linux-x86_64:${data.aws_ami.worker.id}:${local.artifacts["toolchain.tar.zst"]}:${local.artifacts["cache"]}")
   })
 }
 
 resource "aws_launch_template" "worker" {
   name_prefix                          = "${var.name}-"
   update_default_version               = true
-  image_id                             = data.aws_ami.ubuntu.id
+  image_id                             = data.aws_ami.worker.id
   instance_type                        = var.instance_type
   user_data                            = base64encode(local.bootstrap)
   instance_initiated_shutdown_behavior = "terminate"
@@ -56,7 +68,7 @@ resource "aws_launch_template" "worker" {
     security_groups             = [aws_security_group.worker.id]
   }
   block_device_mappings {
-    device_name = data.aws_ami.ubuntu.root_device_name
+    device_name = data.aws_ami.worker.root_device_name
     ebs {
       encrypted             = true
       delete_on_termination = true

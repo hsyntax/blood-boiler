@@ -2,7 +2,7 @@
 bootcmd:
   - |
     # Arm this before provisioning. It must still fire if the NVMe mount,
-    # package installation, tailnet, or the controller never becomes usable.
+    # S3 downloads, tailnet, or the controller never becomes usable.
     # Ubuntu runs bootcmd before sysinit.target. Neither unit may wait for it.
     systemd-run --no-block --unit=blood-lifetime --on-boot=${poweroff}s \
       --timer-property=DefaultDependencies=no --property=DefaultDependencies=no --timer-property=AccuracySec=1s \
@@ -17,89 +17,16 @@ write_files:
     permissions: '0755'
     content: |
       ${indent(6, launcher)}
-  - path: /etc/systemd/system/blood-checkpoint.timer
-    content: |
-      [Unit]
-      Description=Check for a quiet Blood cache every ten minutes
-      [Timer]
-      OnActiveSec=10min
-      OnUnitInactiveSec=10min
-      [Install]
-      WantedBy=timers.target
-  - path: /etc/systemd/system/blood-checkpoint.service
-    content: |
-      [Unit]
-      Description=Checkpoint Blood caches to S3
-      After=blood-worker.service
-      ConditionPathIsMountPoint=/srv/blood
-      [Service]
-      Type=oneshot
-      User=builder
-      WorkingDirectory=/srv/blood
-      Environment=AWS_REGION=${region}
-      Environment=AWS_PAGER=
-      Environment=BLOOD_CACHE_BUCKET=${bucket}
-      EnvironmentFile=/etc/blood-worker.env
-      ExecStart=/usr/local/bin/blood-worker checkpoint
-      TimeoutStartSec=5min
-      UMask=0077
-  - path: /etc/systemd/system/user@.service.d/blood.conf
-    content: |
-      [Service]
-      Delegate=cpu memory pids
   - path: /etc/systemd/user/boiler.slice
     content: |
       [Slice]
       CPUQuota=${profile.cpus}00%
-  - path: /etc/systemd/system/blood-worker.service
-    content: |
-      [Unit]
-      Description=Blood build worker
-      After=network-online.target tailscaled.service
-      Wants=network-online.target
-      Requires=blood-tailnet.service
-      RequiresMountsFor=/srv/blood
-      ConditionPathIsMountPoint=/srv/blood
-
-      [Service]
-      User=builder
-      WorkingDirectory=/srv/blood
-      Environment=AWS_REGION=${region}
-      Environment=AWS_PAGER=
-      Environment=BLOOD_CONTROLLER=${controller}
-      Environment=BLOOD_CACHE_BUCKET=${bucket}
-      EnvironmentFile=/etc/blood-worker.env
-      ExecStart=/usr/local/bin/blood-worker serve
-      Restart=on-failure
-      RestartSec=10
-      UMask=0077
-
-      [Install]
-      WantedBy=multi-user.target
-  - path: /etc/systemd/system/blood-tailnet.service
-    content: |
-      [Unit]
-      Description=Join the ephemeral Blood Boiler to the tailnet
-      Wants=network-online.target
-      After=network-online.target tailscaled.service
-      Requires=tailscaled.service
-      Before=blood-worker.service
-
-      [Service]
-      Type=oneshot
-      RemainAfterExit=yes
-      Environment=AWS_REGION=${region}
-      ExecStart=/usr/bin/tailscale up --ssh --auth-exchange-attempts=4 --hostname=${controller} --advertise-tags=tag:blood-boiler --client-id=${client_id}?ephemeral=true&preauthorized=true --audience=${audience}
-      ExecStop=/usr/bin/tailscale logout
-      TimeoutStopSec=10
-
-      [Install]
-      WantedBy=multi-user.target
 runcmd:
   - |
     set -eu
     systemctl is-active --quiet blood-lifetime.timer
-    export DEBIAN_FRONTEND=noninteractive AWS_REGION=${region}
+    test "$(cat /etc/blood-boiler-image)" = ubuntu-26.10-v1
+    export AWS_REGION=${region}
     cd /root
     # Only the single EC2 instance-store disk on supported C8id sizes is eligible.
     disk=$(lsblk -dnpo NAME,MODEL | awk '$2=="Amazon" && $3=="EC2" && $4=="NVMe" && $5=="Instance" && $6=="Storage" {print $1}')
@@ -113,42 +40,23 @@ runcmd:
     chown builder:builder /srv/blood
     chmod 0700 /srv/blood
 
-    curl -fsSL --retry 4 https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o tailscale.gpg
-    echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
-    install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
-    echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
-    apt-get -o Acquire::Retries=4 update
-    apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip \
-      clang lld build-essential git libcurl4-openssl-dev pkg-config libssl-dev btop jq ripgrep
-    # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
-    curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
-    echo '5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4  /usr/local/bin/rustup-init' | sha256sum -c -
-    chmod 0755 /usr/local/bin/rustup-init
+    # Initialize the baked rustup on NVMe. Toolchains install on first use.
     install -d -m 0700 -o builder -g builder /srv/blood/cargo /srv/blood/rustup
     ln -s /srv/blood/rustup /home/builder/.rustup
     (cd /srv/blood && runuser -u builder -- env CARGO_HOME=/srv/blood/cargo /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain none --profile minimal)
     # Cache registry archives and sparse metadata, never the entire Cargo home.
     ln -s /srv/blood/cache/registry /srv/blood/cargo/registry
-    if curl -fsSL --retry 4 https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz -o sccache.tar.gz; then
-      echo '14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  sccache.tar.gz' | sha256sum -c -
-      tar -xzf sccache.tar.gz --strip-components=1 sccache-v0.23.0-x86_64-unknown-linux-musl/sccache
-      install -m 0755 sccache /srv/blood/cargo/bin/sccache
-      ln -s /usr/local/bin/boiler-sccache /srv/blood/cargo/bin/boiler-sccache
-    else
-      echo 'sccache download unavailable, using Cargo without compiler caching' >&2
-    fi
-    # Version and binary fingerprints cover both the AMI and live package updates.
+    ln -s /usr/local/bin/sccache /srv/blood/cargo/bin/sccache
+    ln -s /usr/local/bin/boiler-sccache /srv/blood/cargo/bin/boiler-sccache
+
+    # Fingerprint the live packages and binaries for both cache scopes.
     LC_ALL=C dpkg-query -W > blood-packages
     sha256sum /usr/bin/clang /usr/bin/ld.lld >> blood-packages
-    if test -x /srv/blood/cargo/bin/sccache; then sha256sum /srv/blood/cargo/bin/sccache >> blood-packages; fi
+    sha256sum /srv/blood/cargo/bin/sccache >> blood-packages
     rust_scope=$(sha256sum blood-packages)
     echo "${bucket} ${region} $${rust_scope%% *}" > /srv/blood/sccache.conf
     echo '${cache_scope}' >> blood-packages
     scope=$(sha256sum blood-packages)
-    curl -fsSL --retry 4 https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.38.0.zip -o aws.zip
-    echo 'cb037d35cca5cefc3eb89ebabc471a0b4e4fe44135b72228c7eb0da2d2fae9f6  aws.zip' | sha256sum -c -
-    unzip -q aws.zip
-    ./aws/install
 
 %{ for file, key in artifacts }
     aws s3 cp --only-show-errors s3://${bucket}/${key} ${file}
@@ -160,8 +68,16 @@ runcmd:
     tar --zstd --no-same-owner -xf toolchain.tar.zst -C /opt/blood
     runuser -u builder -- /opt/blood/bin/blood --version
     ln -s /opt/blood/bin/blood /usr/local/bin/blood
-    echo "BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)" > /etc/blood-worker.env
-    echo "BLOOD_CACHE_SCOPE=$${scope%% *}" >> /etc/blood-worker.env
+    cat > /etc/blood-worker.env <<EOF
+    AWS_REGION=${region}
+    AWS_PAGER=
+    BLOOD_CONTROLLER=${controller}
+    BLOOD_CACHE_BUCKET=${bucket}
+    TAILSCALE_CLIENT_ID=${client_id}
+    TAILSCALE_AUDIENCE=${audience}
+    BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)
+    BLOOD_CACHE_SCOPE=$${scope%% *}
+    EOF
     systemctl daemon-reload
     loginctl enable-linger builder
     systemctl start "user@$(id -u builder).service"

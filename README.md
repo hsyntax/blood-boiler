@@ -25,7 +25,7 @@ For browser-free signup and SSH key management, [build and test the standalone g
 
 ## Get started
 
-1. [Package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md) once.
+1. [Build a private worker AMI](ami/README.md), [package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md).
 2. On each client, [review uploads](wrapper/README.md#input-boundary) before [installing the shim](wrapper/README.md#install-or-update). The shim syncs uncommitted edits and non-ignored untracked files.
 3. The first remote command starts the worker. Check stderr for `Worker ready` or `Local execution`.
 
