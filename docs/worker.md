@@ -1,7 +1,7 @@
 # Worker lifecycle
 
 1. **Acquire.** The [controller](../controller/src/lifecycle.blood) serializes Lambda requests and records the subnet and EC2 client token in DynamoDB before launch. A definite capacity rejection allows an immediate retry in another availability zone. A lost response triggers lookup by token. Concurrent clients poll for the same worker.
-2. **Boot.** [Cloud-init](../infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/blood`, installs checksum-pinned artifacts and joins Tailscale with the EC2 role. The [worker](../worker/src/service.blood) attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
+2. **Boot.** The [private AMI](../ami/README.md) supplies build tools and service definitions. [Cloud-init](../infra/cloud-init.tftpl) arms the lifetime timer, mounts the single instance-store NVMe disk at `/srv/blood`, installs checksum-pinned S3 artifacts and joins Tailscale with a fresh identity using the EC2 role. The [worker](../worker/src/service.blood) attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
 3. **Sync.** The client uses Git to select files and rsync over Tailscale SSH to update the mirror and delete stale files. [Review the inputs](../wrapper/README.md#input-boundary) for secrets. Source and compiler output bypass Lambda.
 4. **Execute.** For Blood projects with `package.lock` at the synced root, the selected compiler [fetches locked dependencies](../worker/src/packages.blood) into `cache/packages` within the build scope. The command runs from the mirrored working directory. The client streams output and downloads successful executable builds. Supported [`run` commands](../wrapper/README.md#operation) execute the downloaded program locally.
 5. **Drain.** The worker reports every 30 seconds. On failure, retries start at 500–999 ms with exponential backoff and jitter up to 30 seconds. After ten idle minutes by default, the worker closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration covers abrupt host loss.
@@ -49,7 +49,7 @@ On the default worker, two CPU-bound builds can each use seven vCPUs. Four equal
 
 ## Rust compilation cache
 
-Cargo build, check and test use a [private sccache server](../worker/sccache.sh) inside each job scope. The server listens on a job-specific Unix socket and stops when Cargo exits. If the boot-time download fails or the server cannot start, Cargo runs without it. Clippy and clean bypass sccache.
+Cargo build, check and test use a [private sccache server](../worker/sccache.sh) inside each job scope. The server listens on a job-specific Unix socket and stops when Cargo exits. The AMI includes sccache. If the server cannot start, Cargo runs without it. Clippy and clean bypass sccache.
 
 Jobs share eligible non-incremental compilations through `cache/sccache/<scope>/` in the deployment bucket using the instance role. The scope fingerprints installed packages, clang, the linker and sccache. These objects are written directly to S3 outside the snapshot budget and incur request and storage charges. Incremental state and linked executables stay on NVMe.
 
@@ -57,7 +57,7 @@ Jobs share eligible non-incremental compilations through `cache/sccache/<scope>/
 
 A systemd timer checks for dirty caches every ten minutes while the worker is idle. The final drain retries pending work. The [cache helper](../cache/src/main.blood) uploads a zstd-compressed GNU tar archive before publishing its SHA-256 digest in a manifest. Each prefix references up to two generations. On restore, the helper verifies the digest and checks that every member is a regular file with an allowed path before extracting to a private staging directory and renaming it into place. If the current generation is unusable it tries the previous one. A worker that starts cold after a failed restore cannot overwrite an existing snapshot.
 
-The snapshot prefix fingerprints the platform, AMI, installed packages, clang, linker, sccache (when installed), toolchain bundle and cache helper. Each snapshot selects up to 4 GiB and 65,536 files, keeping packages whole and skipping entries older than 30 days. S3 lifecycle rules expire cache objects after 30 days and abort incomplete uploads after one day.
+The snapshot prefix fingerprints the platform, AMI, installed packages, clang, linker, sccache, toolchain bundle and cache helper. Each new AMI starts with its own snapshot prefix. Each snapshot selects up to 4 GiB and 65,536 files, keeping packages whole and skipping entries older than 30 days. S3 lifecycle rules expire cache objects after 30 days and abort incomplete uploads after one day.
 
 Snapshots include Blood caches, public crates.io `.crate` downloads and sparse index metadata. They exclude extracted crates, Cargo credentials, private registries, Git mirrors, toolchains, project mirrors, workspace databases and targets, job logs and final executables. Git dependencies can be reused during the worker lifetime. Cargo may still contact crates.io for index updates or missing entries.
 

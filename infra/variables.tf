@@ -30,11 +30,11 @@ variable "availability_zone" {
 }
 
 variable "ami_id" {
-  description = "Optional Canonical Ubuntu 24.04 amd64 AMI pin for this region. Otherwise select the most recent matching image."
+  description = "Private Ubuntu 26.10 amd64 worker AMI built with ami/build.sh in this account and region."
   type        = string
-  default     = null
+  nullable    = false
   validation {
-    condition     = var.ami_id == null || can(regex("^ami-[0-9a-f]{17}$", var.ami_id))
+    condition     = can(regex("^ami-[0-9a-f]{17}$", var.ami_id))
     error_message = "Use a valid regional AMI ID."
   }
 }

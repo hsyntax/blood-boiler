@@ -4,6 +4,7 @@ Use one deployment per trusted team. Terraform provisions the launch template an
 
 ## Prerequisites
 
+- [Build the private Ubuntu 26.10 worker image](../ami/README.md) once in the deployment account and region. Set `ami_id` in your ignored variables file or export `TF_VAR_ami_id` before the first apply, including the ECR bootstrap.
 - Use Terraform 1.10 or later, AWS CLI v2 and jq. Authenticate to the intended commercial AWS account, then check `aws sts get-caller-identity`. The operator needs deployment permissions for the resources in this directory, including ECR image push, Lambda image repository policy management and IAM role passing.
 - The default region is `us-east-1`. Check the regional EC2 Standard On-Demand vCPU quota for 16 vCPUs on the default `c8id.4xlarge`, 32 on `c8id.8xlarge` or 64 on `c8id.16xlarge`. See [worker resource limits](../docs/worker.md#build-limits) before choosing an instance type. Lambda needs quota to reserve one execution while leaving 100 unreserved. Terraform provisions a subnet per eligible standard availability zone. Set `availability_zone` to restrict launches to one zone and disable capacity fallback.
 - An account administrator must enable [AWS outbound identity federation](https://tailscale.com/docs/features/workload-identity-federation) once under IAM account settings. Verify with `aws iam get-outbound-web-identity-federation-info`. Terraform reads this account-wide setting so destroying one stack leaves other workloads alone.
@@ -81,7 +82,7 @@ Check `terraform state list` and `terraform output` before making changes. If an
 
 ### Recover deployment inputs on a new machine
 
-Reading state needs only backend access. To plan or apply from a fresh checkout, configure provider credentials and restore your overrides. This script recovers the region, image digest and idle interval from state and downloads the deployed artifacts from S3 with read access to the builder bucket.
+Reading state needs only backend access. To plan or apply from a fresh checkout, configure provider credentials and restore your overrides. This script recovers the region, worker AMI, controller digest and idle interval from state and downloads the deployed artifacts from S3 with read access to the builder bucket.
 
 ```bash
 (
@@ -92,9 +93,11 @@ Reading state needs only backend access. To plan or apply from a fresh checkout,
   state=$(mktemp)
   trap 'rm -f "$state"' EXIT
   terraform state pull > "$state"
-  jq -e '.resources[] | select(.type=="aws_lambda_function" and .name=="controller")
+  jq -e '(.resources[] | select(.type=="aws_launch_template" and .name=="worker")
+           | .instances[0].attributes.image_id) as $ami_id
+    | .resources[] | select(.type=="aws_lambda_function" and .name=="controller")
     | .instances[0].attributes
-    | {region, controller_image_digest: (.image_uri | split("@")[1]),
+    | {region, ami_id: $ami_id, controller_image_digest: (.image_uri | split("@")[1]),
        idle_seconds: (.environment[0].variables.BLOOD_IDLE_SECONDS | tonumber)}' \
     "$state" > deployment.auto.tfvars.json
   jq -er '.resources[] | select(.type=="aws_s3_object" and .name=="artifact")
@@ -153,7 +156,7 @@ If startup fails, inspect the Lambda log group and the EC2 console output. For a
 
 Verify the independent shutdown timer with `systemctl list-timers blood-lifetime.timer`. Cloud-init arms it before provisioning. If systemd remains functional, the guest powers off `max_seconds + 120` seconds after boot and EC2 terminates the instance. Rebooting resets the timer. Check the `<name>-controller-errors` CloudWatch alarm for Lambda errors, including failed watchdog invocations. The alarm sends no notifications by default.
 
-Use `ami_id` to pin a Canonical Ubuntu 24.04 amd64 image. The default selects the latest matching AMI at deployment. Even with a pin, newer packages at boot can change the [snapshot cache key](../docs/worker.md#s3-snapshots). Avoid in-place upgrades because the worker computes the key only during provisioning.
+Terraform requires an explicit private worker AMI in the current account. When migrating an older deployment, replace any recovered Canonical AMI ID before planning. [Refresh, promote and roll back images](../ami/README.md) between worker generations. Images and their backing snapshots live outside Terraform and remain billable after destroy.
 
 Startup formats exactly one Amazon EC2 NVMe Instance Storage disk and fails if it is missing or ambiguous. Stopping the worker erases that disk, and termination also deletes the encrypted 20 GiB root volume. Cache objects expire after 30 days. Bootstrap artifacts and ECR images remain billable between builds. Logs expire after seven days.
 

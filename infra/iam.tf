@@ -119,7 +119,7 @@ resource "aws_iam_role_policy" "controller" {
         Action = "ec2:RunInstances"
         Resource = concat([
           aws_launch_template.worker.arn, aws_subnet.builder.arn, aws_security_group.worker.arn,
-          "arn:aws:ec2:${var.region}::image/${data.aws_ami.ubuntu.id}",
+          "arn:aws:ec2:${var.region}::image/${data.aws_ami.worker.id}",
           "arn:aws:ec2:${var.region}:${local.account}:network-interface/*",
           "arn:aws:ec2:${var.region}:${local.account}:volume/*"
         ], [for subnet in aws_subnet.fallback : subnet.arn])

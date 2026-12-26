@@ -31,11 +31,37 @@ mock_provider "aws" {
 mock_provider "tailscale" {}
 
 variables {
+  ami_id                  = "ami-0123456789abcdef0"
   controller_image_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 }
 
 run "single_builder" {
   command = apply
+  assert {
+    condition = (
+      one(data.aws_ami.worker.owners) == "123456789012" &&
+      { for f in data.aws_ami.worker.filter : f.name => one(f.values) } == {
+        image-id               = var.ami_id
+        name                   = "blood-boiler-ubuntu-26.10-amd64-*"
+        "tag:BloodBoilerImage" = "ubuntu-26.10-v1"
+        is-public              = "false"
+        architecture           = "x86_64"
+        root-device-type       = "ebs"
+        state                  = "available"
+      }
+    )
+    error_message = "Only the specified private worker AMI in this account may be selected."
+  }
+  assert {
+    condition = (
+      aws_launch_template.worker.image_id == var.ami_id &&
+      one([for arn in flatten([
+        for s in jsondecode(aws_iam_role_policy.controller.policy).Statement : s.Resource if s.Action == "ec2:RunInstances"
+      ]) : arn if strcontains(arn, "::image/")]) == "arn:aws:ec2:${var.region}::image/${var.ami_id}" &&
+      strcontains(local.bootstrap, sha256("v2:linux-x86_64:${var.ami_id}:${local.artifacts["toolchain.tar.zst"]}:${local.artifacts["cache"]}"))
+    )
+    error_message = "The launch template, controller and snapshot cache must use the pinned private worker AMI."
+  }
   assert {
     condition = (
       aws_subnet.builder.availability_zone == "us-east-1b" &&
@@ -67,20 +93,38 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "--on-boot=21720s") &&
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "--timer-property=DefaultDependencies=no") &&
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "systemctl --no-block poweroff") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "is-active --quiet blood-lifetime.timer") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "is-active --quiet blood-lifetime.timer")
+    )
+    error_message = "The independent poweroff timer must be armed and verified before provisioning."
+  }
+  assert {
+    condition = (
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "test \"$(cat /etc/blood-boiler-image)\" = ubuntu-26.10-v1") &&
+      !strcontains(local.bootstrap, "apt-get") &&
+      !strcontains(local.bootstrap, "curl ") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "mountpoint -q /srv/blood") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "loginctl enable-linger builder") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "libcurl4-openssl-dev") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "/usr/local/bin/rustup-init' | sha256sum -c -") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "runuser -u builder -- env CARGO_HOME=/srv/blood/cargo") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "--default-toolchain none --profile minimal") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "sccache.tar.gz' | sha256sum -c -") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "ln -s /usr/local/bin/sccache /srv/blood/cargo/bin/sccache") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "/srv/blood/cache/registry /srv/blood/cargo/registry") &&
       strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_S3_KEY_PREFIX=") &&
       strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_SERVER_UDS=") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sha256sum /usr/bin/clang /usr/bin/ld.lld") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "BLOOD_CACHE_SCOPE=")
     )
-    error_message = "Early independent termination and runtime cache identity are required."
+    error_message = "Initialize NVMe and fingerprint the installed tools without fetching packages at boot."
+  }
+  assert {
+    condition = alltrue([for setting in [
+      "AWS_REGION=${var.region}",
+      "BLOOD_CONTROLLER=${var.name}",
+      "BLOOD_CACHE_BUCKET=${aws_s3_bucket.builder.id}",
+      "TAILSCALE_CLIENT_ID=${tailscale_federated_identity.worker.id}",
+      "TAILSCALE_AUDIENCE=${tailscale_federated_identity.worker.audience}",
+      "BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)",
+    ] : strcontains(yamldecode(local.bootstrap).runcmd[0], "\n${setting}\n")])
+    error_message = "The worker and tailnet units need fresh deployment and instance settings at boot."
   }
   assert {
     condition = (
@@ -121,7 +165,10 @@ run "single_builder" {
   assert {
     condition = (
       length(yamldecode(local.bootstrap).runcmd) == 1 &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "s3://${aws_s3_bucket.builder.id}/artifacts/${local.artifacts.worker}/worker worker")
+      alltrue([for file, digest in local.artifacts :
+        strcontains(yamldecode(local.bootstrap).runcmd[0], "s3://${aws_s3_bucket.builder.id}/artifacts/${digest}/${file} ${file}") &&
+        strcontains(yamldecode(local.bootstrap).runcmd[0], "'${digest}  ${file}' | sha256sum -c -")
+      ])
     )
     error_message = "Invalid provisioning script or missing artifacts."
   }
@@ -148,7 +195,6 @@ run "larger_machine" {
     instance_type     = "c8id.16xlarge"
     availability_zone = "us-east-1c"
     max_seconds       = 3600
-    ami_id            = "ami-0123456789abcdef0"
   }
   assert {
     condition = (
@@ -168,6 +214,14 @@ run "larger_machine" {
     )
     error_message = "The 16xlarge worker must retain eight 14 GiB slots and 56 vCPUs for builds."
   }
+}
+
+run "invalid_ami_id" {
+  command = plan
+  variables {
+    ami_id = "latest"
+  }
+  expect_failures = [var.ami_id]
 }
 
 run "unsupported_worker" {
