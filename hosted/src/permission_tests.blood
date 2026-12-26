@@ -1,0 +1,86 @@
+namespace control;
+
+@derive(std.Json)
+priv struct Permission {
+    priv action: str,
+    priv roles: Vec<str>,
+    priv targets: Vec<str> = [],
+}
+
+priv fn permission_key(id: str, role: str) -> Result<aws.Response, aws.Error> {
+    let row = r#"{"Item":{"id":{"S":"key/KEY"},"account":{"S":"u"},"rev":{"N":"1"},"role":{"S":"ROLE"}}}"#
+    let value = match role {
+        "revoked" => "owner",
+        "foreign" => "agent",
+        _ => role.clone(),
+    }
+    let item = row.replace("KEY", id).replace("ROLE", value)
+    if role == "revoked" { item = item.replace("\"role\":", "\"revoked\":{\"N\":\"1\"},\"role\":") }
+    if role == "foreign" { item = item.replace("\"u\"", "\"other\"") }
+    aws.mock.text(200, item)
+}
+
+// Script real, successful inputs even for callers who should be turned away.
+// Denial must come from authorization, never a missing credential or mock.
+priv fn permission_replies(caller: str, req: Request, target: str) -> Vec<Result<aws.Response, aws.Error>> {
+    if caller == "unknown" {
+        if req.action == "login start" {
+            return [account_empty(), account_empty(), account_empty(), account_empty(), account_mac(), account_empty(), account_sent()]
+        }
+        if req.action == "login finish" {
+            return [account_empty(), aws.mock.text(200, account_ticket()), account_empty(), account_mac(), account_empty(), account_empty()]
+        }
+        return [account_empty()]
+    }
+    let key = permission_key(EXAMPLE_KID, caller)
+    let user = r#"{"Item":{"id":{"S":"user/u"},"keys":{"L":[{"S":"KEY"}]},"active":{"BOOL":true},"rev":{"N":"1"}}}"#.replace("KEY", EXAMPLE_KID)
+    if !target.is_empty() && target != "self" && target != "missing" {
+        // Include even the foreign ID to exercise the account check on the key row.
+        user = user.replace("]}", ",{\"S\":\"${req.target}\"}]}")
+    }
+    let account = aws.mock.text(200, user)
+    if req.action == "keys list" { return [key.clone(), account.clone(), move key, move account] }
+    if target.is_empty() || target == "missing" { return [move key, move account] }
+    let other = if target == "self" { key.clone() } else { permission_key(req.target, target) }
+    [move key, move account, move other, account_empty()]
+}
+
+test "the API enforces the SSH command matrix and checks target membership before writing" (seed: u64) {
+    let rules = provide { std.sys.Host } {
+        std.json.decode<Vec<Permission>>(std.sys.Fs.read_text("tests/permissions.json")?)?
+    }
+    assert rules.len() == 7
+    let cfg = Config { table: "accounts", otp_key: "alias/otp", from_email: "test@example.net" }
+    for rule in rules {
+        let targets: Vec<str> = if rule.targets.is_empty() { [""] } else { ["self", "agent", "owner", "revoked", "foreign", "missing"] }
+        for target in targets {
+            let id = if target.is_empty() { "" } else if target == "self" { EXAMPLE_KID } else {
+                provide { IdentityCrypto } { digest("$target/$seed")? }
+            }
+            let req = Request { action: rule.action.clone(), key: EXAMPLE_KEY, target: id,
+                email: "test@example.org", ip: "192.0.2.1", challenge: "00000000000000000000000000000000", code: "12345678" }
+            for caller in ["unknown", "agent", "owner", "revoked"] {
+                let permit = rule.roles.contains(caller) && (target.is_empty() || rule.targets.contains(target))
+                provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
+                          aws.mock.Backend(permission_replies(caller, req, target)) } {
+                    let reply = authenticate(cfg, req, 600) catch { Problem { message, .. } => message.clone(), _ => ? }
+                    if permit {
+                        let state = if req.action == "login start" { "challenge" }
+                            else if caller == "unknown" && req.action == "whoami" { "unknown" } else { "ok" }
+                        assert reply.contains("\"state\":\"$state\"")
+                        assert aws.mock.Recorder.remaining() == 0
+                    } else {
+                        if caller == "revoked" { assert reply == r#"{"state":"revoked"}"# }
+                        else if caller == "unknown" { assert reply == "Register this SSH key first" }
+                        else if caller == "owner" && target == "missing" { assert reply == "Choose another key in your account" }
+                        else { assert reply == "Access denied" }
+                        for call in aws.mock.Recorder.requests() {
+                            assert call.service_name == "dynamodb"
+                            assert call.headers.contains(aws.Header { name: "x-amz-target", value: "DynamoDB_20120810.GetItem" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

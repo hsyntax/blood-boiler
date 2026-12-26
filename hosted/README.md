@@ -27,7 +27,7 @@ OpenSSH proves possession of a key and runs the [Blood command handler](../gatew
 
 ## Authentication models
 
-The two Blood test commands above run nine bounded models. Each model must also find a counterexample when a guard is deliberately removed or a decision is made with stale data.
+The two Blood test commands above run ten bounded models. Each model must also find a counterexample when a guard is deliberately removed or a decision is made with stale data.
 
 | Model | What the test checks |
 | --- | --- |
@@ -36,12 +36,17 @@ The two Blood test commands above run nine bounded models. Each model must also 
 | [Command permissions](../gateway/src/protocol_tests.blood) | Agents need owner approval to manage keys. Revocation blocks later commands. |
 | [Trusted peer](../gateway/src/tailnet_model_tests.blood) | Email-free signup requires matching policy and peer observations around the Tailscale lookup. |
 | [OTP redemption](src/otp_model_tests.blood) | Two callers can reserve up to five attempts in total. A KMS timeout costs an attempt. Only the current reservation can commit, once. |
+| [Signup retries](src/signup_model_tests.blood) | Two valid challenges compete for the same key or mailbox. Only committed registrations consume their challenges. After a lost reply, a fresh session recovers the committed role. |
 | [Identity binding](src/lifecycle_model_tests.blood) | Email and tailnet signups cannot claim the same key, merge accounts on an ID collision or reuse a revoked key. |
 | [Email limits](src/rate_model_tests.blood) | Two requests compete for the last slot of each fixed ten-minute quota, with failures and a window boundary between operations. |
 | [Key changes](src/account_model_tests.blood) | Concurrent promotions and revocations preserve an owner and cannot restore a revoked key. |
 | [Key listing](src/listing_model_tests.blood) | The caller must still own the account and the list must match one account revision when the API validates it. Retry if the account changed. |
 
 The models assume atomic DynamoDB writes and consistent reads. Expiry and quotas use the request start time. Each quota is charged separately, so a later failure can leave earlier charges in place. The tests use the production transaction builders and policy checks alongside the DynamoDB Local integration suite.
+
+The [gateway](../gateway/src/protocol_tests.blood) and [account API](src/permission_tests.blood) test every role against the same [command permissions](tests/permissions.json). The gateway checks command syntax and caller permissions. The API also checks the target key and its account. Denied commands may only read from DynamoDB.
+
+[Input properties](../gateway/src/input_property_tests.blood) generate Ed25519 records, commands, key IDs and JSON documents, then check valid inputs and malformed variations. The [integration suite](tests/test_service.py) reads DynamoDB directly to confirm that successful registration deletes the OTP and that another pending challenge cannot rebind the key.
 
 ## Deploy a standalone gateway
 

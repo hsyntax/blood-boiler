@@ -1,0 +1,9 @@
+[
+  {"action":"whoami",       "roles":["unknown","agent","owner"]},
+  {"action":"login start",  "roles":["unknown"]},
+  {"action":"login finish", "roles":["unknown"]},
+  {"action":"keys list",    "roles":["owner"]},
+  {"action":"keys approve", "roles":["owner"], "targets":["agent","owner"]},
+  {"action":"keys revoke",  "roles":["owner"], "targets":["agent","owner"]},
+  {"action":"exec",         "roles":[]}
+]

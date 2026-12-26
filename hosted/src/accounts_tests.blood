@@ -30,9 +30,17 @@ priv fn account_mac() -> Result<aws.Response, aws.Error> {
     aws.mock.text(200, r#"{"KeyId":"test","MacAlgorithm":"HMAC_SHA_256","Mac":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#)
 }
 
+priv fn account_sent() -> Result<aws.Response, aws.Error> {
+    aws.mock.text(200, "<SendEmailResponse><SendEmailResult><MessageId>msg</MessageId></SendEmailResult></SendEmailResponse>")
+}
+
+priv fn account_ticket() -> str {
+    r#"{"Item":{"id":{"S":"otp/00000000000000000000000000000000"},"rev":{"N":"5"},"attempts":{"N":"4"},"expires":{"N":"900"},"email":{"S":"test@example.org"},"key":{"S":"KEY"},"proof":{"S":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}}"#.replace("KEY", EXAMPLE_KID)
+}
+
 test "an email challenge consumes three quotas, persists only the verifier, then sends once" {
     let cfg = Config { table: "accounts", otp_key: "alias/otp", from_email: "test@example.net" }
-    let sent = aws.mock.text(200, "<SendEmailResponse><SendEmailResult><MessageId>msg</MessageId></SendEmailResult></SendEmailResponse>")
+    let sent = account_sent()
     let req = Request { key: EXAMPLE_KEY, action: "login start", email: "User@EXAMPLE.net", ip: "18.10.1.2" }
     provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
             aws.mock.Backend([account_empty(), account_empty(), account_empty(), account_empty(), account_mac(), account_empty(), sent]) } {
@@ -63,7 +71,7 @@ test "the last OTP attempt is reserved before KMS and consumed atomically with r
     let cfg = Config { table: "accounts", otp_key: "alias/otp" }
     let ticket = "00000000000000000000000000000000"
     let req = Request { key: EXAMPLE_KEY, action: "login finish", challenge: ticket.clone(), code: "12345678" }
-    let raw = r#"{"Item":{"id":{"S":"otp/00000000000000000000000000000000"},"rev":{"N":"5"},"attempts":{"N":"4"},"expires":{"N":"900"},"email":{"S":"test@example.org"},"key":{"S":"KEY"},"proof":{"S":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}}"#.replace("KEY", EXAMPLE_KID)
+    let raw = account_ticket()
     provide { IdentityCrypto, std.sys.Random.Fixed, dynamodb.Live(), kms.Live(), ses.Live(),
             aws.mock.Backend([account_empty(), aws.mock.text(200, raw), account_empty(), account_mac(), account_empty(), account_empty()]) } {
         let result = authenticate(cfg, req, 899)?

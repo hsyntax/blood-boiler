@@ -106,3 +106,38 @@ test "revocation blocks fresh sessions and agents cannot grant themselves access
             op: .Some("access"), kind: .Some(.Custom("unauthorized command"))),
     ])
 }
+
+@derive(std.Json)
+priv struct Permission {
+    priv action: str,
+    priv roles: Vec<str>,
+    priv targets: Vec<str> = [],
+}
+
+// Both packages run the same contract. Only the API can resolve a target's
+// account and role, so the gateway must forward any syntactically valid ID.
+test "SSH authorization matches the account API command matrix" {
+    provide { std.sys.Host } {
+        let rules = std.json.decode<Vec<Permission>>(std.sys.Fs.read_text("../hosted/tests/permissions.json")?)?
+        assert rules.len() == 7
+        verify.property(seed: 524, trials: 64) { mut t =>
+            for rule in rules {
+                let target = if rule.targets.is_empty() { "" } else { std.enc.hex_str(key_bytes(mut t).view_of()) }
+                let raw = if target.is_empty() { rule.action.clone() } else { "${rule.action} $target" }
+                for json in [false, true] {
+                    let parsed = if json { parse("$raw --json") } else { parse(raw) }
+                    if parsed is .Some(cmd) {
+                        if rule.roles.is_empty() || cmd.action != rule.action || cmd.target != target || cmd.json != json { return false }
+                    } else if !rule.roles.is_empty() { return false }
+                }
+                for name in ["unknown", "agent", "owner", "revoked"] {
+                    let state = if name == "agent" || name == "owner" { "ok" } else { name.clone() }
+                    let reply = Reply { state, role: name.clone(), account: "0123456789abcdef0123456789abcdef" }
+                    let caller = role(reply) ?? return false
+                    if allowed(caller, rule.action) != rule.roles.contains(name) { return false }
+                }
+            }
+            true
+        }
+    }
+}
