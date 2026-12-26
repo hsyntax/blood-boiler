@@ -1,9 +1,12 @@
 namespace gateway;
 
+priv const PEER_STATUS: str = r#"{"BackendState":"Running","TailscaleIPs":["100.64.0.2"],"CurrentTailnet":{"StableID":"ts-test"},"Peer":{"nodekey:a":{"InNetworkMap":true,"UserID":42,"TailscaleIPs":["100.64.0.1"]}}}"#
+priv const PEER_WHO: str = r#"{"UserProfile":{"ID":42},"Node":{"User":42,"Key":"nodekey:a","Addresses":["100.64.0.1/32"]}}"#
+
 test "only direct allowlisted peers on the configured Tailscale interface may enroll without email" {
     let policy = TrustedTailnet { tailnet: "ts-test", users: ["42"] }
-    let status = r#"{"BackendState":"Running","TailscaleIPs":["100.64.0.2"],"CurrentTailnet":{"StableID":"ts-test"}}"#
-    let who = r#"{"UserProfile":{"ID":42},"Node":{"User":42,"Addresses":["100.64.0.1/32"]}}"#
+    let status = PEER_STATUS
+    let who = PEER_WHO
     let source = "100.64.0.1"
     let destination = "100.64.0.2"
     assert verified_peer(source, destination, policy, status, who)? == "ts-test/42"
@@ -14,7 +17,9 @@ test "only direct allowlisted peers on the configured Tailscale interface may en
         assert verified_peer(source, destination, policy, status, bad)?.is_empty()
     }
     for bad in [status.replace("Running", "Stopped"), status.replace("ts-test", "ts-other"),
-            status.replace("0.2", "0.3")] {
+            status.replace("0.2", "0.3"), status.replace("nodekey:a", "nodekey:b"),
+            status.replace("0.1", "0.3"), status.replace("42", "43"), status.replace("true", "false"),
+            status.replace("\"UserID\":", "\"Tags\":[\"tag:builder\"],\"UserID\":")] {
         assert verified_peer(source, destination, policy, bad, who)?.is_empty()
     }
     assert verified_peer(source, "10.0.0.2", policy, status, who)?.is_empty()

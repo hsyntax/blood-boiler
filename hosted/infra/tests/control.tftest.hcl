@@ -29,6 +29,16 @@ variables {
 
 run "isolated_enrollment" {
   command = plan
+  # Resolve the bucket ID at plan time so the cloud-init template can render.
+  override_resource {
+    target          = aws_s3_bucket.gateway
+    override_during = plan
+    values          = { id = "test-gateway-artifacts" }
+  }
+  assert {
+    condition     = aws_instance.gateway.instance_type == "t3a.nano" && strcontains(local.gateway_bootstrap, "MaxConnections=64\n")
+    error_message = "The standalone gateway should use t3a.nano and allow 64 concurrent API connections."
+  }
   assert {
     condition = alltrue([for fn in [aws_lambda_function.api, aws_lambda_function.sweep, aws_lambda_function.sign] :
     fn.package_type == "Image" && fn.timeout < 100])
@@ -54,6 +64,21 @@ run "isolated_enrollment" {
   assert {
     condition     = aws_vpc_security_group_ingress_rule.gateway_ssh.from_port == 22 && aws_instance.gateway.metadata_options[0].http_tokens == "required"
     error_message = "Expose only the SSH gateway and require IMDSv2."
+  }
+  assert {
+    condition     = length(local.ses_resources) == 1
+    error_message = "Senders without a default configuration set need only the SES identity permission."
+  }
+}
+
+run "sender_with_default_configuration_set" {
+  command = plan
+  variables {
+    ses_configuration_set = "transactional"
+  }
+  assert {
+    condition     = length(local.ses_resources) == 2 && endswith(local.ses_resources[1], ":configuration-set/transactional")
+    error_message = "Authorize only the specified configuration set alongside the sender."
   }
 }
 

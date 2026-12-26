@@ -8,7 +8,7 @@ priv struct BridgeConfig {
     priv r#function: str,
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 priv struct TrustedTailnet {
     priv tailnet: str,
     priv users: Vec<str>,
@@ -27,6 +27,14 @@ priv fn tailnet_ip(ip: str) -> bool {
     n >= 64 && n < 128
 }
 
+priv fn untagged(node: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if node.get_field("Tags")? is .Some(field) {
+        let tags: Option<Vec<str>> = field.decode()?
+        if tags is .Some(values) && !values.is_empty() { return false }
+    }
+    true
+}
+
 /// An allowlisted user must own the exact source address on this gateway's
 /// tailnet. Tagged devices, subnet routes and public sessions get no bypass.
 priv fn verified_peer(source: str, destination: str, policy: TrustedTailnet, status: str, who: str)
@@ -41,13 +49,28 @@ priv fn verified_peer(source: str, destination: str, policy: TrustedTailnet, sta
     let user = identity.field("UserProfile")?.field("ID")?.as_u64()?
     let node = identity.field("Node")?
     if user == 0 || node.field("User")?.as_u64()? != user || !policy.users.contains("$user") { return "" }
-    if node.get_field("Tags")? is .Some(field) {
-        let tags: Option<Vec<str>> = field.decode()?
-        if tags is .Some(values) && !values.is_empty() { return "" }
-    }
+    if !untagged(node)? { return "" }
     let routes: Vec<str> = node.field("Addresses")?.decode()?
     if !routes.contains("$source/32") { return "" }
+    // Bind whois to a direct peer in this status snapshot. A user number
+    // and an address alone cannot identify a node across tailnet changes.
+    let key = node.field("Key")?.as_str()?
+    if key.is_empty() { return "" }
+    let .Some(peer) = local.field("Peer")?.get_field(key)? else { return "" }
+    if !peer.field("InNetworkMap")?.as_bool()? || peer.field("UserID")?.as_u64()? != user || !untagged(peer)? { return "" }
+    let ips: Vec<str> = peer.field("TailscaleIPs")?.decode()?
+    if !ips.contains(source) { return "" }
     "${policy.tailnet}/$user"
+}
+
+// Require matching evidence on both sides of whois. These reads can
+// detect observed changes, not changes that are undone between reads.
+priv fn confirmed_peer(source: str, destination: str, before: TrustedTailnet, status: str,
+    who: str, refreshed: str, after: TrustedTailnet) -> str fails { std.json.Bad } {
+    if before != after { return "" }
+    let peer = verified_peer(source, destination, before, status, who)?
+    if peer.is_empty() || verified_peer(source, destination, after, refreshed, who)? != peer { return "" }
+    peer
 }
 
 priv fn tailscale(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Problem } {
@@ -74,7 +97,10 @@ priv fn bridge_request(raw: str) -> Request needs { std.sys.Process, std.sys.Fs 
     let policy = std.json.decode<TrustedTailnet>(contents) ?? fail bad_policy
     let status = tailscale(["/usr/bin/tailscale", "status", "--json"])?
     let who = tailscale(["/usr/bin/tailscale", "whois", "--json", req.ip.clone()])?
-    req.trusted_peer = verified_peer(req.ip, destination, policy, status, who) ?? ""
+    let refreshed = tailscale(["/usr/bin/tailscale", "status", "--json"])?
+    let latest = std.sys.Fs.read_text(TRUST_POLICY) ?? fail bad_policy
+    let after = std.json.decode<TrustedTailnet>(latest) ?? fail bad_policy
+    req.trusted_peer = confirmed_peer(req.ip, destination, policy, status, who, refreshed, after) ?? ""
     req
 }
 

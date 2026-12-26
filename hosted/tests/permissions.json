@@ -1,0 +1,16 @@
+[
+  {"action":"whoami",             "roles":["unknown","agent","owner"]},
+  {"action":"login start",        "roles":["unknown"]},
+  {"action":"login finish",       "roles":["unknown"]},
+  {"action":"keys list",          "roles":["owner"]},
+  {"action":"keys approve",       "roles":["owner"], "targets":["agent","owner"]},
+  {"action":"keys revoke",        "roles":["owner"], "targets":["agent","owner"]},
+  {"action":"provision",          "roles":["agent","owner"], "fleet":true},
+  {"action":"status",             "roles":["agent","owner"], "fleet":true},
+  {"action":"usage",              "roles":["agent","owner"], "fleet":true},
+  {"action":"stop",               "roles":["owner"], "fleet":true},
+  {"action":"tailnet connect",    "roles":["owner"], "fleet":true},
+  {"action":"tailnet status",     "roles":["owner"], "fleet":true},
+  {"action":"tailnet disconnect", "roles":["owner"], "fleet":true},
+  {"action":"exec",               "roles":[]}
+]

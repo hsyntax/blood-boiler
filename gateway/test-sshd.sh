@@ -94,10 +94,13 @@ port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); pr
 echo "[127.0.0.1]:$port $(cat host.pub)" >known_hosts
 # sshd runs as us and cannot run a root-owned AuthorizedKeysCommand. The
 # ephemeral /tmp directory holds generated keys and the restricted test user.
+# Run the fixed command through the deployed account's /bin/sh. Other login
+# shells may exec the last command, masking terminal process-group bugs.
 sed -i -e "s|^Port .*|Port $port|" -e "s|^HostKey .*|HostKey $d/host|" \
     -e "s|^PidFile .*|PidFile $d/sshd.pid|" -e "s|^AllowUsers .*|AllowUsers $(id -un)|" \
     -e '/^AuthorizedKeysCommand/d' -e "s|^AuthorizedKeysFile .*|AuthorizedKeysFile $d/authorized|" \
     -e 's|^UsePAM yes|UsePAM no|' -e "s|/usr/local/bin/boiler-gateway|$d/gateway|" config
+sed -i "s|^ForceCommand \\(.*\\)$|ForceCommand /bin/sh -c '\\1'|" config
 printf 'ListenAddress 127.0.0.1\nStrictModes no\n' >>config
 /usr/sbin/sshd -D -f "$d/config" -E "$d/log" &
 pid=$!

@@ -41,7 +41,32 @@ The [account models](src/account_model_tests.blood) explore overlapping promotio
 
 The [access models](src/access_tests.blood) exercise single-use enrollment, recovery after delivery failure, network changes and certificate admission. The [secret cleanup model](src/secret_tests.blood) checks that cleanup cannot delete a published key and that retries eventually retire unused keys. The [ledger models](src/ledger_tests.blood) cover tenant claims, non-overlapping metering intervals, quota enforcement during firewall outages and lock recovery. Each includes deliberate faults that must produce counterexamples. These bounded tests exercise production decisions and selected transaction conditions. They assume atomic conditional writes, valid AWS and SSH identities, and eventual successful cleanup for progress. Integration tests cover the SDK and service boundaries.
 
+### Authentication models
+
+The gateway and hosted tests include ten bounded authentication models. Each model must also find a counterexample when a guard is deliberately removed or a decision is made with stale data.
+
+| Model | What the test checks |
+| --- | --- |
+| [Challenge](../gateway/src/enrollment_tests.blood) | A code works only for its key and challenge, within the attempt and time limits. |
+| [Concurrent signup](../gateway/src/enrollment_tests.blood) | Competing registrations preserve key uniqueness, the first owner and the 64-key limit. |
+| [Command permissions](../gateway/src/protocol_tests.blood) | Agents need owner approval to manage keys. Revocation blocks later commands. |
+| [Trusted peer](../gateway/src/tailnet_model_tests.blood) | Email-free signup requires matching policy and peer observations around the Tailscale lookup. |
+| [OTP redemption](src/otp_model_tests.blood) | Two callers can reserve up to five attempts in total. A KMS timeout costs an attempt. Only the current reservation can commit, once. |
+| [Signup retries](src/signup_model_tests.blood) | Two valid challenges compete for the same key or mailbox. Only committed registrations consume their challenges. After a lost reply, a fresh session recovers the committed role. |
+| [Identity binding](src/lifecycle_model_tests.blood) | Email and tailnet signups cannot claim the same key, merge accounts on an ID collision or reuse a revoked key. |
+| [Email limits](src/rate_model_tests.blood) | Two requests compete for the last slot of each fixed ten-minute quota, with failures and a window boundary between operations. |
+| [Key changes](src/account_model_tests.blood) | Concurrent promotions and revocations preserve an owner and cannot restore a revoked key. |
+| [Key listing](src/listing_model_tests.blood) | The caller must still own the account and the list must match one account revision when the API validates it. Retry if the account changed. |
+
+The models assume atomic DynamoDB writes and consistent reads. Expiry and quotas use the request start time. Each quota is charged separately, so a later failure can leave earlier charges in place. The tests use the production transaction builders and policy checks alongside the DynamoDB Local integration suite.
+
+The [gateway](../gateway/src/protocol_tests.blood) and [account API](src/permission_tests.blood) test every role against the same [command permissions](tests/permissions.json). The gateway checks command syntax and caller permissions. The API also checks the target key and its account. Denied commands may only read from DynamoDB.
+
+[Input properties](../gateway/src/input_property_tests.blood) generate Ed25519 records, commands, key IDs and JSON documents, then check valid inputs and malformed variations. The [integration suite](tests/test_service.py) reads DynamoDB directly to confirm that successful registration deletes the OTP and that another pending challenge cannot rebind the key.
+
 ## Deployment
+
+The gateway runs on a `t3a.nano`. Its systemd socket allows up to 64 concurrent API requests. SSH sessions waiting for an email code do not occupy a socket connection.
 
 When upgrading the standalone gateway, reuse its Terraform state, stack name, host key and account table. Skip host key creation and ECR bootstrap if already configured. Existing accounts can keep signing in without a worker assignment. They default to public SSH for their first worker unless an owner selects a tailnet first. The first successful stack claim saves the network setting and assignment together.
 
@@ -62,7 +87,7 @@ When upgrading the standalone gateway, reuse its Terraform state, stack name, ho
 )
 ```
 
-4. Create `hosted/infra/deployment.auto.tfvars`. Set `name`, `region`, `from_email`, `gateway_ami_id`, `gateway_vpc_id`, `gateway_subnet_id` and `gateway_host_secret_arn`. Supply the union of **all** stack outputs in the following command. The registry contains no auth keys. Use an encrypted, versioned state bucket and a distinct state key per environment.
+4. Create `hosted/infra/deployment.auto.tfvars`. Set `name`, `region`, `from_email`, `gateway_ami_id`, `gateway_vpc_id`, `gateway_subnet_id` and `gateway_host_secret_arn`. If the SES sender has a default configuration set, set `ses_configuration_set` to its name. Supply the union of **all** stack outputs in the following command. The registry contains no auth keys. Use an encrypted, versioned state bucket and a distinct state key per environment.
 
 ```sh
 jq -es 'if length == 0 or (map(.project) | unique | length) != length
@@ -113,6 +138,8 @@ Worker enrollment uses a tenant-specific Lambda alias and a write-once S3 object
 The SSH signing Lambda has a separate role. It reads unencrypted Ed25519 OpenSSH keys from `<name>/ca/user` and `<name>/ca/host` in Secrets Manager. It creates a key only on an explicit missing-secret response. If another invocation wins creation, it reloads the stored key. An uncertain creation result fails the request. Both certificates use the instance ID as their only principal and allow 60 seconds of backdating. User certificates expire after 15 minutes and host certificates after seven hours. Build users have no read permission on any of these secrets.
 
 An optional operator-managed gateway already connected to a trusted tailnet can enable email-free signup. Put a root-owned `/etc/boiler-trusted-tailnet.json` on it with `{"tailnet":"STABLE_TAILNET_ID","users":["NUMERIC_USER_ID"]}`, allow the local API service to query Tailscale, and restart the gateway service to install its TUN ingress guard. This requires ordinary OpenSSH on the Tailscale interface, not Tailscale SSH. The gateway checks the destination, local tailnet ID, direct peer address and user ownership using the local daemon. Tagged devices, unlisted users and public sessions get no bypass. This creates a separate identity from email. The default public gateway has no tailnet membership. Customer worker auth keys never enroll the gateway. Public worker provisioning requires a gateway connection from the customer's public IPv4 address.
+
+The gateway reads the policy and daemon status before and after `tailscale whois`. Both snapshots must match the direct peer's node key, address and user. The check assumes authentic local daemon responses and cannot detect changes that reverse between reads. Removing a user from the policy prevents future email-free enrollment. Revoke previously registered SSH keys separately.
 
 ## Limits and metering
 

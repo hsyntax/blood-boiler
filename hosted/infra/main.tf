@@ -31,6 +31,16 @@ variable "from_email" {
   description = "Verified SES sender address in this region."
 }
 
+variable "ses_configuration_set" {
+  type        = string
+  description = "Default configuration set on the SES sender identity, if any."
+  default     = ""
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_-]{0,64}$", var.ses_configuration_set))
+    error_message = "Use the name of a single SES configuration set or leave it empty."
+  }
+}
+
 variable "hourly_usd_micros" {
   type    = number
   default = 0
@@ -145,7 +155,13 @@ resource "aws_kms_key" "verification" {
 }
 
 locals {
-  account     = data.aws_caller_identity.host.account_id
+  account = data.aws_caller_identity.host.account_id
+  ses_arn = "arn:aws:ses:${var.region}:${local.account}"
+  # SES also authorizes the identity's default configuration set on SendEmail.
+  ses_resources = concat(
+    ["${local.ses_arn}:identity/*"],
+    var.ses_configuration_set == "" ? [] : ["${local.ses_arn}:configuration-set/${var.ses_configuration_set}"]
+  )
   secrets     = "arn:aws:secretsmanager:${var.region}:${local.account}:secret:${var.name}"
   role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
   parameters = {
@@ -191,7 +207,7 @@ resource "aws_iam_role_policy" "api" {
       { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"], Resource = aws_dynamodb_table.auth.arn },
       { Effect = "Allow", Action = "dynamodb:Query", Resource = "${aws_dynamodb_table.auth.arn}/index/cleanup" },
       { Effect = "Allow", Action = "kms:GenerateMac", Resource = aws_kms_key.verification.arn },
-      { Effect = "Allow", Action = "ses:SendEmail", Resource = "arn:aws:ses:${var.region}:${local.account}:identity/*", Condition = { StringEquals = { "ses:FromAddress" = var.from_email } } },
+      { Effect = "Allow", Action = "ses:SendEmail", Resource = local.ses_resources, Condition = { StringEquals = { "ses:FromAddress" = var.from_email } } },
       { Effect = "Allow", Action = ["secretsmanager:GetSecretValue", "secretsmanager:CreateSecret", "secretsmanager:DeleteSecret"], Resource = "${local.secrets}/tailnet/*" },
       { Effect = "Allow", Action = "s3:GetObject", Resource = [for t in var.tenants : "arn:aws:s3:::${t.bucket}/enroll/${t.worker_role_id}:*/host"] },
       { Effect = "Allow", Action = "lambda:InvokeFunction", Resource = concat([aws_lambda_function.sign.arn], [for t in var.tenants : "arn:aws:lambda:${var.region}:${local.account}:function:${t.controller}"]) },

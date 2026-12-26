@@ -1,0 +1,175 @@
+namespace control;
+
+// Two valid, unexpired challenges. Each has a separate reservation and
+// transaction. A commit can lose its reply. A conflict leaves the same
+// challenge available for a fresh attempt if the key is still unbound.
+@derive(Copy, Eq, Hash)
+priv enum SignupPair { SameKeyAndEmail, DifferentEmails, DifferentKeys }
+
+@derive(Copy, Eq, Hash)
+priv enum SignupPhase { Ready, Pending(bool), LostReply, Confirmed(KeyRole) }
+
+@derive(Copy, Eq, Hash)
+priv struct SignupTicket {
+    priv phase: SignupPhase = .Ready,
+    priv attempts: u64 = 0,
+    priv consumed: bool = false,
+    priv role: Option<KeyRole> = .None,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SignupState {
+    priv pair: SignupPair,
+    priv a: SignupTicket = SignupTicket {},
+    priv b: SignupTicket = SignupTicket {},
+}
+
+@derive(Copy)
+priv enum SignupFault { None, SkipDelete, DeleteBeforeCommit, OverwriteKey, OverwriteEmail, AssumeOwner }
+
+@derive(Copy)
+priv struct SignupRetry { priv fault: SignupFault = .None }
+
+impl verify.Named<str> for SignupRetry {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<SignupState, str> for SignupRetry {
+    fn init(_m: Self, mut out: Vec<SignupState>) {
+        for pair in [SignupPair.SameKeyAndEmail, .DifferentEmails, .DifferentKeys] {
+            out.push(SignupState { pair })
+        }
+    }
+    fn actions(_m: Self, _s: SignupState, mut out: Vec<str>) {
+        out.push("A")
+        out.push("B")
+    }
+    fn step(m: Self, s: SignupState, action: str) -> Option<SignupState> {
+        let n = s
+        let left = action == "A"
+        let ticket = if left { s.a } else { s.b }
+        let other = if left { s.b } else { s.a }
+        let other_id = if left { "B" } else { "A" }
+        let same_key = !(s.pair is .DifferentKeys)
+        let same_email = !(s.pair is .DifferentEmails)
+        let kid = if same_key { "shared" } else { action.clone() }
+        let email = if same_email { "mail@example.org" } else { "$action@example.org" }
+        let cfg = Config { table: "accounts" }
+        let name = "otp/$action"
+        match ticket.phase {
+            .Ready => {
+                if ticket.consumed || same_key && other.role.is_some() { return .None }
+                let otp = db_key(name)
+                otp.insert("key", .S(kid.clone()))
+                otp.insert("attempts", .N("${ticket.attempts}"))
+                otp.insert("rev", .N("${ticket.attempts + 1}"))
+                otp.insert("expires", .N("300"))
+                let .Some(.Put(put)) = otp_reservation(cfg, name, mut otp, kid, 1) else { return .None }
+                ticket.attempts = number(put.item, "attempts")
+                assert number(put.item, "rev") == ticket.attempts + 1
+                // Snapshot the mailbox binding before the competing commit.
+                ticket.phase = .Pending(same_email && other.role.is_some())
+            },
+            .Pending(join) => {
+                let uid = if join { other_id.clone() } else { action.clone() }
+                let existing: Option<Map<str, dynamodb.AttributeValue>> = if join {
+                    let user = db_key("user/$uid")
+                    user.insert("active", .Bool(true))
+                    user.insert("rev", .N("1"))
+                    user.insert("email", .S(email.clone()))
+                    user.insert("keys", .L([.S(other_id.clone())]))
+                    .Some(user)
+                } else { .None }
+                let del = otp_consumption(cfg, name, ticket.attempts, 1)
+                let (role, ops) = registration_writes(cfg, "email", email, kid, 1, uid, existing, [.Delete(del)]) ?? return .None
+                let .Delete(consume) = ops[0] else { return .None }
+                assert text(consume.key, "id") == name && number(consume.expression_attribute_values, ":v") == ticket.attempts + 1
+                let .Put(user) = ops[ops.len() - 2] else { return .None }
+                let .Put(key) = ops[ops.len() - 1] else { return .None }
+                assert text(key.item, "id") == "key/$kid" && text(key.item, "account") == uid && text(key.item, "role") == role
+                assert text(user.item, "id") == "user/$uid" && text(user.item, "email") == email
+                let keys = account_keys(user.item) ?? return .None
+                assert keys.contains(.S(kid.clone()))
+                let conflict = same_key && other.role.is_some() && !(m.fault is .OverwriteKey)
+                    && key.condition_expression == .Some("attribute_not_exists(id)")
+                if join {
+                    assert keys.len() == 2 && keys.contains(.S(other_id.clone()))
+                    assert user.condition_expression == .Some("rev = :v") && number(user.expression_attribute_values, ":v") == 1
+                } else {
+                    let .Put(claim) = ops[1] else { return .None }
+                    assert keys.len() == 1 && text(claim.item, "id") == "email/$email" && text(claim.item, "account") == uid
+                    if same_email && other.role.is_some() && !(m.fault is .OverwriteEmail)
+                        && claim.condition_expression == .Some("attribute_not_exists(id)") { conflict = true }
+                }
+                if conflict {
+                    ticket.consumed = m.fault is .DeleteBeforeCommit
+                    ticket.phase = .Ready
+                } else {
+                    ticket.consumed = !(m.fault is .SkipDelete)
+                    ticket.role = .Some(key_role(key.item))
+                    ticket.phase = .LostReply
+                }
+            },
+            // A fresh SSH session checks the bound key before attempting
+            // another redemption. A retry after conflict may be an agent.
+            .LostReply => {
+                let .Some(role) = ticket.role else { return .None }
+                ticket.phase = .Confirmed(if m.fault is .AssumeOwner { KeyRole.Owner } else { role })
+            },
+            .Confirmed => return .None,
+        }
+        if left { n.a = ticket } else { n.b = ticket }
+        .Some(n)
+    }
+    fn check(_m: Self, s: SignupState, mut broken: Vec<verify.FailureId>) {
+        for t in [s.a, s.b] {
+            if t.phase is .Confirmed(role) && t.role != .Some(role) {
+                broken.push(verify.FailureId.invariant("signup", .Custom("wrong recovered role")))
+            }
+            if t.consumed != t.role.is_some() {
+                broken.push(verify.FailureId.invariant("signup", .Custom("partial commit")))
+            }
+        }
+        if s.a.role.is_some() && s.b.role.is_some() {
+            if !(s.pair is .DifferentKeys) {
+                broken.push(verify.FailureId.invariant("signup", .Custom("duplicate key")))
+            } else if !(s.a.role is .Some(.Owner) && s.b.role is .Some(.Agent)
+                || s.b.role is .Some(.Owner) && s.a.role is .Some(.Agent)) {
+                broken.push(verify.FailureId.invariant("signup", .Custom("wrong ownership")))
+            }
+        } else if s.a.role is .Some(.Agent) || s.b.role is .Some(.Agent) {
+            broken.push(verify.FailureId.invariant("signup", .Custom("missing owner")))
+        }
+    }
+}
+
+test "competing OTPs consume only the winning challenges and survive lost replies" {
+    let spec = verify.spec<SignupRetry, SignupState, str>(SignupRetry {})
+    let graph = spec.explore(.{ name: "registration retries", deadlock: false })
+    let same = false
+    let different = false
+    let retried = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if !(s.a.phase is .Confirmed) { continue }
+        if s.b.phase is .Ready && s.b.attempts == 1 {
+            if s.pair is .SameKeyAndEmail { same = true }
+            if s.pair is .DifferentEmails { different = true }
+        }
+        if s.b.phase is .Confirmed(.Agent) && s.b.attempts == 2 { retried = true }
+    }
+    assert same && different && retried
+    for fault in [SignupFault.SkipDelete, .DeleteBeforeCommit, .OverwriteKey, .OverwriteEmail, .AssumeOwner] {
+        let reason = match fault {
+            .OverwriteKey => "duplicate key",
+            .OverwriteEmail => "wrong ownership",
+            .AssumeOwner => "wrong recovered role",
+            _ => "partial commit",
+        }
+        let bad = verify.spec<SignupRetry, SignupState, str>(SignupRetry { fault })
+        verify.assert_all_break([
+            verify.breaks(reason, bad.try_explore(.{ name: "registration retries", deadlock: false }).verdict,
+                op: .Some("signup"), kind: .Some(.Custom(reason.clone()))),
+        ])
+    }
+}

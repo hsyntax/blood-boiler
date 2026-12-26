@@ -1,0 +1,130 @@
+namespace control;
+
+// Two login_finish calls for one challenge and key. Each invocation keeps its
+// request timestamp even if the clock crosses expiry before commit. A retry
+// reads fresh state. Registration can conflict independently of the OTP row.
+@derive(Copy, Eq, Hash)
+priv struct OtpRead { priv attempts: u64, priv now: u64 }
+
+@derive(Copy, Eq, Hash)
+priv enum OtpPhase { Start, Read(OtpRead), Reserved(OtpRead), Verified(OtpRead) }
+
+@derive(Eq, Hash)
+priv struct Redemption {
+    priv left: OtpPhase = .Start,
+    priv right: OtpPhase = .Start,
+    priv now: u64 = 299,
+    priv attempts: u64 = 0,
+    priv reservations: u64 = 0,
+    priv commits: u64 = 0,
+    priv stale: bool = false,
+}
+
+@derive(Copy)
+priv enum OtpFault { None, Overwrite, Refund, Stale, Replay }
+
+@derive(Copy)
+priv struct OtpRace { priv fault: OtpFault = .None }
+
+impl verify.Named<str> for OtpRace {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<Redemption, str> for OtpRace {
+    fn init(_m: Self, mut out: Vec<Redemption>) { out.push(Redemption {}) }
+    fn actions(_m: Self, _s: Redemption, mut out: Vec<str>) {
+        for a in ["A", "B", "A fail", "B fail", "expire"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: Redemption, action: str) -> Option<Redemption> {
+        let n = s.clone()
+        if action == "expire" { n.now = 300; return .Some(n) }
+        let left = action.starts_with("A")
+        let phase = if left { s.left } else { s.right }
+        let failed = action.ends_with("fail")
+        let cfg = Config { table: "accounts" }
+        let next = match phase {
+            .Start => {
+                if failed || s.commits > 0 { return .None }
+                OtpPhase.Read(OtpRead { attempts: s.attempts, now: s.now })
+            },
+            .Read(read) => {
+                if failed { return .None }
+                // The challenge starts at revision 1. Only reservations update it.
+                let otp = db_key("otp/id")
+                otp.insert("rev", .N("${read.attempts + 1}"))
+                otp.insert("attempts", .N("${read.attempts}"))
+                otp.insert("expires", .N("300"))
+                otp.insert("key", .S("key"))
+                let .Some(.Put(put)) = otp_reservation(cfg, "otp/id", mut otp, "key", read.now) else { return .None }
+                assert text(put.item, "id") == "otp/id" && number(put.item, "rev") == read.attempts + 2
+                assert put.condition_expression == .Some("rev = :v")
+                let conflict = s.commits > 0 || number(put.expression_attribute_values, ":v") != s.attempts + 1
+                if conflict && !(m.fault is .Overwrite) { OtpPhase.Start }
+                else {
+                    n.attempts = number(put.item, "attempts")
+                    n.reservations += 1
+                    n.stale = read.now >= 300 || s.commits > 0
+                    OtpPhase.Reserved(read)
+                }
+            },
+            .Reserved(read) => {
+                // KMS timeout and wrong code both use up the reservation.
+                if failed {
+                    if m.fault is .Refund { n.attempts -= 1 }
+                    OtpPhase.Start
+                } else { OtpPhase.Verified(read) }
+            },
+            .Verified(read) => {
+                let del = otp_consumption(cfg, "otp/id", read.attempts + 1, read.now)
+                assert text(del.key, "id") == "otp/id"
+                assert del.condition_expression == .Some("rev = :v AND expires > :now AND attempts <= :limit")
+                let values = del.expression_attribute_values
+                let current = number(values, ":v") == s.attempts + 1
+                let valid = number(values, ":now") < 300 && s.attempts <= number(values, ":limit")
+                // A failed registration transaction leaves the challenge intact.
+                if !failed && valid && (s.commits == 0 && (current || m.fault is .Stale)
+                    || s.commits > 0 && m.fault is .Replay) {
+                    n.commits += 1
+                    n.stale = read.attempts + 1 != s.attempts
+                }
+                OtpPhase.Start
+            },
+        }
+        if left { n.left = next } else { n.right = next }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Redemption, mut broken: Vec<verify.FailureId>) {
+        if s.attempts != s.reservations || s.reservations > 5 {
+            broken.push(verify.FailureId.invariant("otp", .Custom("attempt accounting")))
+        }
+        if s.commits > 1 { broken.push(verify.FailureId.invariant("otp", .Custom("double redemption"))) }
+        else if s.stale { broken.push(verify.FailureId.invariant("otp", .Custom("stale request"))) }
+    }
+}
+
+test "racing OTP redemptions reserve at most five attempts and only the current reservation can commit" {
+    let spec = verify.spec<OtpRace, Redemption, str>(OtpRace {})
+    let graph = spec.explore(.{ name: "OTP redemption", deadlock: false })
+    let final_attempt = false
+    let competing = false
+    let exhausted = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.left is .Verified && s.right is .Verified { competing = true }
+        if s.attempts == 5 && s.commits == 1 { final_attempt = true }
+        if s.attempts == 5 && s.commits == 0 && s.left is .Start && s.right is .Start { exhausted = true }
+    }
+    assert competing && final_attempt && exhausted
+    for fault in [OtpFault.Overwrite, .Refund, .Stale, .Replay] {
+        let reason = match fault {
+            .Stale => "stale request",
+            .Replay => "double redemption",
+            _ => "attempt accounting",
+        }
+        let bad = verify.spec<OtpRace, Redemption, str>(OtpRace { fault })
+        verify.assert_all_break([
+            verify.breaks(reason, bad.try_explore(.{ name: "OTP race", deadlock: false }).verdict,
+                op: .Some("otp"), kind: .Some(.Custom(reason.clone()))),
+        ])
+    }
+}

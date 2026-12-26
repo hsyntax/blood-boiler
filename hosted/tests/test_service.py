@@ -369,6 +369,10 @@ class LambdaFixture(Runtime):
         challenge = self.call(key, "login start", email=email)["challenge"]
         return dict(challenge=challenge, code=self.mail[fingerprint(key)])
 
+    def challenge_row(self, ticket):
+        return self.db.get_item(TableName=self.table, ConsistentRead=True,
+                                Key={"id": {"S": "otp/" + ticket["challenge"]}}).get("Item")
+
     def login(self, key, email="user@example.org"):
         result = self.call(key, "login finish", **self.start(key, email))
         self.assertEqual(result["key"], fingerprint(key))
@@ -411,9 +415,28 @@ class Integration(LambdaFixture):
         with self.assertRaises(Denied):
             self.call(key, "login finish", **ticket)
         ticket = self.start(key)
+        self.assertEqual(self.challenge_row(ticket)["key"]["S"], fingerprint(key))
         self.call(key, "login finish", **ticket)
+        # A registered key cannot call login finish again, even if the OTP survived.
+        self.assertIsNone(self.challenge_row(ticket))
         with self.assertRaises(Denied):
             self.call(key, "login finish", **ticket)
+
+    def test_pending_challenge_cannot_rebind_a_key_after_a_lost_reply(self):
+        key = public()
+        first = self.start(key)
+        pending = self.start(key, "second@example.org")
+        self.call(key, "login finish", **first)  # Discard the successful reply.
+        self.assertIsNone(self.challenge_row(first))
+        self.assertIsNotNone(self.challenge_row(pending))
+        identity = self.call(key, "whoami")
+        self.assertEqual(identity["role"], "owner")
+        for ticket in [first, pending]:
+            with self.assertRaises(Denied):
+                self.call(key, "login finish", **ticket)
+            self.assertEqual(self.call(key, "whoami"), identity)
+        self.assertEqual(self.login(public())["account"], identity["account"])
+        self.assertNotEqual(self.login(public(), "second@example.org")["account"], identity["account"])
 
     def test_signup_race_and_privileges(self):
         a, b = public(), public()

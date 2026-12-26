@@ -1,0 +1,109 @@
+namespace gateway;
+
+// Each observation may independently change. Assume OpenSSH supplied the
+// actual connection addresses and the local daemon reports authentic data.
+// We check the evidence available to the bridge at enrollment. We cannot
+// observe a change and reversal between samples or revoke existing keys.
+@derive(Eq, Hash)
+priv struct PeerLookup {
+    priv enabled: bool,
+    priv first: str = "",
+    priv who: str = "",
+    priv last: str = "",
+    priv result: Option<str> = .None,
+    priv still_enabled: bool = false,
+}
+
+@derive(Copy)
+priv enum PeerFault { None, CachePolicy, CacheStatus, SkipInitial, IgnoreWho }
+
+@derive(Copy)
+priv struct PeerTrust { priv fault: PeerFault = .None }
+
+priv fn sample_policy(enabled: bool) -> TrustedTailnet {
+    TrustedTailnet { tailnet: "ts-test", users: if enabled { ["42", "43"] } else { [] } }
+}
+
+priv fn peer_sample(observation: str, base: str) -> str {
+    match observation {
+        "Alice" => base.clone(),
+        "Bob" => base.replace("42", "43").replace("nodekey:a", "nodekey:b"),
+        "rekeyed" => base.replace("nodekey:a", "nodekey:c"),
+        "unlisted" => base.replace("42", "44"),
+        "stopped" => base.replace("Running", "Stopped"),
+        "other tailnet" => base.replace("ts-test", "ts-other"),
+        _ => "{}",
+    }
+}
+
+impl verify.Named<str> for PeerTrust {
+    fn action_name(_m: Self, action: str) -> str { action.clone() }
+}
+
+impl verify.Model<PeerLookup, str> for PeerTrust {
+    fn init(_m: Self, mut out: Vec<PeerLookup>) {
+        for enabled in [false, true] { out.push(PeerLookup { enabled }) }
+    }
+    fn actions(_m: Self, s: PeerLookup, mut out: Vec<str>) {
+        if s.result.is_some() { return }
+        if !s.last.is_empty() {
+            out.push("allow")
+            out.push("deny")
+            return
+        }
+        for name in ["Alice", "Bob", "rekeyed", "unlisted", "malformed"] { out.push(name.clone()) }
+        if s.first.is_empty() || !s.who.is_empty() {
+            out.push("stopped")
+            out.push("other tailnet")
+        }
+    }
+    fn step(m: Self, s: PeerLookup, action: str) -> Option<PeerLookup> {
+        let n = s.clone()
+        if s.first.is_empty() { n.first = action.clone() }
+        else if s.who.is_empty() { n.who = action.clone() }
+        else if s.last.is_empty() { n.last = action.clone() }
+        else {
+            n.still_enabled = action == "allow"
+            let first = if m.fault is .SkipInitial { s.last } else { s.first }
+            let last = if m.fault is .CacheStatus { s.first } else { s.last }
+            let who = if m.fault is .IgnoreWho { s.first } else { s.who }
+            let enabled = if m.fault is .CachePolicy { s.enabled } else { n.still_enabled }
+            let result = confirmed_peer("100.64.0.1", "100.64.0.2", sample_policy(s.enabled),
+                peer_sample(first, PEER_STATUS), peer_sample(who, PEER_WHO),
+                peer_sample(last, PEER_STATUS), sample_policy(enabled)) ?? ""
+            n.result = .Some(result)
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: PeerLookup, mut broken: Vec<verify.FailureId>) {
+        let .Some(peer) = s.result else { return }
+        if peer.is_empty() { return }
+        let expected = match s.who {
+            "Alice" | "rekeyed" => "ts-test/42",
+            "Bob" => "ts-test/43",
+            _ => "",
+        }
+        if !s.enabled || !s.still_enabled || s.first != s.who || s.last != s.who || peer != expected {
+            broken.push(verify.FailureId.invariant("tailnet", .Custom("inconsistent identity")))
+        }
+    }
+}
+
+test "email-free enrollment requires consistent policy, daemon and direct peer observations" {
+    let spec = verify.spec<PeerTrust, PeerLookup, str>(PeerTrust {})
+    let graph = spec.explore(.{ name: "tailnet identity", deadlock: false })
+    let grants = 0u64
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { continue }
+        if s.result is .Some(peer) && !peer.is_empty() { grants += 1 }
+    }
+    // Alice, Bob and Alice with a stable replacement node key.
+    assert grants == 3
+    for fault in [PeerFault.CachePolicy, .CacheStatus, .SkipInitial, .IgnoreWho] {
+        let bad = verify.spec<PeerTrust, PeerLookup, str>(PeerTrust { fault })
+        verify.assert_all_break([
+            verify.breaks("stale peer lookup", bad.try_explore(.{ name: "tailnet identity", deadlock: false }).verdict,
+                op: .Some("tailnet"), kind: .Some(.Custom("inconsistent identity"))),
+        ])
+    }
+}
