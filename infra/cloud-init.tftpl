@@ -31,6 +31,7 @@ write_files:
       [Unit]
       Description=Checkpoint Blood caches to S3
       After=blood-worker.service
+      RequiresMountsFor=/srv/blood /home/builder/.cache
       ConditionPathIsMountPoint=/srv/blood
       [Service]
       Type=oneshot
@@ -58,7 +59,7 @@ write_files:
       After=network-online.target tailscaled.service
       Wants=network-online.target
       Requires=blood-tailnet.service
-      RequiresMountsFor=/srv/blood
+      RequiresMountsFor=/srv/blood /home/builder/.cache
       ConditionPathIsMountPoint=/srv/blood
 
       [Service]
@@ -100,18 +101,36 @@ runcmd:
     set -eu
     systemctl is-active --quiet blood-lifetime.timer
     export DEBIAN_FRONTEND=noninteractive AWS_REGION=${region}
-    cd /root
     # Only the single EC2 instance-store disk on supported C8id sizes is eligible.
     disk=$(lsblk -dnpo NAME,MODEL | awk '$2=="Amazon" && $3=="EC2" && $4=="NVMe" && $5=="Instance" && $6=="Storage" {print $1}')
     test -b "$disk"
     mkfs.ext4 -q -m 0 "$disk"
-    mkdir -p /srv/blood
-    echo "UUID=$(blkid -s UUID -o value "$disk") /srv/blood ext4 defaults,nosuid,nodev 0 2" >> /etc/fstab
+    # Keep privileged caches and installers outside the builder-writable tree.
+    mkdir -p /srv/boiler
+    echo "UUID=$(blkid -s UUID -o value "$disk") /srv/boiler ext4 defaults,nosuid,nodev 0 2" >> /etc/fstab
+    mount /srv/boiler
+    mountpoint -q /srv/boiler
+    bind_nvme() {
+      mkdir -p "$2"
+      cp -a "$2" "/srv/boiler/$1"
+      echo "/srv/boiler/$1 $2 none bind,x-systemd.requires-mounts-for=/srv/boiler 0 0" >> /etc/fstab
+      mount "$2"
+      mountpoint -q "$2"
+    }
+    bind_nvme worker /srv/blood
+    bind_nvme user-cache /home/builder/.cache
+    bind_nvme root-cache /root/.cache
+    bind_nvme system-cache /var/cache
+    bind_nvme apt-lists /var/lib/apt/lists
     systemctl daemon-reload
-    mount /srv/blood
-    mountpoint -q /srv/blood
-    chown builder:builder /srv/blood
-    chmod 0700 /srv/blood
+    chown builder:builder /srv/blood /home/builder/.cache
+    chmod 0700 /srv/blood /home/builder/.cache /root/.cache
+
+    # Never precreate /srv/blood/cache. Its absence triggers S3 restore.
+    install -d -m 0700 -o builder -g builder /srv/blood/tmp
+    work=$(mktemp -d /srv/boiler/install.XXXXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    cd "$work"
 
     curl -fsSL --retry 4 https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o tailscale.gpg
     echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
@@ -125,6 +144,7 @@ runcmd:
     echo '5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4  /usr/local/bin/rustup-init' | sha256sum -c -
     chmod 0755 /usr/local/bin/rustup-init
     install -d -m 0700 -o builder -g builder /srv/blood/cargo /srv/blood/rustup
+    ln -s /srv/blood/cargo /home/builder/.cargo
     ln -s /srv/blood/rustup /home/builder/.rustup
     (cd /srv/blood && runuser -u builder -- env CARGO_HOME=/srv/blood/cargo /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain none --profile minimal)
     # Cache registry archives and sparse metadata, never the entire Cargo home.
@@ -132,7 +152,8 @@ runcmd:
     if curl -fsSL --retry 4 https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz -o sccache.tar.gz; then
       echo '14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  sccache.tar.gz' | sha256sum -c -
       tar -xzf sccache.tar.gz --strip-components=1 sccache-v0.23.0-x86_64-unknown-linux-musl/sccache
-      install -m 0755 sccache /srv/blood/cargo/bin/sccache
+      install -m 0755 sccache /usr/local/bin/sccache
+      ln -s /usr/local/bin/sccache /srv/blood/cargo/bin/sccache
       ln -s /usr/local/bin/boiler-sccache /srv/blood/cargo/bin/boiler-sccache
     else
       echo 'sccache download unavailable, using Cargo without compiler caching' >&2
@@ -158,10 +179,11 @@ runcmd:
     install -m 0755 cache /usr/local/bin/blood-cache
     mkdir -p /opt/blood
     tar --zstd --no-same-owner -xf toolchain.tar.zst -C /opt/blood
-    runuser -u builder -- /opt/blood/bin/blood --version
+    (cd /srv/blood && runuser -u builder -- /opt/blood/bin/blood --version)
     ln -s /opt/blood/bin/blood /usr/local/bin/blood
     echo "BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)" > /etc/blood-worker.env
     echo "BLOOD_CACHE_SCOPE=$${scope%% *}" >> /etc/blood-worker.env
+    echo "TMPDIR=/srv/blood/tmp" >> /etc/blood-worker.env
     systemctl daemon-reload
     loginctl enable-linger builder
     systemctl start "user@$(id -u builder).service"

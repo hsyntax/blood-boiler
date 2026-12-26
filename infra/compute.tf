@@ -61,7 +61,7 @@ resource "aws_launch_template" "worker" {
       encrypted             = true
       delete_on_termination = true
       volume_type           = "gp3"
-      volume_size           = 20
+      volume_size           = 8
     }
   }
   metadata_options {

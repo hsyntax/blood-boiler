@@ -155,7 +155,9 @@ Verify the independent shutdown timer with `systemctl list-timers blood-lifetime
 
 Use `ami_id` to pin a Canonical Ubuntu 24.04 amd64 image. The default selects the latest matching AMI at deployment. Even with a pin, newer packages at boot can change the [snapshot cache key](../docs/worker.md#s3-snapshots). Avoid in-place upgrades because the worker computes the key only during provisioning.
 
-Startup formats exactly one Amazon EC2 NVMe Instance Storage disk and fails if it is missing or ambiguous. Stopping the worker erases that disk, and termination also deletes the encrypted 20 GiB root volume. Cache objects expire after 30 days. Bootstrap artifacts and ECR images remain billable between builds. Logs expire after seven days.
+Startup formats exactly one Amazon EC2 NVMe Instance Storage disk and fails if it is missing or ambiguous. The [worker storage layout](../docs/worker.md#concurrency-and-storage) keeps installed commands on the encrypted 8 GiB gp3 root volume and places caches, build data and installation downloads on NVMe. Stopping the worker erases NVMe, and termination also deletes the root volume. Cache objects expire after 30 days. Bootstrap artifacts and ECR images remain billable between builds. Logs expire after seven days.
+
+To check a new worker, run `df -h / /opt/blood /srv/blood ~/.cache /var/cache /var/lib/apt/lists` as `builder`. The first two paths should use the root filesystem. The last four should share the instance-store device. The launch template applies to new workers only.
 
 Before destroying the stack, stop issuing builds, let the controller drain the worker and verify in EC2 that there are no live instances tagged `Project=<name>` and `Role=worker`. Terraform cannot terminate workers launched by Lambda. Detach client policies first. The bucket and ECR repository deliberately refuse deletion while nonempty. When decommissioning, remove the disposable `cache/` prefix in the stack bucket and the stack's controller images after confirming no consumers remain. Terraform manages the bootstrap objects and removes them during destroy. Remove any dedicated tailnet policy entries separately.
 

@@ -38,6 +38,36 @@ run "single_builder" {
   command = apply
   assert {
     condition = (
+      one(aws_launch_template.worker.block_device_mappings).device_name == data.aws_ami.ubuntu.root_device_name &&
+      one(aws_launch_template.worker.block_device_mappings).ebs[0].volume_size == 8 &&
+      one(aws_launch_template.worker.block_device_mappings).ebs[0].volume_type == "gp3" &&
+      tobool(one(aws_launch_template.worker.block_device_mappings).ebs[0].encrypted) &&
+      tobool(one(aws_launch_template.worker.block_device_mappings).ebs[0].delete_on_termination)
+    )
+    error_message = "The worker must boot from an encrypted, disposable 8 GiB gp3 volume."
+  }
+  assert {
+    condition = (
+      alltrue([for command in [
+        "mountpoint -q /srv/boiler",
+        "bind_nvme worker /srv/blood",
+        "bind_nvme user-cache /home/builder/.cache",
+        "bind_nvme root-cache /root/.cache",
+        "bind_nvme system-cache /var/cache",
+        "bind_nvme apt-lists /var/lib/apt/lists",
+        "work=$(mktemp -d /srv/boiler/install.XXXXXXXX)",
+        "cd \"$work\""
+      ] : strcontains(split("apt-get", yamldecode(local.bootstrap).runcmd[0])[0], command)]) &&
+      strcontains(local.bootstrap, "TMPDIR=/srv/blood/tmp") &&
+      strcontains(local.bootstrap, "ln -s /srv/blood/cargo /home/builder/.cargo") &&
+      strcontains(local.bootstrap, "install -m 0755 sccache /usr/local/bin/sccache") &&
+      strcontains(local.bootstrap, "-xf toolchain.tar.zst -C /opt/blood") &&
+      !strcontains(local.bootstrap, "cd /root")
+    )
+    error_message = "Mount caches and stage downloads on NVMe before provisioning, keeping installed tools on the root disk."
+  }
+  assert {
+    condition = (
       aws_subnet.builder.availability_zone == "us-east-1b" &&
       aws_lambda_function.controller.reserved_concurrent_executions == 1 &&
       aws_lambda_function.controller.environment[0].variables["BLOOD_IDLE_SECONDS"] == "600" &&
