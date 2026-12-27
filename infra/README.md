@@ -157,7 +157,9 @@ Use `ami_id` to pin a Canonical Ubuntu 24.04 amd64 image. The default selects th
 
 On first boot, cloud-init refreshes APT and installs the build tools and available upgrades in one transaction. APT can add dependencies but cannot remove installed packages. Cloud-init then computes the [snapshot cache key](../docs/worker.md#s3-snapshots). Even a pinned AMI can receive new packages. If Ubuntu creates `/run/reboot-required`, cloud-init reboots the instance once before joining the tailnet or accepting jobs. The NVMe data survives the reboot. The worker checks the shutdown timer and calculates its memory limit on the final boot.
 
-To investigate a slow start, check `/var/log/apt/history.log` and `/var/log/cloud-init-output.log`. Avoid upgrading an active worker because the cache key only reflects the packages installed at provisioning.
+Workers sharing a deployment bucket use the same [APT rollout ID](https://manpages.ubuntu.com/manpages/noble/man5/apt_preferences.5.html). Ubuntu can still pause a rollout, but replacing a worker alone won't change which phased updates it receives. Periodic APT updates are disabled on the worker so packages stay consistent with the cache key. New updates apply on the next worker launch.
+
+To investigate a slow start, check `/var/log/apt/history.log` and `/var/log/cloud-init-output.log`.
 
 Startup formats exactly one Amazon EC2 NVMe Instance Storage disk and fails if it is missing or ambiguous. The [worker storage layout](../docs/worker.md#concurrency-and-storage) keeps installed commands on the encrypted 8 GiB gp3 root volume and places caches, build data and installation downloads on NVMe. Stopping the worker erases NVMe, and termination also deletes the root volume. Cache objects expire after 30 days. Bootstrap artifacts and ECR images remain billable between builds. Logs expire after seven days.
 

@@ -150,15 +150,24 @@ run "single_builder" {
   }
   assert {
     condition = (
+      one([for f in yamldecode(local.bootstrap).write_files : (
+        strcontains(f.content, "APT::Machine-ID \"${uuidv5("dns", aws_s3_bucket.builder.id)}\";") &&
+        strcontains(f.content, "APT::Periodic::Enable \"0\";")
+      ) if f.path == "/etc/apt/apt.conf.d/99blood-boiler"]) &&
+      strcontains(split("dpkg-query -W", yamldecode(local.bootstrap).runcmd[0])[0], "--with-new-pkgs upgrade dbus-user-session tailscale")
+    )
+    error_message = "Apply upgrades before fingerprinting, with consistent phasing and no scheduled package changes."
+  }
+  assert {
+    condition = (
       yamldecode(local.bootstrap).power_state.mode == "reboot" &&
       yamldecode(local.bootstrap).power_state.condition == ["test", "-f", "/run/blood-reboot"] &&
-      strcontains(split("dpkg-query -W", yamldecode(local.bootstrap).runcmd[0])[0], "--with-new-pkgs upgrade dbus-user-session tailscale") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "systemctl enable blood-worker.service blood-checkpoint.timer") &&
       can(regex("(?s)if .* /run/reboot-required .*then.*touch /run/blood-reboot.*else.*systemctl start blood-worker.service", yamldecode(local.bootstrap).runcmd[0])) &&
       !strcontains(yamldecode(local.bootstrap).runcmd[0], "--now") &&
       one([for f in yamldecode(local.bootstrap).write_files : strcontains(f.content, "ExecStartPre=/usr/local/bin/blood-profile") if f.path == "/etc/systemd/system/blood-worker.service"])
     )
-    error_message = "Upgrade before fingerprinting and only start the worker on the final boot."
+    error_message = "Only start the worker on the final boot."
   }
   assert {
     condition = (

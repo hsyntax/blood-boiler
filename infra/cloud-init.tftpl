@@ -32,6 +32,12 @@ write_files:
     permissions: '0755'
     content: |
       ${indent(6, launcher)}
+  - path: /etc/apt/apt.conf.d/99blood-boiler
+    content: |
+      // Keep phased updates consistent across this deployment. Install
+      // updates at provisioning only, before the build cache is keyed.
+      APT::Machine-ID "${uuidv5("dns", bucket)}";
+      APT::Periodic::Enable "0";
   - path: /etc/systemd/system/blood-checkpoint.timer
     content: |
       [Unit]
