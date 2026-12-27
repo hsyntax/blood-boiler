@@ -86,28 +86,29 @@ priv fn checksum(path: str) -> str needs { std.sys.Process } fails { std.sys.IoE
     sum
 }
 
-priv fn pack(base: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let names = select_files(base, scratch, std.sys.Clock.wall().ns - MAX_AGE_NS, MAX_BYTES)?
+priv fn pack(base: str, scratch: str, part: Snapshot) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let names = select_files(base, scratch, std.sys.Clock.wall().ns - MAX_AGE_NS, part)?
     if names.is_empty() { return "" }
     std.sys.write_text("$scratch/list", std.text.join(names, "\n"))?
     let _ = run(["env", "LC_ALL=C.UTF-8", "tar", "--zstd", "--create", "--hard-dereference", "--no-recursion", "--verbatim-files-from",
         "--file=$scratch/data", "--directory=$base", "--files-from=$scratch/list"])?
-    validate_archive(scratch)?
+    validate_archive(scratch, part.dir)?
     checksum("$scratch/data")?
 }
 
 /// GNU tar verbose numeric listings have five metadata columns, then the name.
-priv fn regular_member(line: str) -> bool {
+priv fn regular_member(line: str, dir: str) -> bool {
     if !line.starts_with("-") { return false }
     let pos = 0u64
     for _i in 0..5 {
         pos = line.find_from(" ", pos) ?? return false
         while pos < line.len() && line.byte(pos) == ' ' { pos += 1 }
     }
-    allowed(line[pos..line.len()])
+    let path = line[pos..line.len()]
+    path.starts_with("$dir/") && allowed(path)
 }
 
-priv fn validate_archive(scratch: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn validate_archive(scratch: str, dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let data = "$scratch/data"
     let listing = std.sys.argv_command(["env", "LC_ALL=C.UTF-8", "tar", "--list", "--verbose", "--numeric-owner", "--quoting-style=escape", "--zstd", "--file=$data"])
     listing.stdout = .File { path: "$scratch/members" }
@@ -116,14 +117,14 @@ priv fn validate_archive(scratch: str) needs { std.sys.Fs, std.sys.Process } fai
     let index = std.sys.Fs.read_text("$scratch/members") ?? fail std.sys.io(.Invalid, "cache index")
     if index.is_empty() { fail std.sys.io(.Invalid, "empty snapshot") }
     for line in index.lines() {
-        if !line.is_empty() && !regular_member(line) { fail std.sys.io(.Invalid, "unexpected cache member") }
+        if !line.is_empty() && !regular_member(line, dir) { fail std.sys.io(.Invalid, "unexpected cache member") }
     }
 }
 
-priv fn unpack(scratch: str, sum: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn unpack(scratch: str, sum: str, dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let data = "$scratch/data"
     if checksum(data)? != sum { fail std.sys.io(.Invalid, "cache checksum mismatch") }
-    validate_archive(scratch)?
+    validate_archive(scratch, dir)?
     std.sys.Fs.create_dir_mode("$scratch/stage", 448)?
     let _ = run(["env", "LC_ALL=C.UTF-8", "tar", "--extract", "--zstd", "--no-same-owner", "--no-same-permissions",
         "--keep-old-files", "--file=$data", "--directory=$scratch/stage"])?

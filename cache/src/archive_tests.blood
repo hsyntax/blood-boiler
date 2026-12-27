@@ -4,13 +4,13 @@ priv const HASH: str = "123456789abcdef0123456789abcdef0123456789abcdef012345678
 
 test "filter receipts and reject links, aliases and traversal before extraction" {
     let line = "-rw------- 0/0   1434 2026-01-03 00:00 "
-    assert regular_member("${line}objects/o$HASH.o")
-    assert regular_member("${line}objects/object_receipt/$HASH.k2g")
-    assert regular_member("${line}packages/$HASH/docs/hello world")
-    assert !regular_member("${line}packages/$HASH/../../data")
-    assert !regular_member("${line}packages/$HASH/../escape")
-    assert !regular_member("${line}objects/plan.key")
-    assert !regular_member("lrwx------ 0/0 0 2026-01-03 00:00 packages/$HASH/link -> /tmp")
+    assert regular_member("${line}objects/o$HASH.o", "objects")
+    assert regular_member("${line}objects/object_receipt/$HASH.k2g", "objects")
+    assert regular_member("${line}packages/$HASH/docs/hello world", "packages")
+    assert !regular_member("${line}packages/$HASH/../../data", "packages")
+    assert !regular_member("${line}packages/$HASH/../escape", "packages")
+    assert !regular_member("${line}objects/plan.key", "objects")
+    assert !regular_member("lrwx------ 0/0 0 2026-01-03 00:00 packages/$HASH/link -> /tmp", "packages")
     assert !allowed("packages/git/$HASH")
     assert !allowed("packages/.tag-$HASH.lock")
     assert !allowed("packages/.ws-none-short")
@@ -36,19 +36,26 @@ test "round trip only compiler output and sealed packages, reject wrong hash" {
             std.sys.write_text("$base/packages/$prefix$HASH", HASH)?
         }
         std.sys.write_text("$base/objects/plan.key", "private")?
-        let sum = pack(base, root)?
+        let sum = pack(base, root, snapshots("cache", HASH)[2])?
         assert digest(sum)
-        assert (try unpack(root, HASH)).is_err()
+        assert (try unpack(root, HASH, "objects")).is_err()
         assert !std.sys.Fs.exists("$root/stage")?
-        unpack(root, sum)?
+        assert (try unpack(root, sum, "packages")).is_err()
+        assert !std.sys.Fs.exists("$root/stage")?
+        unpack(root, sum, "objects")?
         assert std.sys.Fs.read_text("$root/stage/objects/o$HASH.o")? == "object"
         assert std.sys.Fs.read_text("$root/stage/objects/object_receipt/$HASH.k2r")? == "receipt"
+        assert !std.sys.Fs.exists("$root/stage/packages")?
+        assert !std.sys.Fs.exists("$root/stage/objects/plan.key")?
+        std.sys.Fs.remove_tree("$root/stage")?
+        let package_sum = pack(base, root, snapshots("cache", HASH)[0])?
+        unpack(root, package_sum, "packages")?
+        assert !std.sys.Fs.exists("$root/stage/objects")?
         assert std.sys.Fs.read_text("$root/stage/packages/$HASH/package.blood")? == "package"
         assert std.sys.Fs.read_text("$root/stage/packages/$HASH/café.txt")? == "ok"
         for prefix in [".git-", ".tag-", ".ws-", ".ws-none-"] {
             assert std.sys.Fs.read_text("$root/stage/packages/$prefix$HASH")? == HASH
         }
-        assert !std.sys.Fs.exists("$root/stage/objects/plan.key")?
     }
 }
 
@@ -70,11 +77,28 @@ test "restore only public crate archives and sparse index metadata" {
             std.sys.write_text("$base/$name", "data")?
         }
         std.sys.Fs.symlink("download.tmp", "$base/registry/cache/$id/secret.crate")?
-        let sum = pack(base, root)?
-        unpack(root, sum)?
+        let sum = pack(base, root, snapshots("cache", HASH)[1])?
+        unpack(root, sum, "registry")?
         for name in files {
             assert std.sys.Fs.exists("$root/stage/$name")? == (name == crate || name == index || name == config)
         }
         assert !std.sys.Fs.exists("$root/stage/registry/cache/$id/secret.crate")?
+    }
+}
+
+test "repacking a snapshot drops files older than seven days" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cache-age")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let base = "$root/cache"
+        let part = snapshots("cache", HASH)[2]
+        std.sys.Fs.make_dir_all("$base/objects")?
+        let _ = run(["touch", "-d", "6 days ago", "$base/objects/o$HASH.o"])?
+        let _ = run(["touch", "-d", "8 days ago", "$base/objects/c$HASH.o"])?
+        let sum = pack(base, root, part)?
+        unpack(root, sum, part.dir)?
+        assert std.sys.Fs.exists("$root/stage/objects/o$HASH.o")?
+        assert !std.sys.Fs.exists("$root/stage/objects/c$HASH.o")?
     }
 }

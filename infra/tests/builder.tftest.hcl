@@ -44,6 +44,14 @@ variables {
 run "single_builder" {
   command = apply
   assert {
+    condition = one([
+      for rule in aws_s3_bucket_lifecycle_configuration.builder.rule :
+      rule.status == "Enabled" && one(rule.filter).prefix == "cache/" && one(rule.expiration).days == 7
+      if rule.id == "expire-cache"
+    ])
+    error_message = "Expire all cache prefixes after seven days and keep deployment artifacts outside the rule."
+  }
+  assert {
     condition = (
       one(aws_launch_template.worker.block_device_mappings).device_name == data.aws_ami.ubuntu.root_device_name &&
       one(aws_launch_template.worker.block_device_mappings).ebs[0].volume_size == 8 &&

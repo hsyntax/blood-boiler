@@ -29,15 +29,16 @@ test "save publishes the S3 manifest only after a successful snapshot upload" {
         let t = std.r#test.TempDir.with_prefix("cache-s3")?
         defer std.r#test.TempDir.close_quiet(move t)
         let root = t.path()
-        let prefix = "cache/$HASH"
+        let prefix = "cache/objects/$HASH"
+        let part = Snapshot { dir: "objects", prefix: prefix.clone(), budget: GIB }
         std.sys.Fs.make_dir_all("$root/cache/objects")?
         std.sys.write_text("$root/cache/objects/o$HASH.o", "hello")?
         std.sys.Fs.make_dir_all("$root/scratch")?
-        assert (try save(prefix, root, "$root/scratch")).is_err()
-        assert !std.sys.Fs.exists("$root/restored")?
+        assert (try save(part, root, "$root/scratch")).is_err()
+        assert !std.sys.Fs.exists("$root/cache/.restored-objects")?
         assert aws.mock.Recorder.requests().len() == 2
-        save(prefix, root, "$root/scratch")?
-        let sum = std.sys.Fs.read_text("$root/restored")?
+        save(part, root, "$root/scratch")?
+        let sum = std.sys.Fs.read_text("$root/cache/.restored-objects")?
         let calls = aws.mock.Recorder.requests()
         assert calls.len() == 5
         assert calls[2].method == "GET" && calls[2].path == "/cache-test/$prefix/latest.json"

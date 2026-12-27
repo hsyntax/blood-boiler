@@ -68,13 +68,21 @@ Jobs share eligible non-incremental compilations through `cache/sccache/<scope>/
 
 The [S3 client](../cache/src/bucket.blood) uses blood-aws for manifest reads and writes, snapshot transfers and deletion. It uploads large snapshots in parts and downloads byte ranges pinned to the same object. Only a `NoSuchKey` response means the manifest is absent. Other read errors stop publication so a temporary outage cannot erase the previous generation.
 
-A systemd timer checks for dirty caches every ten minutes while the worker is idle. The final drain retries pending work. The [cache helper](../cache/src/main.blood) uploads a zstd-compressed GNU tar archive before publishing its SHA-256 digest in a manifest. Each prefix references up to two generations. On restore, the helper verifies the digest and checks that every member is a regular file with an allowed path before extracting to a private staging directory and renaming it into place. If the current generation is unusable it tries the previous one. A worker that starts cold after a failed restore cannot overwrite an existing snapshot.
+The [cache helper](../cache/src/main.blood) saves three independent snapshots. A dependency format version changes only when its on-disk layout becomes incompatible. Ubuntu upgrades and toolchain deployments can invalidate compiled objects while preserving both dependency snapshots.
 
-The local `restored` marker identifies a known usable generation. For an empty prefix the helper records the first confirmed upload before publishing the manifest. If the reply is lost, the next save can match that digest against the remote manifest. For later saves the helper keeps the old marker until publication succeeds, then replaces it atomically. A missing or unrelated marker still blocks replacement of an existing manifest.
+| S3 prefix | Contents | Uncompressed limit | Local marker under `cache/` |
+| --- | --- | ---: | --- |
+| `cache/blood-packages/v1/` | Sealed Blood packages and provenance receipts | 1 GiB | `.restored-packages` |
+| `cache/cargo-registry/v1/` | Public crates.io downloads and sparse index metadata | 1 GiB | `.restored-registry` |
+| `cache/objects/<scope>/` | Blood objects and compiler receipts | 2 GiB | `.restored-objects` |
 
-The snapshot prefix fingerprints the platform, AMI, installed packages, clang, linker, sccache (when installed), toolchain bundle and cache helper. Each snapshot selects up to 4 GiB and 65,536 files, keeping packages whole and skipping entries older than 30 days. S3 lifecycle rules expire cache objects after 30 days and abort incomplete uploads after one day.
+The object scope fingerprints the platform, AMI, installed packages, clang, linker, sccache (when installed), toolchain bundle and cache helper. Each snapshot selects up to 65,536 files, keeping packages whole and skipping entries older than seven days. S3 expires objects under `cache/` after seven days and aborts incomplete uploads after one day. The first deployment starts with empty prefixes. Old combined snapshots expire automatically.
 
-Snapshots include Blood caches, public crates.io `.crate` downloads and sparse index metadata. They exclude extracted crates, Cargo credentials, private registries, Git mirrors, toolchains, project mirrors, workspace databases and targets, job logs and final executables. Git dependencies can be reused during the worker lifetime. Cargo may still contact crates.io for index updates or missing entries.
+A systemd timer checks for dirty caches every ten minutes while the worker is idle. The final drain retries pending work. Each prefix has its own `latest.json` manifest pointing to up to two generations of SHA-256-addressed, zstd-compressed tar archives. Before the first heartbeat, the helper verifies each digest and checks that every archive member is a regular file with an allowed path in that snapshot's directory. It falls back to the previous generation on failure. After attempting all three restores it installs the successful ones together. Logs report compressed bytes and elapsed time per snapshot.
+
+Each marker identifies the last verified generation for its prefix. For an empty prefix the helper records the first confirmed upload before publishing the manifest. If the reply is lost, the next save can match that digest against the remote manifest. For later saves the helper keeps the old marker until publication succeeds, then replaces it atomically. A failed restore prevents overwriting that prefix's existing manifest. Other prefixes can still restore and publish independently.
+
+Snapshots exclude extracted crates, Cargo credentials, private registries, Git mirrors, toolchains, project mirrors, workspace databases and targets, job logs and final executables. Locked Blood dependencies can reuse sealed sources and receipts across workers. Cargo may still contact crates.io for index updates or missing entries.
 
 **Treat the bucket as sensitive.** Cached packages contain dependency source and compiled objects can embed application data. Digest checks detect corruption but cannot authenticate writers. Restrict publication to trusted writers.
 
