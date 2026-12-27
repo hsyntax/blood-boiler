@@ -182,12 +182,10 @@ runcmd:
     echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
     install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
     echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
-    worker_apt() {
-      apt-get -y -o Acquire::Retries=4 -o DPkg::Lock::Timeout=60 -o DPkg::Options::=--force-confold "$@"
-    }
-    worker_apt --error-on=any update
-    worker_apt --with-new-pkgs upgrade
-    worker_apt --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip \
+    apt-get -o Acquire::Retries=4 --error-on=any update
+    # Noble's APT installs named packages alongside upgrades in one transaction.
+    apt-get -y -o Acquire::Retries=4 -o DPkg::Lock::Timeout=60 -o DPkg::Options::=--force-confold \
+      --no-remove --no-install-recommends --with-new-pkgs upgrade dbus-user-session tailscale rsync tar zstd unzip \
       clang lld build-essential git openssl pkg-config libssl-dev btop jq ripgrep
     # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
     curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init

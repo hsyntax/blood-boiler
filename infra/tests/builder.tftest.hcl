@@ -152,7 +152,7 @@ run "single_builder" {
     condition = (
       yamldecode(local.bootstrap).power_state.mode == "reboot" &&
       yamldecode(local.bootstrap).power_state.condition == ["test", "-f", "/run/blood-reboot"] &&
-      strcontains(split("dpkg-query -W", yamldecode(local.bootstrap).runcmd[0])[0], "worker_apt --with-new-pkgs upgrade") &&
+      strcontains(split("dpkg-query -W", yamldecode(local.bootstrap).runcmd[0])[0], "--with-new-pkgs upgrade dbus-user-session tailscale") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "systemctl enable blood-worker.service blood-checkpoint.timer") &&
       can(regex("(?s)if .* /run/reboot-required .*then.*touch /run/blood-reboot.*else.*systemctl start blood-worker.service", yamldecode(local.bootstrap).runcmd[0])) &&
       !strcontains(yamldecode(local.bootstrap).runcmd[0], "--now") &&
