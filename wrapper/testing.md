@@ -23,7 +23,7 @@ After [packaging](../packaging/README.md#build-and-deploy), run [`./wrapper/benc
 
 Compare cold and unchanged release builds, then rebuild after removing the worker’s `target/` directory. The benchmark requires local cache hits with no new S3 compiler cache reads. It then starts a fresh worker and checks for restored crate archives, a compiler cache hit and a working binary.
 
-For a separate isolation test, run [`./worker/test-sccache.sh`](../worker/test-sccache.sh) on Ubuntu 24.04 with a systemd user manager, rustup and sccache 0.23.0. It blocks a real rustc process, checks its job scope, compiles a second crate and cancels the first job. It also checks cache reuse and uncached compilation after the daemon dies.
+For a separate isolation test, run [`./worker/test-sccache.sh`](../worker/test-sccache.sh) on Ubuntu 24.04 with a systemd user manager, rustup and sccache 0.23.0. It blocks a real rustc process, checks its job scope, compiles a second crate and cancels the first job. The second crate embeds 12 MiB of random data so a cache hit verifies that large entries survive the socket transfer. The test also checks uncached compilation after the daemon dies.
 
 Build times include sync and artifact transfer. The benchmark times snapshots separately and excludes EC2 startup and S3 latency.
 

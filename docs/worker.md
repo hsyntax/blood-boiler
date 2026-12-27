@@ -50,19 +50,23 @@ Each command runs in a systemd scope for at most the remaining worker lifetime. 
 
 | Instance type | Concurrent slots | Shared vCPU limit | Memory limit per slot |
 | --- | ---: | ---: | ---: |
-| `c8id.4xlarge` (default) | 4 | 15 | (Linux `MemTotal` − 1.5 GiB) ÷ 4, rounded down to MiB |
+| `c8id.4xlarge` (default) | 4 | 15 | (Linux `MemTotal` − 2.5 GiB) ÷ 4, rounded down to MiB |
 | `c8id.8xlarge` | 4 | 28 | 14 GiB |
 | `c8id.16xlarge` | 8 | 56 | 14 GiB |
 
-The worker rejects builds if the profile in `/srv/boiler/worker/use-systemd` is missing or inconsistent with the host's online CPUs, memory or `boiler.slice` quota. Replace older workers whose profile contains only the slot count.
+The default worker reserves 1.5 GiB for the host and 1 GiB for sccache. The worker rejects builds if the profile in `/srv/boiler/worker/use-systemd` is missing or inconsistent with the host's online CPUs, memory or `boiler.slice` quota. Replace older workers whose profile contains only the slot count.
 
 On the default worker, two CPU-bound builds can each use seven vCPUs. Four equally busy builds can each use about 3.75 vCPUs. When a build blocks or finishes, the others can use spare CPU time up to their individual limits. Each slot keeps its own hard memory limit.
 
 ## Rust compilation cache
 
-Cargo build, check and test share [one sccache server](../worker/sccache.sh) per worker. The server checks a 20 GiB cache on local NVMe before S3. A hit in S3 fills the local cache. New entries go to both stores. This helps when a workspace has a cold or cleaned `target/` directory. Cargo can skip compilation entirely if its own outputs are current.
+Cargo build, check and test share [one sccache server](../worker/sccache.sh) per worker. The server checks a 20 GiB cache on local NVMe before S3. A hit in S3 fills the local cache. The server writes new entries to disk and uploads them to S3 in the background. A shutdown can interrupt pending uploads, so the next worker may need to rebuild those crates. This helps when a workspace has a cold or cleaned `target/` directory. Cargo can skip compilation entirely if its own outputs are current.
 
-The optional `blood-sccache.service` runs as `builder` with a one-vCPU quota and a 512 MiB memory limit. Clients connect over a private Unix socket. [Client-side mode](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Architecture.md#client-side-mode-sccache_client_side) keeps rustc in each job's systemd scope, so cancelling a job leaves the service and other jobs running. If the download fails or the socket is missing at launch, Cargo runs without sccache. Clippy and clean bypass it. `BOILER_CACHE_STATS=1` reports totals since the service started, including concurrent jobs.
+The optional `blood-sccache.service` runs as `builder` with a one-vCPU quota and a 1 GiB memory limit. Clients connect over a private Unix socket with a 64 MiB message limit. Larger compressed entries can go uncached without a warning.
+
+[Client-side mode](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Architecture.md#client-side-mode-sccache_client_side) keeps rustc in each job's systemd scope, so cancelling a job leaves the service and other jobs running. With Cargo’s pipe-based jobserver, each sccache client can start its own pool of compiler threads. The job’s CPU and memory limits still apply, but large release builds may see more contention.
+
+If the download fails or the socket is missing at launch, Cargo runs without sccache. A daemon crash during the initial connection handshake can fail a compile. Retry the build after systemd restarts the daemon. Clippy and clean bypass sccache. `BOILER_CACHE_STATS=1` reports totals since the service started, including concurrent jobs.
 
 Eligible non-incremental compilations persist under `cache/sccache/<scope>/` in the deployment bucket using the instance role. The scope fingerprints installed packages, clang, the linker and sccache. These objects stay outside the snapshot budget and incur S3 request and storage charges. Incremental state and linked executables stay on NVMe.
 

@@ -38,7 +38,10 @@ priv fn installed_root(root: str) -> bool needs { std.sys.Fs } fails { std.sys.I
     root == WORKER_ROOT || std.sys.Fs.resolve(root)? == WORKER_ROOT
 }
 
-/// Match cloud-init's 1.5 GiB reserve and whole-MiB rounding.
+// Match cloud-init. Keep 1.5 GiB for the host plus the 1 GiB sccache limit.
+priv const RESERVED_MIB: u64 = 2560
+
+/// Round each slot down to whole MiB.
 priv fn build_limits(root: str) -> BuildLimits needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let path = "$root/use-systemd"
     let deployed = installed_root(root)?
@@ -48,14 +51,14 @@ priv fn build_limits(root: str) -> BuildLimits needs { std.sys.Env, std.sys.Fs }
     let proc = if deployed { "/proc" } else { std.sys.Env.var("BLOOD_BOILER_PROC") ?? "/proc" }
     let cpus = online_cpus(proc)?
     let total = host_memory_mib(proc)?
-    if total <= 1536 { fail std.sys.io(.Invalid, "$proc/meminfo") }
+    if total <= RESERVED_MIB { fail std.sys.io(.Invalid, "$proc/meminfo") }
     let limits = match cpus {
-        16 => BuildLimits { mode: .Shared, slots: 4, pool: 15, memory_mib: (total - 1536) / 4 },
+        16 => BuildLimits { mode: .Shared, slots: 4, pool: 15, memory_mib: (total - RESERVED_MIB) / 4 },
         32 => BuildLimits { mode: .Shared, slots: 4, pool: 28 },
         64 => BuildLimits { mode: .Shared, slots: 8, pool: 56 },
         _ => fail std.sys.io(.Invalid, "unsupported worker CPU count $cpus"),
     }
-    if limits.memory_mib == 0 || limits.memory_mib > 14336 || limits.slots * limits.memory_mib > total - 1536 {
+    if limits.memory_mib == 0 || limits.memory_mib > 14336 || limits.slots * limits.memory_mib > total - RESERVED_MIB {
         fail std.sys.io(.Invalid, "worker memory budget")
     }
     let expected = "${limits.slots} ${limits.pool} ${limits.memory_mib}"

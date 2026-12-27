@@ -39,7 +39,7 @@ trap cleanup EXIT
 export BLOOD_BOILER_PROC="$root/proc"
 mkdir -p "$BLOOD_BOILER_PROC"
 for n in {0..15}; do echo "cpu$n 0 0 0 0"; done > "$BLOOD_BOILER_PROC/stat"
-echo "MemTotal: $(( (7488 * 4 + 1536) * 1024 )) kB" > "$BLOOD_BOILER_PROC/meminfo"
+echo "MemTotal: $(( (7488 * 4 + 2560) * 1024 )) kB" > "$BLOOD_BOILER_PROC/meminfo"
 echo '4 15 7488' > "$root/use-systemd"
 
 # A marker and an implicitly created slice alone cannot enforce the budget.

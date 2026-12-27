@@ -161,7 +161,7 @@ run "single_builder" {
         strcontains(f.content, "ConditionPathIsMountPoint=/srv/boiler") &&
         strcontains(f.content, "WorkingDirectory=/srv/boiler/worker") &&
         strcontains(f.content, "ExecStart=/usr/local/bin/boiler-sccache serve") &&
-        strcontains(f.content, "CPUQuota=100%") && strcontains(f.content, "MemoryMax=512M")
+        strcontains(f.content, "CPUQuota=100%") && strcontains(f.content, "MemoryMax=1G")
       ) if f.path == "/etc/systemd/system/blood-sccache.service"]) &&
       one([for f in yamldecode(local.bootstrap).write_files :
         strcontains(f.content, "Wants=network-online.target blood-sccache.service")
@@ -170,7 +170,8 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "ln -s /srv/boiler/worker/sccache.sock /srv/boiler/worker/cargo/bin/sccache.sock") &&
       one([for f in yamldecode(local.bootstrap).write_files : (
         strcontains(f.content, "SCCACHE_S3_KEY_PREFIX=") && strcontains(f.content, "SCCACHE_MULTILEVEL_CHAIN=disk,s3") &&
-        strcontains(f.content, "SCCACHE_CACHE_SIZE=20G") && strcontains(f.content, "SCCACHE_CLIENT_SIDE=1") &&
+        strcontains(f.content, "SCCACHE_CACHE_SIZE=20G") && strcontains(f.content, "SCCACHE_MAX_FRAME_LENGTH=67108864") &&
+        strcontains(f.content, "SCCACHE_CLIENT_SIDE=1") &&
         !strcontains(f.content, "--stop-server")
       ) if f.path == "/usr/local/bin/boiler-sccache"])
     )
@@ -228,12 +229,12 @@ run "single_builder" {
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=1500%" &&
       one([for f in yamldecode(local.bootstrap).write_files : (
         strcontains(f.content, "MemTotal:") &&
-        strcontains(f.content, "int(($2 / 1024 - 1536) / 4)") &&
+        strcontains(f.content, "int(($2 / 1024 - 2560) / 4)") &&
         strcontains(f.content, "test \"$memory_mib\" -gt 0") &&
         strcontains(f.content, "echo \"4 15 $memory_mib\" > use-systemd.tmp")
       ) if f.path == "/usr/local/bin/blood-profile"])
     )
-    error_message = "The default worker must share 15 vCPUs across four slots and reserve 1.5 GiB of usable memory."
+    error_message = "The default worker must share 15 vCPUs across four slots and reserve 2.5 GiB for the host and sccache."
   }
   assert {
     condition = (

@@ -80,7 +80,7 @@ write_files:
       systemctl is-active --quiet blood-lifetime.timer
 %{ if profile.memory_mib == null }
       # A newly booted kernel can expose a different MemTotal.
-      memory_mib=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int(($2 / 1024 - 1536) / ${profile.slots})}' /proc/meminfo)
+      memory_mib=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int(($2 / 1024 - 2560) / ${profile.slots})}' /proc/meminfo)
       test "$memory_mib" -gt 0
 %{ else }
       memory_mib=${profile.memory_mib}
@@ -102,7 +102,7 @@ write_files:
       Environment=TMPDIR=/srv/boiler/worker/tmp
       ExecStart=/usr/local/bin/boiler-sccache serve
       CPUQuota=100%
-      MemoryMax=512M
+      MemoryMax=1G
       UMask=0077
       Restart=always
       RestartSec=5

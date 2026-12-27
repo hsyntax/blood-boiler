@@ -4,10 +4,14 @@ set -eu
 export SCCACHE_CONF=/dev/null
 unset SCCACHE_LOG
 if [ "$1" = serve ]; then
-    read -r SCCACHE_BUCKET SCCACHE_REGION scope < sccache.conf
-    export SCCACHE_BUCKET SCCACHE_REGION SCCACHE_S3_KEY_PREFIX="cache/sccache/$scope/"
-    export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-true}"
-    export SCCACHE_MULTILEVEL_CHAIN=disk,s3 SCCACHE_DIR="$PWD/sccache" SCCACHE_CACHE_SIZE=20G
+    if [ -f sccache.conf ]; then
+        read -r SCCACHE_BUCKET SCCACHE_REGION scope < sccache.conf
+        export SCCACHE_BUCKET SCCACHE_REGION SCCACHE_S3_KEY_PREFIX="cache/sccache/$scope/"
+        export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-true}" SCCACHE_MULTILEVEL_CHAIN=disk,s3
+    fi
+    export SCCACHE_DIR="$PWD/sccache" SCCACHE_CACHE_SIZE=20G
+    # Client-side writes silently drop compressed entries above the default 8 MiB.
+    export SCCACHE_MAX_FRAME_LENGTH=67108864
     export SCCACHE_SERVER_UDS="$PWD/sccache.sock" SCCACHE_IDLE_TIMEOUT=0
     export SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1
     exec "$PWD/cargo/bin/sccache"
