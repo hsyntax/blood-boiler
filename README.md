@@ -1,11 +1,8 @@
-# Don’t let compute hold you back
+# Boiler — A build accelerator for Rust and Blood
 
-Working on native code and dealing with slow builds or cpu contention? 
-Trying to start multiple sub-agents working on the same project? 
+*Don’t let compute slow down your agents.*
 
-Use `blood-boiler` and offload all CPU-intensive tasks to the boiler. Run compilations, tests, lints and release builds on a beefy EC2 worker, transparently. 
-
-Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. The worker sends the results back.
+Run [`cargo`](wrapper/README.md#rust-and-cargo) and `blood` as usual. Boiler transparently offloads CPU-intensive work to powerful, on-demand EC2 workers, keeping your machine responsive while multiple agents build in parallel.
 
 After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
