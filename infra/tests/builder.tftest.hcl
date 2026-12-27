@@ -149,12 +149,32 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "--default-toolchain none --profile minimal") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sccache.tar.gz' | sha256sum -c -") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "/srv/boiler/worker/cache/registry /srv/boiler/worker/cargo/registry") &&
-      strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_S3_KEY_PREFIX=") &&
-      strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_SERVER_UDS=") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sha256sum /usr/bin/clang /usr/bin/ld.lld") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "BLOOD_CACHE_SCOPE=")
     )
     error_message = "Early independent termination and runtime cache identity are required."
+  }
+  assert {
+    condition = (
+      one([for f in yamldecode(local.bootstrap).write_files : (
+        strcontains(f.content, "ConditionFileIsExecutable=/usr/local/bin/sccache") &&
+        strcontains(f.content, "ConditionPathIsMountPoint=/srv/boiler") &&
+        strcontains(f.content, "WorkingDirectory=/srv/boiler/worker") &&
+        strcontains(f.content, "ExecStart=/usr/local/bin/boiler-sccache serve") &&
+        strcontains(f.content, "CPUQuota=100%") && strcontains(f.content, "MemoryMax=512M")
+      ) if f.path == "/etc/systemd/system/blood-sccache.service"]) &&
+      one([for f in yamldecode(local.bootstrap).write_files :
+        strcontains(f.content, "Wants=network-online.target blood-sccache.service")
+        if f.path == "/etc/systemd/system/blood-worker.service"
+      ]) &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "ln -s /srv/boiler/worker/sccache.sock /srv/boiler/worker/cargo/bin/sccache.sock") &&
+      one([for f in yamldecode(local.bootstrap).write_files : (
+        strcontains(f.content, "SCCACHE_S3_KEY_PREFIX=") && strcontains(f.content, "SCCACHE_MULTILEVEL_CHAIN=disk,s3") &&
+        strcontains(f.content, "SCCACHE_CACHE_SIZE=20G") && strcontains(f.content, "SCCACHE_CLIENT_SIDE=1") &&
+        !strcontains(f.content, "--stop-server")
+      ) if f.path == "/usr/local/bin/boiler-sccache"])
+    )
+    error_message = "Use one optional, resource-limited NVMe and S3 cache with compilation inside each job."
   }
   assert {
     condition = (

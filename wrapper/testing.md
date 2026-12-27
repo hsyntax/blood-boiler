@@ -21,7 +21,9 @@ The test covers artifact downloads, rebuilds after backdated edits, rustup locki
 
 After [packaging](../packaging/README.md#build-and-deploy), run [`./wrapper/benchmark-cargo.sh`](benchmark-cargo.sh) with rustup, Python 3, curl, `moto_server` (from `moto[server]`) and sccache 0.23.0 on `PATH`. It emulates S3 with dummy credentials and downloads a public crate from crates.io.
 
-Compare cold, unchanged and restored release builds. On a fresh worker, the benchmark requires restored crate archives, a compiler cache hit and a working binary.
+Compare cold and unchanged release builds, then rebuild after removing the worker’s `target/` directory. The benchmark requires local cache hits with no new S3 compiler cache reads. It then starts a fresh worker and checks for restored crate archives, a compiler cache hit and a working binary.
+
+For a separate isolation test, run [`./worker/test-sccache.sh`](../worker/test-sccache.sh) on Ubuntu 24.04 with a systemd user manager, rustup and sccache 0.23.0. It blocks a real rustc process, checks its job scope, compiles a second crate and cancels the first job. It also checks cache reuse and uncached compilation after the daemon dies.
 
 Build times include sync and artifact transfer. The benchmark times snapshots separately and excludes EC2 startup and S3 latency.
 

@@ -6,7 +6,16 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 stage=$(mktemp -d /tmp/boiler-bench.XXXXXXXX)
 server=
+daemon=
+stop_worker() {
+    if [ -n "$daemon" ]; then
+        kill "$daemon" 2>/dev/null || true
+        wait "$daemon" 2>/dev/null || true
+        daemon=
+    fi
+}
 cleanup() {
+    stop_worker
     if [ -n "$server" ]; then kill "$server" 2>/dev/null || true; fi
     rm -rf -- "$stage"
 }
@@ -39,7 +48,17 @@ prepare_worker() {
     ln -s "$root/cache/registry" "$root/cargo/registry"
     ln -s "$repo/worker/sccache.sh" "$root/cargo/bin/boiler-sccache"
     ln -s "$sc" "$root/cargo/bin/sccache"
+    ln -s "$root/sccache.sock" "$root/cargo/bin/sccache.sock"
     echo "$BLOOD_CACHE_BUCKET $AWS_REGION $BLOOD_CACHE_SCOPE" > "$root/sccache.conf"
+    (cd "$root" && exec ./cargo/bin/boiler-sccache serve) &
+    daemon=$!
+    for _ in $(seq 1 100); do
+        kill -0 "$daemon"
+        if [ -S "$root/sccache.sock" ]; then return; fi
+        sleep 0.1
+    done
+    echo "Timed out starting sccache" >&2
+    exit 1
 }
 measure() {
     start=$(date +%s%3N)
@@ -57,7 +76,16 @@ echo 'fn main(){ assert!(regex::Regex::new("ok").unwrap().is_match("ok")); }' > 
 "$CARGO_REAL" generate-lockfile
 measure cold
 measure incremental
+# Force Cargo to request the same crates again, without relying on target/.
+rm -rf -- "$root"/workspaces/*/target
+reads() { grep -c "GET /$BLOOD_CACHE_BUCKET/cache/sccache/" "$stage/moto.log" || true; }
+before=$(reads)
+test "$before" -gt 0
+measure local
+grep -Eq '^Cache hits \(Rust\) +[1-9]' "$stage/local.log"
+test "$(reads)" -eq "$before"
 "$repo/dist/cache" save
+stop_worker
 rm -rf -- "$stage/server"
 prepare_worker
 "$repo/dist/cache" restore

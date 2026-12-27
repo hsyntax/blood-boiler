@@ -60,9 +60,11 @@ On the default worker, two CPU-bound builds can each use seven vCPUs. Four equal
 
 ## Rust compilation cache
 
-Cargo build, check and test use a [private sccache server](../worker/sccache.sh) inside each job scope. The server listens on a job-specific Unix socket and stops when Cargo exits. If the boot-time download fails or the server cannot start, Cargo runs without it. Clippy and clean bypass sccache.
+Cargo build, check and test share [one sccache server](../worker/sccache.sh) per worker. The server checks a 20 GiB cache on local NVMe before S3. A hit in S3 fills the local cache. New entries go to both stores. This helps when a workspace has a cold or cleaned `target/` directory. Cargo can skip compilation entirely if its own outputs are current.
 
-Jobs share eligible non-incremental compilations through `cache/sccache/<scope>/` in the deployment bucket using the instance role. The scope fingerprints installed packages, clang, the linker and sccache. These objects are written directly to S3 outside the snapshot budget and incur request and storage charges. Incremental state and linked executables stay on NVMe.
+The optional `blood-sccache.service` runs as `builder` with a one-vCPU quota and a 512 MiB memory limit. Clients connect over a private Unix socket. [Client-side mode](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Architecture.md#client-side-mode-sccache_client_side) keeps rustc in each job's systemd scope, so cancelling a job leaves the service and other jobs running. If the download fails or the socket is missing at launch, Cargo runs without sccache. Clippy and clean bypass it. `BOILER_CACHE_STATS=1` reports totals since the service started, including concurrent jobs.
+
+Eligible non-incremental compilations persist under `cache/sccache/<scope>/` in the deployment bucket using the instance role. The scope fingerprints installed packages, clang, the linker and sccache. These objects stay outside the snapshot budget and incur S3 request and storage charges. Incremental state and linked executables stay on NVMe.
 
 ## S3 snapshots
 

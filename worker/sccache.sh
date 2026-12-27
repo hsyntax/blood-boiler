@@ -1,21 +1,29 @@
 #!/bin/sh
-# Start inside this job's scope so rustc shares its CPU, memory and lifetime.
-# Keep compiler messages on stdout untouched for the artifact reader.
 set -eu
-read -r SCCACHE_BUCKET SCCACHE_REGION scope < "$CARGO_HOME/../sccache.conf"
-export SCCACHE_BUCKET SCCACHE_REGION SCCACHE_S3_KEY_PREFIX="cache/sccache/$scope/"
-export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-true}" SCCACHE_IGNORE_SERVER_IO_ERROR=1
-export SCCACHE_SERVER_UDS="$TMPDIR/sc.sock"
-cache="$CARGO_HOME/bin/sccache"
-if "$cache" --start-server >/dev/null; then
-    trap '"$cache" --stop-server >/dev/null 2>&1 || true' EXIT
-    export RUSTC_WRAPPER="$cache"
-    result=0
-    "$@" || result=$?
-    if [ "${BOILER_CACHE_STATS:-0}" = 1 ]; then
-        "$cache" --show-stats >&2 || true
-    fi
-    exit "$result"
+# Only systemd owns the disk cache. Run in the foreground for supervision.
+export SCCACHE_CONF=/dev/null
+unset SCCACHE_LOG
+if [ "$1" = serve ]; then
+    read -r SCCACHE_BUCKET SCCACHE_REGION scope < sccache.conf
+    export SCCACHE_BUCKET SCCACHE_REGION SCCACHE_S3_KEY_PREFIX="cache/sccache/$scope/"
+    export SCCACHE_S3_USE_SSL="${SCCACHE_S3_USE_SSL:-true}"
+    export SCCACHE_MULTILEVEL_CHAIN=disk,s3 SCCACHE_DIR="$PWD/sccache" SCCACHE_CACHE_SIZE=20G
+    export SCCACHE_SERVER_UDS="$PWD/sccache.sock" SCCACHE_IDLE_TIMEOUT=0
+    export SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1
+    exec "$PWD/cargo/bin/sccache"
 fi
-echo "sccache unavailable, compiling without the shared cache" >&2
-exec "$@"
+
+# A client can connect through the symlink but cannot rebind it on server loss.
+export SCCACHE_SERVER_UDS="$CARGO_HOME/bin/sccache.sock"
+if [ ! -S "$SCCACHE_SERVER_UDS" ]; then
+    echo "sccache unavailable, compiling without the shared cache" >&2
+    exec "$@"
+fi
+# Keep rustc in the job scope. Logging or a distributed config disables client mode.
+export SCCACHE_CLIENT_SIDE=1 SCCACHE_ALLOW_INCREMENTAL=1 SCCACHE_IGNORE_SERVER_IO_ERROR=1
+export RUSTC_WRAPPER="$CARGO_HOME/bin/sccache"
+if [ "${BOILER_CACHE_STATS:-0}" != 1 ]; then exec "$@"; fi
+result=0
+"$@" || result=$?
+"$RUSTC_WRAPPER" --show-stats >&2 || true
+exit "$result"
