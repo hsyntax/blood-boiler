@@ -99,7 +99,7 @@ test "unlimited and mismatched parent quotas fail before slot admission" {
 
 test "deployed workers reject incompatible markers, missing memory and unsupported CPUs" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let root = "/srv/blood"
+        let root = "/srv/boiler/worker"
         std.sys.Fs.make_dir_all(root)?
         mock_host("/proc", 16, 31549)?
         // The integration fixture must never override a deployed host.

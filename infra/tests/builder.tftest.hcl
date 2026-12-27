@@ -18,7 +18,14 @@ mock_provider "aws" {
     defaults = { locations = ["us-east-1d", "us-east-1b", "us-east-1c"] }
   }
   mock_data "aws_ami" {
-    defaults = { id = "ami-0123456789abcdef0", root_device_name = "/dev/sda1" }
+    defaults = {
+      id               = "ami-0123456789abcdef0"
+      root_device_name = "/dev/sda1"
+      block_device_mappings = [
+        { device_name = "/dev/sda1", ebs = { volume_size = "8" } },
+        { device_name = "/dev/sdf", ebs = { volume_size = "32" } }
+      ]
+    }
   }
   mock_data "aws_caller_identity" {
     defaults = { account_id = "123456789012" }
@@ -36,6 +43,60 @@ variables {
 
 run "single_builder" {
   command = apply
+  assert {
+    condition = (
+      one(aws_launch_template.worker.block_device_mappings).device_name == data.aws_ami.ubuntu.root_device_name &&
+      one(aws_launch_template.worker.block_device_mappings).ebs[0].volume_size == 8 &&
+      one(aws_launch_template.worker.block_device_mappings).ebs[0].volume_type == "gp3" &&
+      tobool(one(aws_launch_template.worker.block_device_mappings).ebs[0].encrypted) &&
+      tobool(one(aws_launch_template.worker.block_device_mappings).ebs[0].delete_on_termination)
+    )
+    error_message = "The worker must boot from an encrypted, disposable 8 GiB gp3 volume."
+  }
+  assert {
+    condition = (
+      alltrue([for command in [
+        "mountpoint -q /srv/boiler",
+        "install -d -m 1777 /srv/boiler/tmp /srv/boiler/var-tmp",
+        "install -d -m 0700 -o builder -g builder /srv/boiler/worker /srv/boiler/worker/tmp",
+        "bind_nvme user-cache /home/builder/.cache",
+        "bind_nvme root-cache /root/.cache",
+        "bind_nvme system-cache /var/cache",
+        "bind_nvme apt-lists /var/lib/apt/lists",
+        "work=$(mktemp -d /srv/boiler/install.XXXXXXXX)",
+        "cd \"$work\""
+      ] : strcontains(split("apt-get", yamldecode(local.bootstrap).runcmd[0])[0], command)]) &&
+      !strcontains(local.bootstrap, "bind_nvme worker ") &&
+      strcontains(local.bootstrap, "TMPDIR=/srv/boiler/worker/tmp") &&
+      strcontains(local.bootstrap, "ln -s /srv/boiler/worker/cargo /home/builder/.cargo") &&
+      strcontains(local.bootstrap, "install -m 0755 sccache /usr/local/bin/sccache") &&
+      strcontains(local.bootstrap, "-xf toolchain.tar.zst -C /opt/blood") &&
+      !strcontains(local.bootstrap, "cd /root")
+    )
+    error_message = "Mount caches and stage downloads on NVMe before provisioning, keeping installed tools on the root disk."
+  }
+  assert {
+    condition = one([
+      for file in yamldecode(local.bootstrap).write_files :
+      contains(split("\n", file.content), "RequiresMountsFor=/srv/boiler") &&
+      contains(split("\n", file.content), "ConditionPathIsMountPoint=/srv/boiler") &&
+      contains(split("\n", file.content), "BindPaths=/srv/boiler/tmp:/tmp /srv/boiler/var-tmp:/var/tmp")
+      if file.path == "/etc/systemd/system/tailscaled.service.d/boiler.conf"
+    ])
+    error_message = "Give SSH jobs NVMe temporary directories without covering the host's /tmp or /var/tmp."
+  }
+  assert {
+    condition = alltrue([
+      for unit in ["blood-worker", "blood-checkpoint"] : one([
+        for file in yamldecode(local.bootstrap).write_files :
+        contains(split("\n", file.content), "RequiresMountsFor=/srv/boiler /home/builder/.cache") &&
+        contains(split("\n", file.content), "ConditionPathIsMountPoint=/srv/boiler") &&
+        contains(split("\n", file.content), "WorkingDirectory=/srv/boiler/worker")
+        if file.path == "/etc/systemd/system/${unit}.service"
+      ])
+    ])
+    error_message = "Both services must check the NVMe mount and run in its worker directory."
+  }
   assert {
     condition = (
       aws_subnet.builder.availability_zone == "us-east-1b" &&
@@ -71,10 +132,10 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "loginctl enable-linger builder") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "libcurl4-openssl-dev") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "/usr/local/bin/rustup-init' | sha256sum -c -") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "runuser -u builder -- env CARGO_HOME=/srv/blood/cargo") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "runuser -u builder -- env CARGO_HOME=/srv/boiler/worker/cargo") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "--default-toolchain none --profile minimal") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sccache.tar.gz' | sha256sum -c -") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "/srv/blood/cache/registry /srv/blood/cargo/registry") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "/srv/boiler/worker/cache/registry /srv/boiler/worker/cargo/registry") &&
       strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_S3_KEY_PREFIX=") &&
       strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_SERVER_UDS=") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sha256sum /usr/bin/clang /usr/bin/ld.lld") &&
@@ -114,7 +175,7 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "MemTotal:") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "int(($2 / 1024 - 1536) / 4)") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "test \"$memory_mib\" -gt 0") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 15 $memory_mib\" > /srv/blood/use-systemd")
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 15 $memory_mib\" > /srv/boiler/worker/use-systemd")
     )
     error_message = "The default worker must share 15 vCPUs across four slots and reserve 1.5 GiB of usable memory."
   }
@@ -136,7 +197,7 @@ run "previous_default" {
     condition = (
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=2800%" &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 28 $memory_mib\" > /srv/blood/use-systemd")
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 28 $memory_mib\" > /srv/boiler/worker/use-systemd")
     )
     error_message = "The 8xlarge worker must retain four 14 GiB slots and 28 vCPUs for builds."
   }
@@ -164,10 +225,37 @@ run "larger_machine" {
     condition = (
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=5600%" &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"8 56 $memory_mib\" > /srv/blood/use-systemd")
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"8 56 $memory_mib\" > /srv/boiler/worker/use-systemd")
     )
     error_message = "The 16xlarge worker must retain eight 14 GiB slots and 56 vCPUs for builds."
   }
+}
+
+run "oversized_ami_root" {
+  command = plan
+  override_data {
+    target = data.aws_ami.ubuntu
+    values = {
+      root_device_name = "/dev/sda1"
+      block_device_mappings = [
+        { device_name = "/dev/sda1", ebs = { volume_size = "9" } },
+        { device_name = "/dev/sdf", ebs = { volume_size = "4" } }
+      ]
+    }
+  }
+  expect_failures = [aws_launch_template.worker]
+}
+
+run "unknown_ami_root_size" {
+  command = plan
+  override_data {
+    target = data.aws_ami.ubuntu
+    values = {
+      root_device_name      = "/dev/sda1"
+      block_device_mappings = [{ device_name = "/dev/sda1", ebs = {} }]
+    }
+  }
+  expect_failures = [aws_launch_template.worker]
 }
 
 run "unsupported_worker" {

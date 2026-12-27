@@ -31,11 +31,12 @@ write_files:
       [Unit]
       Description=Checkpoint Blood caches to S3
       After=blood-worker.service
-      ConditionPathIsMountPoint=/srv/blood
+      RequiresMountsFor=/srv/boiler /home/builder/.cache
+      ConditionPathIsMountPoint=/srv/boiler
       [Service]
       Type=oneshot
       User=builder
-      WorkingDirectory=/srv/blood
+      WorkingDirectory=/srv/boiler/worker
       Environment=AWS_REGION=${region}
       Environment=AWS_PAGER=
       Environment=BLOOD_CACHE_BUCKET=${bucket}
@@ -58,12 +59,12 @@ write_files:
       After=network-online.target tailscaled.service
       Wants=network-online.target
       Requires=blood-tailnet.service
-      RequiresMountsFor=/srv/blood
-      ConditionPathIsMountPoint=/srv/blood
+      RequiresMountsFor=/srv/boiler /home/builder/.cache
+      ConditionPathIsMountPoint=/srv/boiler
 
       [Service]
       User=builder
-      WorkingDirectory=/srv/blood
+      WorkingDirectory=/srv/boiler/worker
       Environment=AWS_REGION=${region}
       Environment=AWS_PAGER=
       Environment=BLOOD_CONTROLLER=${controller}
@@ -76,6 +77,15 @@ write_files:
 
       [Install]
       WantedBy=multi-user.target
+  # SSH commands and their systemd-run --scope children inherit these mounts.
+  # Leave the host's live temporary files and sockets visible to boot services.
+  - path: /etc/systemd/system/tailscaled.service.d/boiler.conf
+    content: |
+      [Unit]
+      RequiresMountsFor=/srv/boiler
+      ConditionPathIsMountPoint=/srv/boiler
+      [Service]
+      BindPaths=/srv/boiler/tmp:/tmp /srv/boiler/var-tmp:/var/tmp
   - path: /etc/systemd/system/blood-tailnet.service
     content: |
       [Unit]
@@ -100,18 +110,44 @@ runcmd:
     set -eu
     systemctl is-active --quiet blood-lifetime.timer
     export DEBIAN_FRONTEND=noninteractive AWS_REGION=${region}
-    cd /root
     # Only the single EC2 instance-store disk on supported C8id sizes is eligible.
     disk=$(lsblk -dnpo NAME,MODEL | awk '$2=="Amazon" && $3=="EC2" && $4=="NVMe" && $5=="Instance" && $6=="Storage" {print $1}')
     test -b "$disk"
     mkfs.ext4 -q -m 0 "$disk"
-    mkdir -p /srv/blood
-    echo "UUID=$(blkid -s UUID -o value "$disk") /srv/blood ext4 defaults,nosuid,nodev 0 2" >> /etc/fstab
+    # Keep privileged caches and installers outside the builder-writable tree.
+    mkdir -p /srv/boiler
+    echo "UUID=$(blkid -s UUID -o value "$disk") /srv/boiler ext4 defaults,nosuid,nodev 0 2" >> /etc/fstab
+    mount /srv/boiler
+    mountpoint -q /srv/boiler
+    install -d -m 1777 /srv/boiler/tmp /srv/boiler/var-tmp
+    bind_nvme() {
+      mkdir -p "$2"
+      source="/srv/boiler/$1"
+      if [ "$1" = apt-lists ]; then
+        # The update below rebuilds the indexes. Never copy live APT locks.
+        mkdir -m 0755 "$source"
+      elif ! cp -a "$2" "$source"; then
+        # A cache writer can unlink a file during the copy. Retry from scratch.
+        rm -rf -- "$source"
+        cp -a "$2" "$source"
+      fi
+      echo "/srv/boiler/$1 $2 none bind,x-systemd.requires-mounts-for=/srv/boiler 0 0" >> /etc/fstab
+      mount "$2"
+      mountpoint -q "$2"
+    }
+    bind_nvme user-cache /home/builder/.cache
+    bind_nvme root-cache /root/.cache
+    bind_nvme system-cache /var/cache
+    bind_nvme apt-lists /var/lib/apt/lists
     systemctl daemon-reload
-    mount /srv/blood
-    mountpoint -q /srv/blood
-    chown builder:builder /srv/blood
-    chmod 0700 /srv/blood
+    chown builder:builder /home/builder/.cache
+    chmod 0700 /home/builder/.cache /root/.cache
+
+    # Never precreate /srv/boiler/worker/cache. Its absence triggers S3 restore.
+    install -d -m 0700 -o builder -g builder /srv/boiler/worker /srv/boiler/worker/tmp
+    work=$(mktemp -d /srv/boiler/install.XXXXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    cd "$work"
 
     curl -fsSL --retry 4 https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o tailscale.gpg
     echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
@@ -124,25 +160,27 @@ runcmd:
     curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
     echo '5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4  /usr/local/bin/rustup-init' | sha256sum -c -
     chmod 0755 /usr/local/bin/rustup-init
-    install -d -m 0700 -o builder -g builder /srv/blood/cargo /srv/blood/rustup
-    ln -s /srv/blood/rustup /home/builder/.rustup
-    (cd /srv/blood && runuser -u builder -- env CARGO_HOME=/srv/blood/cargo /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain none --profile minimal)
+    install -d -m 0700 -o builder -g builder /srv/boiler/worker/cargo /srv/boiler/worker/rustup
+    ln -s /srv/boiler/worker/cargo /home/builder/.cargo
+    ln -s /srv/boiler/worker/rustup /home/builder/.rustup
+    (cd /srv/boiler/worker && runuser -u builder -- env CARGO_HOME=/srv/boiler/worker/cargo /usr/local/bin/rustup-init -y --no-modify-path --default-toolchain none --profile minimal)
     # Cache registry archives and sparse metadata, never the entire Cargo home.
-    ln -s /srv/blood/cache/registry /srv/blood/cargo/registry
+    ln -s /srv/boiler/worker/cache/registry /srv/boiler/worker/cargo/registry
     if curl -fsSL --retry 4 https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz -o sccache.tar.gz; then
       echo '14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  sccache.tar.gz' | sha256sum -c -
       tar -xzf sccache.tar.gz --strip-components=1 sccache-v0.23.0-x86_64-unknown-linux-musl/sccache
-      install -m 0755 sccache /srv/blood/cargo/bin/sccache
-      ln -s /usr/local/bin/boiler-sccache /srv/blood/cargo/bin/boiler-sccache
+      install -m 0755 sccache /usr/local/bin/sccache
+      ln -s /usr/local/bin/sccache /srv/boiler/worker/cargo/bin/sccache
+      ln -s /usr/local/bin/boiler-sccache /srv/boiler/worker/cargo/bin/boiler-sccache
     else
       echo 'sccache download unavailable, using Cargo without compiler caching' >&2
     fi
     # Version and binary fingerprints cover both the AMI and live package updates.
     LC_ALL=C dpkg-query -W > blood-packages
     sha256sum /usr/bin/clang /usr/bin/ld.lld >> blood-packages
-    if test -x /srv/blood/cargo/bin/sccache; then sha256sum /srv/blood/cargo/bin/sccache >> blood-packages; fi
+    if test -x /srv/boiler/worker/cargo/bin/sccache; then sha256sum /srv/boiler/worker/cargo/bin/sccache >> blood-packages; fi
     rust_scope=$(sha256sum blood-packages)
-    echo "${bucket} ${region} $${rust_scope%% *}" > /srv/blood/sccache.conf
+    echo "${bucket} ${region} $${rust_scope%% *}" > /srv/boiler/worker/sccache.conf
     echo '${cache_scope}' >> blood-packages
     scope=$(sha256sum blood-packages)
     curl -fsSL --retry 4 https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.38.0.zip -o aws.zip
@@ -158,10 +196,11 @@ runcmd:
     install -m 0755 cache /usr/local/bin/blood-cache
     mkdir -p /opt/blood
     tar --zstd --no-same-owner -xf toolchain.tar.zst -C /opt/blood
-    runuser -u builder -- /opt/blood/bin/blood --version
+    (cd /srv/boiler/worker && runuser -u builder -- /opt/blood/bin/blood --version)
     ln -s /opt/blood/bin/blood /usr/local/bin/blood
     echo "BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)" > /etc/blood-worker.env
     echo "BLOOD_CACHE_SCOPE=$${scope%% *}" >> /etc/blood-worker.env
+    echo "TMPDIR=/srv/boiler/worker/tmp" >> /etc/blood-worker.env
     systemctl daemon-reload
     loginctl enable-linger builder
     systemctl start "user@$(id -u builder).service"
@@ -172,7 +211,7 @@ runcmd:
 %{ else }
     memory_mib=${profile.memory_mib}
 %{ endif }
-    echo "${profile.slots} ${profile.cpus} $memory_mib" > /srv/blood/use-systemd
+    echo "${profile.slots} ${profile.cpus} $memory_mib" > /srv/boiler/worker/use-systemd
     systemctl enable --now tailscaled.service
     systemctl enable --now blood-tailnet.service
     systemctl enable --now blood-worker.service

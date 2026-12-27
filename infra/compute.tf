@@ -19,6 +19,12 @@ data "aws_ami" "ubuntu" {
 }
 
 locals {
+  root_volume_gib = 8
+  ami_root_gib = one([
+    for disk in data.aws_ami.ubuntu.block_device_mappings : try(tonumber(disk.ebs.volume_size), null)
+    if disk.device_name == data.aws_ami.ubuntu.root_device_name
+  ])
+
   # A null per-slot memory limit is calculated from Linux MemTotal at boot.
   worker_profiles = {
     "c8id.4xlarge"  = { slots = 4, cpus = 15, memory_mib = null }
@@ -61,7 +67,7 @@ resource "aws_launch_template" "worker" {
       encrypted             = true
       delete_on_termination = true
       volume_type           = "gp3"
-      volume_size           = 20
+      volume_size           = local.root_volume_gib
     }
   }
   metadata_options {
@@ -74,6 +80,10 @@ resource "aws_launch_template" "worker" {
     tags          = { Name = var.name, Project = var.name, Role = "worker" }
   }
   lifecycle {
+    precondition {
+      condition     = try(local.ami_root_gib <= local.root_volume_gib, false)
+      error_message = "The selected Ubuntu AMI ${data.aws_ami.ubuntu.id} must have a root device that fits in ${local.root_volume_gib} GiB. Pin a compatible ami_id or increase the root volume size."
+    }
     precondition {
       condition     = length(local.bootstrap) < 16384
       error_message = "EC2 user data is limited to 16 KiB."

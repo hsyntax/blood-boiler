@@ -5,8 +5,8 @@ test "only custom loopback roots can run without a systemd marker" {
         std.sys.Fs.make_dir_all("/root")?
         let local = build_limits("/root")?
         assert local.mode is .Local && local.slots == 4 && local.pool == 28
-        std.sys.Fs.make_dir_all("/srv/blood")?
-        assert (try build_limits("/srv/blood")).is_err()
+        std.sys.Fs.make_dir_all("/srv/boiler/worker")?
+        assert (try build_limits("/srv/boiler/worker")).is_err()
     }
 }
 

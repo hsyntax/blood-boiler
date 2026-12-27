@@ -35,7 +35,7 @@ priv fn host_memory_mib(proc: str) -> u64 needs { std.sys.Fs } fails { std.sys.I
 }
 
 priv fn installed_root(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    root == "/srv/blood" || std.sys.Fs.resolve(root)? == "/srv/blood"
+    root == WORKER_ROOT || std.sys.Fs.resolve(root)? == WORKER_ROOT
 }
 
 /// Match cloud-init's 1.5 GiB reserve and whole-MiB rounding.
