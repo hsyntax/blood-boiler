@@ -12,7 +12,7 @@ The test covers artifact downloads, rebuilds after backdated edits, rustup locki
 
 ## Rust cache benchmark
 
-After [packaging](../packaging/README.md#build-and-deploy), run [`./wrapper/benchmark-cargo.sh`](benchmark-cargo.sh) with rustup, Python 3, curl, AWS CLI v2, `moto_server` (from `moto[server]`) and sccache 0.23.0 on `PATH`. It emulates S3 with dummy credentials and downloads a public crate from crates.io.
+After [packaging](../packaging/README.md#build-and-deploy), run [`./wrapper/benchmark-cargo.sh`](benchmark-cargo.sh) with rustup, Python 3, curl, `moto_server` (from `moto[server]`) and sccache 0.23.0 on `PATH`. It emulates S3 with dummy credentials and downloads a public crate from crates.io.
 
 Compare cold, unchanged and restored release builds. On a fresh worker, the benchmark requires restored crate archives, a compiler cache hit and a working binary.
 
@@ -20,9 +20,28 @@ Build times include sync and artifact transfer. The benchmark times snapshots se
 
 ## Offline integration test
 
-[`./wrapper/test-blood.sh`](test-blood.sh) tests simulated Lambda acquisition, source selection, compilation, download and local execution.
+[`./wrapper/test-blood.sh`](test-blood.sh) requires Python 3. It checks signed Lambda requests against a loopback server with synthetic credentials, tests fallback on a function error, then exercises direct-host source selection, compilation, download and local execution.
 
 For a full compiler build, run `./wrapper/test-blood.sh /absolute/path/to/blood`. It builds the checkout’s committed `HEAD` over loopback and compares the remote seed with the local compiler.
+
+## Warm worker benchmark
+
+Run this from the [blood-aws checkout](https://github.com/hsyntax/blood-aws/tree/1365f988eebf5552b10f984aac2e914139ac5bb6) with the release shim on `PATH`, a configured controller and `BLOOD_BOILER_HOST` unset. This uses real AWS resources and replaces `target/mock`.
+
+```sh
+time env BOILER_REMOTE=always BLOOD_BOILER_TIMING=1 blood build mockdemo.main -o target/mock
+```
+
+Discard the first build and collect at least three warm runs on the same worker. Record the medians of `Controller`, `Worker ready` and wall time separately. Readiness includes the controller call.
+
+On the Linux x86-64 client from [#13](https://github.com/hsyntax/blood-boiler/issues/13), using Blood 0.0.23 and a worker in `us-west-2`, the release shim produced these medians.
+
+| Credential source | Warm runs | Controller | Worker ready | End to end |
+| --- | ---: | ---: | ---: | ---: |
+| Default SSO profile | 6 | 973 ms | 1,455 ms | 3,395 ms |
+| Temporary environment credentials | 3 | 142 ms | 623 ms | 2,437 ms |
+
+The SSO runs used two groups of three builds. Each shim process exchanges the cached SSO login for role credentials. The control resolved temporary credentials once before timing. Only the control met the one-second readiness goal. The previous CLI path took 2,750 ms to reach readiness.
 
 ## Locked Blood dependencies
 

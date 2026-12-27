@@ -10,7 +10,13 @@ git init -q "$sandbox/client"
 (cd worker && "$BLOOD_REAL" build --dev worker.main -o "$sandbox/worker")
 (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/wrapper")
 (cd wrapper/loopback && "$BLOOD_REAL" build --dev loopback.main -o "$sandbox/bin/tailscale")
-ln -s tailscale "$sandbox/bin/aws"
+fixture="$PWD/wrapper/loopback/lambda.py"
+cat > "$sandbox/bin/aws" <<'EOF'
+#!/bin/sh
+touch "$BLOOD_BOILER_ROOT/aws-called"
+exit 125
+EOF
+chmod +x "$sandbox/bin/aws"
 export PATH="$sandbox/bin:$PATH" BLOOD_WORKER="$sandbox/worker"
 export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BOILER_REMOTE=always
 unset BLOOD_BOILER_HOST BLOOD_DB
@@ -28,7 +34,10 @@ EOF
 chmod +x "$sandbox/probe-jobs"
 if BOILER_CPUS=0 wrapper check; then exit 1; fi
 if BLOOD_JOBS=8 wrapper check; then exit 1; fi
-# With no override, a configured client still runs on the worker.
+python3 "$fixture"
+test ! -e "$sandbox/server/aws-called"
+export BLOOD_BOILER_HOST=loopback
+# With no mode override, a configured client still runs on the worker.
 (unset BOILER_REMOTE
  EXPECTED_JOBS=2 BLOOD_REAL="$sandbox/probe-jobs" BLOOD_JOBS=2 wrapper check)
 EXPECTED_JOBS=3 BLOOD_REAL="$sandbox/probe-jobs" BOILER_CPUS=3 BLOOD_JOBS=6 wrapper check

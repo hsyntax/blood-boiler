@@ -1,0 +1,71 @@
+namespace cache;
+
+priv const MISSING: str = "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>"
+
+test "only a missing S3 key allows an empty manifest" {
+    provide { std.sys.MemFs, aws.mock.Backend([
+        aws.mock.text(404, MISSING),
+        aws.mock.text(404, "<Error><Code>NoSuchBucket</Code><Message>PRIVATE</Message></Error>"),
+        aws.mock.text(404, ""),
+        aws.mock.text(403, "<Error><Code>AccessDenied</Code><Message>PRIVATE</Message></Error>"),
+        .Err(aws.Error.Transport { detail: "PRIVATE" }),
+        .Ok(aws.Response { status: 200, body: [255] }),
+        aws.mock.text(200, std.json.encode(Manifest { current: HASH, previous: "" })),
+    ]), s3.Live(), S3("cache-test") } {
+        assert load_manifest("cache/$HASH")?.current.is_empty()
+        for _ in 0..5 {
+            assert (try load_manifest("cache/$HASH")) is .Err(std.sys.IoError { path, .. }) && !path.contains("PRIVATE")
+        }
+        assert load_manifest("cache/$HASH")?.current == HASH
+        assert aws.mock.Recorder.remaining() == 0
+    }
+}
+
+test "save publishes the S3 manifest only after a successful snapshot upload" {
+    provide { std.sys.Host, aws.mock.Backend([
+        aws.mock.text(404, MISSING), aws.mock.text(403, ""),
+        aws.mock.text(404, MISSING), aws.mock.text(200, ""), aws.mock.text(200, ""),
+    ]), s3.Live(), S3("cache-test") } {
+        let t = std.r#test.TempDir.with_prefix("cache-s3")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let prefix = "cache/$HASH"
+        std.sys.Fs.make_dir_all("$root/cache/objects")?
+        std.sys.write_text("$root/cache/objects/o$HASH.o", "hello")?
+        std.sys.Fs.make_dir_all("$root/scratch")?
+        assert (try save(prefix, root, "$root/scratch")).is_err()
+        assert !std.sys.Fs.exists("$root/restored")?
+        assert aws.mock.Recorder.requests().len() == 2
+        save(prefix, root, "$root/scratch")?
+        let sum = std.sys.Fs.read_text("$root/restored")?
+        let calls = aws.mock.Recorder.requests()
+        assert calls.len() == 5
+        assert calls[2].method == "GET" && calls[2].path == "/cache-test/$prefix/latest.json"
+        assert calls[3].method == "PUT" && calls[3].path == "/cache-test/$prefix/$sum.tar.zst"
+        assert calls[3].body == std.sys.Fs.read("$root/scratch/data")?
+        assert calls[4].method == "PUT" && calls[4].path == calls[2].path
+        assert calls[4].body == std.bytes.of_str(std.json.encode(Manifest { current: sum, previous: "" }))
+    }
+}
+
+test "S3 downloads pin the object and replace stale scratch bytes on fallback" {
+    let head = aws.Response { status: 200, headers: [
+        aws.Header { name: "Content-Length", value: "3" }, aws.Header { name: "ETag", value: "old" },
+    ] }
+    let part = aws.Response { status: 206, body: std.bytes.of_str("abc"), headers: [
+        aws.Header { name: "Content-Length", value: "3" }, aws.Header { name: "Content-Range", value: "bytes 0-2/3" },
+    ] }
+    let changed = part.clone()
+    changed.headers.push(aws.Header { name: "ETag", value: "new" })
+    provide { std.sys.MemFs, aws.mock.Backend([.Ok(head.clone()), .Ok(changed), .Ok(head), .Ok(part)]),
+              s3.Live(), S3("cache-test") } {
+        assert (try Bucket.download("current", "/data")).is_err()
+        std.sys.write_text("/data", "stale data")?
+        Bucket.download("previous", "/data")?
+        assert std.sys.Fs.read_text("/data")? == "abc"
+        let calls = aws.mock.Recorder.requests()
+        assert calls[3].path == "/cache-test/previous"
+        assert aws.header_value(calls[3].headers, "If-Match") == .Some("old")
+        assert aws.header_value(calls[3].headers, "Range") == .Some("bytes=0-2")
+    }
+}

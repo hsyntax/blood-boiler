@@ -1,20 +1,26 @@
 namespace cache;
 
 priv layer TestBucket: Bucket needs { std.sys.Fs, std.sys.Process } {
-    fn has_manifest(prefix: str) -> bool fails { std.sys.IoError } {
+    fn manifest(key: str) -> Option<str> fails { std.sys.IoError } {
+        let prefix = std.path.parent(key) ?? fail std.sys.io(.Invalid, key)
         if std.sys.Fs.exists("$prefix/outage")? { fail std.sys.io(.Invalid, "S3 unavailable") }
         if std.sys.Fs.exists("$prefix/transient")? {
             std.sys.Fs.remove("$prefix/transient")?
             fail std.sys.io(.Invalid, "S3 unavailable")
         }
-        std.sys.Fs.exists("$prefix/latest.json")?
+        if !std.sys.Fs.exists(key)? { return .None }
+        .Some(std.sys.Fs.read_text(key) ?? fail std.sys.io(.Invalid, key))
     }
-    fn copy(from: str, to: str) fails { std.sys.IoError } {
-        let dir = std.path.parent(to) ?? fail std.sys.io(.Invalid, to)
-        if to.ends_with("/latest.json") && std.sys.Fs.exists("$dir/deny-publish")? {
-            fail std.sys.io(.Denied, to)
-        }
-        let _ = run(["cp", "--", from.clone(), to.clone()])?
+    fn publish(key: str, json: str) fails { std.sys.IoError } {
+        let dir = std.path.parent(key) ?? fail std.sys.io(.Invalid, key)
+        if std.sys.Fs.exists("$dir/deny-publish")? { fail std.sys.io(.Denied, key) }
+        std.sys.write_text(key, json)?
+    }
+    fn upload(key: str, path: str) fails { std.sys.IoError } {
+        let _ = run(["cp", "--", path.clone(), key.clone()])?
+    }
+    fn download(key: str, path: str) fails { std.sys.IoError } {
+        let _ = run(["cp", "--", key.clone(), path.clone()])?
     }
     fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
 }
@@ -36,18 +42,18 @@ test "save rotates validated generations and preserves the last usable fallback"
             std.sys.Fs.make_dir_all("$root/cache/objects")?
             std.sys.write_text(file, "first")?
             save(prefix, root, scratch)?
-            let first = load_manifest(prefix, scratch)?
+            let first = load_manifest(prefix)?
             assert first.previous.is_empty()
             std.sys.write_text(file, "second")?
             save(prefix, root, scratch)?
-            let second = load_manifest(prefix, scratch)?
+            let second = load_manifest(prefix)?
             assert second.current != first.current && second.previous == first.current
             save(prefix, root, scratch)?
-            assert load_manifest(prefix, scratch)?.previous == first.current
+            assert load_manifest(prefix)?.previous == first.current
             std.sys.write_text("$remote/deny-publish", "1")?
             std.sys.write_text(file, "third")?
             assert (try save(prefix, root, scratch)).is_err()
-            assert load_manifest(prefix, scratch)?.current == second.current
+            assert load_manifest(prefix)?.current == second.current
             assert std.sys.Fs.exists("$remote/${first.current}.tar.zst")?
             std.sys.Fs.remove("$remote/deny-publish")?
             std.sys.Fs.remove_tree("$root/cache")?
@@ -58,7 +64,7 @@ test "save rotates validated generations and preserves the last usable fallback"
             assert std.sys.Fs.read_text(file)? == "first"
             std.sys.write_text(file, "new")?
             save(prefix, root, scratch)?
-            assert load_manifest(prefix, scratch)?.previous == first.current
+            assert load_manifest(prefix)?.previous == first.current
             assert !std.sys.Fs.exists("$remote/${second.current}.tar.zst")?
             std.sys.Fs.remove_tree("$root/cache")?
             let before = std.sys.Fs.read_text("$remote/latest.json")?

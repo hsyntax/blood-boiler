@@ -1,0 +1,82 @@
+namespace wrapper;
+
+priv const READY: str = r#"{"state":"ready","host":"loopback"}"#
+
+test "controller uses synchronous non-replayed Invoke and waits for worker lifecycle transitions" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, aws.mock.Backend([
+        aws.mock.text(200, r#"{"state":"draining","host":""}"#),
+        aws.mock.text(200, r#"{"state":"terminated","host":""}"#),
+        aws.mock.text(200, r#"{"state":"starting","host":""}"#),
+        aws.mock.text(200, r#"{"state":"starting","host":""}"#),
+        aws.mock.text(200, READY),
+    ]), lambda.Live() } {
+        assert poll_controller("my-controller")? == "loopback"
+        assert std.sys.Clock.Test.reading() == 12_000_000_000
+        assert std.sys.Stdio.Capture.stderr_text()?.split("Starting worker").len() == 2
+        let calls = aws.mock.Recorder.requests()
+        assert calls.len() == 5
+        for req in calls {
+            assert req.service_name == "lambda" && req.method == "POST" && !req.retryable
+            assert req.path == "/2015-03-31/functions/my-controller/invocations"
+            assert req.body == std.bytes.of_str(r#"{"action":"acquire"}"#)
+            assert aws.header_value(req.headers, "x-amz-invocation-type") == .Some("RequestResponse")
+        }
+    }
+}
+
+test "controller retries only explicit throttling with the existing jitter" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, aws.mock.Backend([
+        aws.mock.text(429, r#"{"__type":"TooManyRequestsException"}"#),
+        aws.mock.text(429, r#"{"code":"ThrottlingException"}"#),
+        aws.mock.text(200, READY),
+    ]), lambda.Live() } {
+        assert poll_controller("test")? == "loopback"
+        let waited = std.sys.Clock.Test.reading()
+        assert waited >= 2_000_000_000 && waited < 5_000_000_000
+        assert aws.mock.Recorder.remaining() == 0
+    }
+}
+
+test "controller polling stops after ten minutes" {
+    let pending = aws.mock.text(200, r#"{"state":"starting","host":""}"#)
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, aws.mock.Backend(Vec.filled(201, pending)), lambda.Live() } {
+        assert (try poll_controller("test")) is .Err(Problem { message, .. }) && message == "timed out acquiring a builder"
+        assert std.sys.Clock.Test.reading() == 600_000_000_000
+        assert aws.mock.Recorder.remaining() == 1
+    }
+}
+
+test "controller rejects errors and malformed replies without replay or leaking diagnostics" {
+    let cases: Vec<Result<aws.Response, aws.Error>> = [
+        .Err(aws.Error.Transport { detail: "request timed out PRIVATE" }),
+        .Err(aws.Error.Credentials { detail: "PRIVATE" }),
+        aws.mock.text(403, r#"{"code":"AccessDeniedException","message":"PRIVATE ThrottlingException"}"#),
+        .Ok(aws.Response { status: 200, headers: [aws.Header { name: "x-amz-function-error", value: "PRIVATE" }],
+            body: std.bytes.of_str(READY) }),
+        aws.mock.text(202, READY),
+        .Ok(aws.Response { status: 200, body: [255] }),
+        aws.mock.text(200, "{"),
+        aws.mock.text(200, r#"{"state":"ready"}"#),
+        aws.mock.text(200, r#"{"state":"PRIVATE","host":""}"#),
+    ]
+    for reply in cases {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, aws.mock.Backend([reply.clone(), aws.mock.text(200, READY)]), lambda.Live() } {
+            assert (try poll_controller("test")) is .Err(Problem { message, .. }) && !message.contains("PRIVATE")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            assert aws.mock.Recorder.remaining() == 1
+        }
+    }
+}
+
+test "controller override selects the environment region and configures a one minute request timeout" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BLOOD_CONTROLLER", "other")
+        std.sys.Env.Test.set("AWS_DEFAULT_REGION", "us-east-1")
+        assert target()? is .Some(.Lambda(c)) && c.aws_region == "us-east-1"
+        std.sys.Env.Test.set("AWS_REGION", "us-west-2")
+        assert target()? is .Some(.Lambda(c)) && c.aws_region == "us-west-2"
+        let cfg = controller_config(Controller { controller: "file", aws_region: "eu-west-1" })?
+        assert cfg.r#region == "eu-west-1" && cfg.timeout_ms == 60_000
+        assert (try controller_config(Controller { controller: "other", aws_region: "" })) is .Err
+    }
+}

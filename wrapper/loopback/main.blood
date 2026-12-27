@@ -3,13 +3,8 @@
 namespace loopback;
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
         let args = std.os.args()
-        if args.len() == 10 && args[0] == "lambda" && args[1] == "invoke" && args[3] == "local-test" &&
-                args[7] == "{\"action\":\"acquire\"}" && args[9].ends_with("/reply.json") {
-            let _ = std.sys.write_text(args[9], "{\"state\":\"ready\",\"host\":\"loopback\"}") ?? return 125u8
-            return 0
-        }
         let worker = std.sys.Env.var("BLOOD_WORKER") ?? ""
         let bootstrap = args.len() == 10 && args[2] == "env" && args[3].starts_with("BLOOD_REAL=/") &&
             args[3].ends_with("/seed") && args[4] == "BLOOD_STD_STORE=0" &&
