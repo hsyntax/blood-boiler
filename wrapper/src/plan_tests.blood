@@ -50,6 +50,8 @@ test "preserve compiler arguments but isolate the output" {
     assert plan(["bench", "--save=x"], "") is .None
     assert plan(["build", "a.main"], "") is .None
     assert plan(["--db", "store", "check"], "") is .None
+    assert plan(["--frozen", "check"], "") is .None
+    assert plan(["--read-only-store", "check"], "") is .None
     assert plan(["--version"], "") is .None
 }
 
