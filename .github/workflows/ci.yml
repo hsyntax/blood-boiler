@@ -30,7 +30,7 @@ jobs:
       - name: Install Blood 0.0.24 and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld build-essential libssl-dev pkg-config xz-utils openssh-server rsync zstd dbus-user-session
+          sudo apt-get install -y clang lld build-essential libssl-dev pkg-config xz-utils rsync zstd dbus-user-session
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
           echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  blood.tar.gz' | sha256sum -c -

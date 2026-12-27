@@ -4,6 +4,13 @@ Run from the repository root with the [build tools](../packaging/README.md#requi
 
 Loopback tests build the clients and worker locally, run rsync over [simulated Tailscale](loopback/main.blood) and check compiler job counts under `BOILER_CPUS`. No AWS account required.
 
+Before the first loopback test and whenever either lockfile changes, fetch the locked dependencies for both builds. Do this while online if the package cache is empty.
+
+```sh
+(cd worker && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch) &&
+  (cd wrapper && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch)
+```
+
 ## Cargo loopback test
 
 [`./wrapper/test-cargo.sh`](test-cargo.sh) requires a numbered stable Rust toolchain and Clippy via rustup, `flock` and readable `/proc/locks`.

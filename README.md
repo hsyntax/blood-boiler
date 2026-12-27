@@ -9,7 +9,7 @@ Run `blood` or [`cargo`](wrapper/README.md#rust-and-cargo) as usual. The worker 
 
 After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
-![The shim requests a worker from Lambda, syncs files and results over Tailscale SSH, and bypasses AWS for local commands.](docs/architecture.png)
+![The Blood and Cargo shims request a worker from Lambda, sync files and results over Tailscale SSH, and bypass AWS for local commands.](docs/architecture.png)
 
 ## Requirements
 

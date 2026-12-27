@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="2200" height="1024" viewBox="0 0 1100 512" role="img" aria-labelledby="title desc">
-<title id="title">How blood-boiler runs a build</title>
-<desc id="desc">Lambda starts an ephemeral worker in your AWS account. Your checkout sends changes over Tailscale and receives results. The worker saves and restores caches using S3 and terminates after ten idle minutes by default. Local commands bypass AWS.</desc>
+<title id="title">How blood-boiler runs Blood and Cargo commands</title>
+<desc id="desc">The Blood and Cargo shims request an ephemeral EC2 worker from Lambda. Your checkout sends changes over Tailscale SSH and receives results. The worker saves and restores caches using S3 and terminates after ten idle minutes by default. Local commands bypass AWS.</desc>
 <defs>
   <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#273544"/></pattern>
   <marker id="red" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#ff7773"/></marker>
@@ -24,12 +24,13 @@
 <text x="36" y="45" class="cap">YOUR MACHINE</text>
 <text x="682" y="45" class="cap">YOUR AWS ACCOUNT</text>
 <rect x="34" y="65" width="326" height="264" rx="15" class="box"/>
-<rect x="51" y="83" width="292" height="53" rx="9" fill="#0c1520"/>
-<text x="69" y="116" class="mono"><tspan class="pink">$</tspan> blood build …</text>
+<rect x="51" y="78" width="292" height="66" rx="9" fill="#0c1520"/>
+<text x="69" y="105" class="mono"><tspan class="pink">$</tspan> blood test</text>
+<text x="69" y="130" class="mono"><tspan class="pink">$</tspan> cargo test</text>
 <path fill="#ff7773" d="M78 157C74 169 61 180 61 191a17 17 0 0 0 34 0c0-11-13-22-17-34Z"/>
 <path class="icon" stroke="#fff" d="M70 190q0 8 8 9"/>
 <text x="110" y="183" class="label">blood-boiler</text>
-<text x="110" y="207" class="note">Command shim</text>
+<text x="110" y="207" class="note">Blood and Cargo shims</text>
 <path d="M55 230H338" stroke="#40526a"/>
 <path class="icon" stroke="#89e5d9" d="M60 265h15l6 6h16v23H60Zm0 12h37"/>
 <text x="110" y="276" class="label">Git checkout</text>
