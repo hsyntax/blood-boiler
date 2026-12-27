@@ -4,7 +4,7 @@ namespace cache;
 // including zero-byte files. S3 expiry alone only ages the surrounding object.
 priv const GIB: u64 = 1_073_741_824
 priv const MAX_FILES: u64 = 65_536
-priv const MAX_AGE_NS: i64 = 2_592_000_000_000_000
+priv const MAX_AGE_NS: i64 = 7 * 86_400_000_000_000
 
 priv struct Entry {
     priv path: str,

@@ -50,7 +50,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "builder" {
     id     = "expire-cache"
     status = "Enabled"
     filter { prefix = "cache/" }
-    expiration { days = 30 }
+    expiration { days = 7 }
   }
   rule {
     id     = "abort-incomplete"

@@ -85,3 +85,20 @@ test "restore only public crate archives and sparse index metadata" {
         assert !std.sys.Fs.exists("$root/stage/registry/cache/$id/secret.crate")?
     }
 }
+
+test "repacking a snapshot drops files older than seven days" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cache-age")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let base = "$root/cache"
+        let part = snapshots("cache", HASH)[2]
+        std.sys.Fs.make_dir_all("$base/objects")?
+        let _ = run(["touch", "-d", "6 days ago", "$base/objects/o$HASH.o"])?
+        let _ = run(["touch", "-d", "8 days ago", "$base/objects/c$HASH.o"])?
+        let sum = pack(base, root, part)?
+        unpack(root, sum, part.dir)?
+        assert std.sys.Fs.exists("$root/stage/objects/o$HASH.o")?
+        assert !std.sys.Fs.exists("$root/stage/objects/c$HASH.o")?
+    }
+}
