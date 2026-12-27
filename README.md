@@ -46,7 +46,30 @@ cargo run --bin server -- --port 8080
 
 Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally. The shim never replays submitted jobs locally.
 
-AWS may charge for storage, logs and controller activity while the worker is off.
+## Costs
+
+Ten hours of builds cost **about $10.80 a month** on the default `c8id.4xlarge` in Oregon (`us-west-2`) when split into ten one-hour sessions. Count overlapping builds once. Four jobs running together for an hour count as one active build hour.
+
+These monthly estimates assume each session starts a new worker and adds two minutes for startup and shutdown plus the default ten idle minutes. Back-to-back builds share that overhead. Frequent short sessions cost more.
+
+| Active build hours | Billed worker hours | Compute + disk | S3 | Networking | Other AWS | Monthly total |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.2 | $1.07 | $0.02 | $0.01 | $0.05 | **$1.15** |
+| 5 | 6 | $5.33 | $0.03 | $0.03 | $0.05 | **$5.44** |
+| 10 | 12 | $10.66 | $0.03 | $0.06 | $0.05 | **$10.80** |
+| 100 | 120 | $106.55 | $0.12 | $0.60 | $0.05 | **$107.32** |
+
+<details>
+<summary>Pricing assumptions and how to adjust the estimate</summary>
+
+For a different schedule, multiply billed worker hours by $0.89376 and add $0.073 per month. Each extra ten-minute idle period costs about $0.15. Estimates use December 2026 prices in USD for a 30-day month, before credits, discounts and taxes.
+
+- **Compute + disk** includes [Linux On-Demand EC2](https://aws.amazon.com/ec2/pricing/on-demand/) at $0.88704/hour and an 8 GiB [gp3 root disk](https://aws.amazon.com/ebs/pricing/) at $0.08/GB-month, prorated while the worker exists.
+- **[S3 Standard](https://aws.amazon.com/s3/pricing/)** assumes 1 GB of average storage at $0.023/GB-month, plus 150 PUT/LIST and 200 GET requests per billed worker hour at $0.005 and $0.0004 per 1,000 respectively. Cache objects expire after seven days. A larger cache or heavy sccache use increases this cost.
+- **Networking** includes one [public IPv4 address](https://aws.amazon.com/vpc/pricing/) at $0.005/hour. Same-region S3 transfers are free. The estimate assumes returned artifacts fit within the account's shared [100 GB monthly internet transfer allowance](https://aws.amazon.com/ec2/pricing/on-demand/).
+- **Other AWS** includes a $0.05 monthly allowance for [ECR](https://aws.amazon.com/ecr/pricing/) and [DynamoDB](https://aws.amazon.com/dynamodb/pricing/on-demand/). The estimate assumes [Lambda](https://aws.amazon.com/lambda/pricing/), [Scheduler](https://aws.amazon.com/eventbridge/pricing/) and [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) fit within available free allowances. Storage and controller activity continue between sessions.
+
+</details>
 
 ## Guides
 
