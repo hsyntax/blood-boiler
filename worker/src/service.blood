@@ -47,6 +47,7 @@ priv fn invoke(reporter: Reporter, action: str, busy: bool) -> str needs { lambd
     }
     let value = std.text.from_utf8_slice(result.payload.view_of()) ?? return "retry"
     let reply = std.json.decode<Reply>(value) ?? return "retry"
+    if reply.state == "ready" && reply.host != reporter.host { return "retry" }
     reply.state
 }
 
@@ -57,18 +58,23 @@ priv fn drain_decision(active: bool) -> Beat {
     if active { .Continue } else { .Drain }
 }
 
-/// Serialize the idle report with admission. Once a drain is acknowledged no new
-/// upload may change the snapshot while the cache process is publishing it.
+/// Only an idle report can start a drain. Fence reservations before sending it
+/// so a lost reply or service restart cannot admit a client with an old address.
 priv fn heartbeat(root: str, reporter: Reporter) -> Beat
     needs { lambda.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move gate)
     std.sys.Fs.lock(gate, .Exclusive)?
     let active = busy(root)?
+    let pending = "$root/idle-pending"
+    if !active { std.sys.write_text(pending, "1")? }
     let state = invoke(reporter, "heartbeat", active)
-    if state == "retry" { return .Retry }
+    if state == "ready" {
+        if std.sys.Fs.exists(pending)? { std.sys.Fs.remove(pending)? }
+        return .Continue
+    }
     if state == "retiring" { std.sys.write_text("$root/retiring", "1")?; return .Continue }
-    if state != "draining" { return .Continue }
+    if state != "draining" { return .Retry }
     std.sys.write_text("$root/draining", "1")?
     drain_decision(active)
 }

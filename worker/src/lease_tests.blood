@@ -97,7 +97,7 @@ impl verify.Model<Host, Action> for Scheduler {
         let w = if left { s.left } else { s.right }
         let other = if left { s.right } else { s.left }
         if a.verb == "reserve" {
-            if !accepting(s.draining, s.retiring) || w.owner != 0 { return .None }
+            if !accepting(s.draining, s.retiring, false) || w.owner != 0 { return .None }
             n.fault = s.draining || s.retiring
             w = Workspace { owner: a.job, phase: .Upload }
         } else {
