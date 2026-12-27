@@ -130,7 +130,10 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "systemctl --no-block poweroff") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "is-active --quiet blood-lifetime.timer") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "loginctl enable-linger builder") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "libcurl4-openssl-dev") &&
+      !strcontains(yamldecode(local.bootstrap).runcmd[0], "libcurl4-openssl-dev") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "install -Dm644 -t /usr/local/include/curl /opt/blood/curl/include/curl/*.h") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "INPUT ( /opt/blood/curl/lib/libcurl.a AS_NEEDED ( -lssl -lcrypto ) )") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "./check-curl") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "/usr/local/bin/rustup-init' | sha256sum -c -") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "runuser -u builder -- env CARGO_HOME=/srv/boiler/worker/cargo") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "--default-toolchain none --profile minimal") &&

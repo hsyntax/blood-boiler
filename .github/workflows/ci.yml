@@ -30,7 +30,7 @@ jobs:
       - name: Install Blood 0.0.24 and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld libcurl4-openssl-dev libssl-dev openssh-server rsync zstd dbus-user-session
+          sudo apt-get install -y clang lld build-essential libssl-dev pkg-config xz-utils openssh-server rsync zstd dbus-user-session
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
           echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  blood.tar.gz' | sha256sum -c -
@@ -38,6 +38,29 @@ jobs:
           tar -xzf blood.tar.gz -C blood/bin
           "$RUNNER_TEMP/blood/bin/blood" --version
           echo "BLOOD_REAL=$RUNNER_TEMP/blood/bin/blood" >> "$GITHUB_ENV"
+      - name: Cache worker libcurl
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        id: curl
+        with:
+          path: ${{ runner.temp }}/blood-curl
+          key: curl-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('packaging/build-curl.sh') }}
+      - name: Build worker libcurl
+        if: steps.curl.outputs.cache-hit != 'true'
+        run: bash packaging/build-curl.sh "$RUNNER_TEMP/blood-curl"
+      - name: Link against the worker archive and verify the version
+        run: |
+          prefix="$RUNNER_TEMP/blood-curl"
+          sudo install -Dm644 -t /usr/local/include/curl "$prefix"/include/curl/*.h
+          echo "INPUT ( $prefix/lib/libcurl.a AS_NEEDED ( -lssl -lcrypto ) )" > "$RUNNER_TEMP/blood-curl.ld"
+          sudo install -m 0644 "$RUNNER_TEMP/blood-curl.ld" /usr/lib/x86_64-linux-gnu/libcurl.so
+          clang -x c - -lcurl -o "$RUNNER_TEMP/check-curl" <<'EOF'
+          #include <curl/curl.h>
+          int main(void) {
+            return LIBCURL_VERSION_NUM != 0x081500 ||
+              curl_version_info(CURLVERSION_FIRST)->version_num != LIBCURL_VERSION_NUM;
+          }
+          EOF
+          "$RUNNER_TEMP/check-curl"
       - name: Verify models, run tests and build release
         working-directory: ${{ matrix.component }}
         run: |
