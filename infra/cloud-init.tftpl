@@ -155,7 +155,7 @@ runcmd:
     echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
     apt-get -o Acquire::Retries=4 update
     apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip \
-      clang lld build-essential git libcurl4-openssl-dev pkg-config libssl-dev btop jq ripgrep
+      clang lld build-essential git openssl pkg-config libssl-dev btop jq ripgrep
     # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
     curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
     echo '5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4  /usr/local/bin/rustup-init' | sha256sum -c -
@@ -196,6 +196,13 @@ runcmd:
     install -m 0755 cache /usr/local/bin/blood-cache
     mkdir -p /opt/blood
     tar --zstd --no-same-owner -xf toolchain.tar.zst -C /opt/blood
+    # Use the bundled archive for -lcurl without changing the system libcurl.so.4.
+    install -d /usr/local/include
+    ln -s /opt/blood/curl/include/curl /usr/local/include/curl
+    echo 'INPUT ( /opt/blood/curl/lib/libcurl.a AS_NEEDED ( -lssl -lcrypto ) )' > blood-curl.ld
+    install -m 0644 blood-curl.ld /usr/lib/x86_64-linux-gnu/libcurl.so
+    printf '%s\n' '#include <curl/curl.h>' 'int main(void) { return LIBCURL_VERSION_NUM != 0x081500 || curl_version_info(CURLVERSION_FIRST)->version_num != LIBCURL_VERSION_NUM; }' | clang -x c - -lcurl -o check-curl
+    ./check-curl
     (cd /srv/boiler/worker && runuser -u builder -- /opt/blood/bin/blood --version)
     ln -s /opt/blood/bin/blood /usr/local/bin/blood
     echo "BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)" > /etc/blood-worker.env

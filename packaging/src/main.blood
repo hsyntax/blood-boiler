@@ -31,8 +31,9 @@ priv fn stage() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.s
     std.sys.Fs.make_dir_all("$stage/bin")?
     execute(stage, ["install", "-m", "0755", compiler.clone(), "bin/blood"])?
     execute(stage, ["cp", "-R", "--", std.sys.Fs.resolve(store)?, "bin/std-store"])?
+    execute(root, ["bash", "packaging/build-curl.sh", "$stage/curl"])?
     execute(stage, ["tar", "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--mode=u+rwX,go+rX,go-w",
-        "--zstd", "-cf", "$dist/toolchain.tar.zst", "bin"])?
+        "--zstd", "-cf", "$dist/toolchain.tar.zst", "bin", "curl"])?
 }
 
 pub fn main() -> u8 {
