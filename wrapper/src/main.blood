@@ -152,7 +152,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     }
     if mode == "never" { return local(cargo, args, "remote mode disabled")? }
 
-    let base = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/blood"
+    let base = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/boiler/worker"
     let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
     let job = std.enc.hex_str(nonce.view_of())
     let candidate = if cargo { cargo_plan(args) } else { plan(args, "$base/jobs/$job/out/artifact") }

@@ -1,7 +1,7 @@
 # Worker lifecycle
 
 1. **Acquire.** The [controller](../controller/src/lifecycle.blood) serializes Lambda requests and records the subnet and EC2 client token in DynamoDB before launch. A definite capacity rejection allows an immediate retry in another availability zone. A lost response triggers lookup by token. Concurrent clients poll for the same worker.
-2. **Boot.** [Cloud-init](../infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/boiler`, bind-mounts the workspace and cache directories, installs checksum-pinned artifacts and joins Tailscale with the EC2 role. The [worker](../worker/src/service.blood) attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
+2. **Boot.** [Cloud-init](../infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/boiler`, creates the worker directory and bind-mounts the cache directories, installs checksum-pinned artifacts and joins Tailscale with the EC2 role. The [worker](../worker/src/service.blood) attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
 3. **Sync.** The client uses Git to select files and rsync over Tailscale SSH to update the mirror and delete stale files. [Review the inputs](../wrapper/README.md#input-boundary) for secrets. Source and compiler output bypass Lambda.
 4. **Execute.** For Blood projects with `package.lock` at the synced root, the selected compiler [fetches locked dependencies](../worker/src/packages.blood) into `cache/packages` within the build scope. The command runs from the mirrored working directory. The client streams output and downloads successful executable builds. Supported [`run` commands](../wrapper/README.md#operation) execute the downloaded program locally.
 5. **Drain.** The worker reports every 30 seconds. On failure, retries start at 500–999 ms with exponential backoff and jitter up to 30 seconds. After ten idle minutes by default, the worker closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration covers abrupt host loss.
@@ -18,9 +18,9 @@ Ten minutes before the maximum lifetime, the worker closes admission and waits f
 
 The encrypted 8 GiB root disk holds Ubuntu and installed tools, including the AWS CLI, Blood toolchain, worker, cache helper and sccache. The builder's home cache (`~/.cache`), root's cache, `/var/cache` and APT lists use separate directories on NVMe. Provisioning removes its private NVMe download directory on exit. Root-owned caches and installer files live outside the builder's writable workspace.
 
-The worker sees its NVMe workspace at `/srv/blood`. The builder's `~/.cargo` and `~/.rustup` point into this workspace. Only the [selected snapshot contents](#s3-snapshots) and S3-backed sccache entries survive termination.
+The worker uses `/srv/boiler/worker` directly on the NVMe filesystem. The directory is private to `builder`. The builder's `~/.cargo` and `~/.rustup` point into this workspace. Only the [selected snapshot contents](#s3-snapshots) and S3-backed sccache entries survive termination.
 
-| Path under `/srv/blood` | Lifetime and ownership |
+| Path under `/srv/boiler/worker` | Lifetime and ownership |
 | --- | --- |
 | `workspaces/<id>/src` | Incremental mirror for one client, user and project path |
 | `workspaces/<id>/store` | Private Blood database for that mirror |
@@ -48,7 +48,7 @@ Each command runs in its own systemd scope for up to six hours. Blood and Cargo 
 | `c8id.8xlarge` | 4 | 28 | 14 GiB |
 | `c8id.16xlarge` | 8 | 56 | 14 GiB |
 
-The worker rejects builds if the profile in `/srv/blood/use-systemd` is missing or inconsistent with the host's online CPUs, memory or `boiler.slice` quota. Replace older workers whose profile contains only the slot count.
+The worker rejects builds if the profile in `/srv/boiler/worker/use-systemd` is missing or inconsistent with the host's online CPUs, memory or `boiler.slice` quota. Replace older workers whose profile contains only the slot count.
 
 On the default worker, two CPU-bound builds can each use seven vCPUs. Four equally busy builds can each use about 3.75 vCPUs. When a build blocks or finishes, the others can use spare CPU time up to their individual limits. Each slot keeps its own hard memory limit.
 

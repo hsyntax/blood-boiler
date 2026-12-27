@@ -50,7 +50,7 @@ run "single_builder" {
     condition = (
       alltrue([for command in [
         "mountpoint -q /srv/boiler",
-        "bind_nvme worker /srv/blood",
+        "install -d -m 0700 -o builder -g builder /srv/boiler/worker /srv/boiler/worker/tmp",
         "bind_nvme user-cache /home/builder/.cache",
         "bind_nvme root-cache /root/.cache",
         "bind_nvme system-cache /var/cache",
@@ -58,13 +58,26 @@ run "single_builder" {
         "work=$(mktemp -d /srv/boiler/install.XXXXXXXX)",
         "cd \"$work\""
       ] : strcontains(split("apt-get", yamldecode(local.bootstrap).runcmd[0])[0], command)]) &&
-      strcontains(local.bootstrap, "TMPDIR=/srv/blood/tmp") &&
-      strcontains(local.bootstrap, "ln -s /srv/blood/cargo /home/builder/.cargo") &&
+      !strcontains(local.bootstrap, "bind_nvme worker ") &&
+      strcontains(local.bootstrap, "TMPDIR=/srv/boiler/worker/tmp") &&
+      strcontains(local.bootstrap, "ln -s /srv/boiler/worker/cargo /home/builder/.cargo") &&
       strcontains(local.bootstrap, "install -m 0755 sccache /usr/local/bin/sccache") &&
       strcontains(local.bootstrap, "-xf toolchain.tar.zst -C /opt/blood") &&
       !strcontains(local.bootstrap, "cd /root")
     )
     error_message = "Mount caches and stage downloads on NVMe before provisioning, keeping installed tools on the root disk."
+  }
+  assert {
+    condition = alltrue([
+      for unit in ["blood-worker", "blood-checkpoint"] : one([
+        for file in yamldecode(local.bootstrap).write_files :
+        contains(split("\n", file.content), "RequiresMountsFor=/srv/boiler /home/builder/.cache") &&
+        contains(split("\n", file.content), "ConditionPathIsMountPoint=/srv/boiler") &&
+        contains(split("\n", file.content), "WorkingDirectory=/srv/boiler/worker")
+        if file.path == "/etc/systemd/system/${unit}.service"
+      ])
+    ])
+    error_message = "Both services must check the NVMe mount and run in its worker directory."
   }
   assert {
     condition = (
@@ -101,10 +114,10 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "loginctl enable-linger builder") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "libcurl4-openssl-dev") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "/usr/local/bin/rustup-init' | sha256sum -c -") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "runuser -u builder -- env CARGO_HOME=/srv/blood/cargo") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "runuser -u builder -- env CARGO_HOME=/srv/boiler/worker/cargo") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "--default-toolchain none --profile minimal") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sccache.tar.gz' | sha256sum -c -") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "/srv/blood/cache/registry /srv/blood/cargo/registry") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "/srv/boiler/worker/cache/registry /srv/boiler/worker/cargo/registry") &&
       strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_S3_KEY_PREFIX=") &&
       strcontains(yamldecode(local.bootstrap).write_files[0].content, "SCCACHE_SERVER_UDS=") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "sha256sum /usr/bin/clang /usr/bin/ld.lld") &&
@@ -144,7 +157,7 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "MemTotal:") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "int(($2 / 1024 - 1536) / 4)") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "test \"$memory_mib\" -gt 0") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 15 $memory_mib\" > /srv/blood/use-systemd")
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 15 $memory_mib\" > /srv/boiler/worker/use-systemd")
     )
     error_message = "The default worker must share 15 vCPUs across four slots and reserve 1.5 GiB of usable memory."
   }
@@ -166,7 +179,7 @@ run "previous_default" {
     condition = (
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=2800%" &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 28 $memory_mib\" > /srv/blood/use-systemd")
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 28 $memory_mib\" > /srv/boiler/worker/use-systemd")
     )
     error_message = "The 8xlarge worker must retain four 14 GiB slots and 28 vCPUs for builds."
   }
@@ -194,7 +207,7 @@ run "larger_machine" {
     condition = (
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=5600%" &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"8 56 $memory_mib\" > /srv/blood/use-systemd")
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"8 56 $memory_mib\" > /srv/boiler/worker/use-systemd")
     )
     error_message = "The 16xlarge worker must retain eight 14 GiB slots and 56 vCPUs for builds."
   }
