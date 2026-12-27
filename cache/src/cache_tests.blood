@@ -33,23 +33,24 @@ test "a lost first publication reply allows the same worker to rotate a changed 
         let root = t.path()
         let remote = "$root/remote"
         let scratch = "$root/scratch"
+        let part = Snapshot { dir: "objects", prefix: remote.clone(), budget: GIB }
         let file = "$root/cache/objects/o$HASH.o"
         std.sys.Fs.make_dir_all(remote)?
         std.sys.Fs.make_dir_all(scratch)?
         std.sys.Fs.make_dir_all("$root/cache/objects")?
         std.sys.write_text(file, "first")?
         std.sys.write_text("$remote/lose-reply", "1")?
-        assert (try save(remote, root, scratch)).is_err()
+        assert (try save(part, root, scratch)).is_err()
         let first = load_manifest(remote)?
         assert !first.current.is_empty() && first.previous.is_empty()
-        assert std.sys.Fs.read_text("$root/restored")? == first.current
+        assert std.sys.Fs.read_text("$root/cache/.restored-objects")? == first.current
         std.sys.Fs.remove("$remote/lose-reply")?
         std.sys.write_text(file, "second")?
-        save(remote, root, scratch)?
+        save(part, root, scratch)?
         let next = load_manifest(remote)?
         assert next.current != first.current && next.previous == first.current
         assert std.sys.Fs.exists("$remote/${first.current}.tar.zst")?
-        assert std.sys.Fs.read_text("$root/restored")? == next.current
+        assert std.sys.Fs.read_text("$root/cache/.restored-objects")? == next.current
     }
 }
 
@@ -60,52 +61,51 @@ test "save rotates validated generations and preserves the last usable fallback"
         let root = t.path()
         let remote = "$root/remote"
         let scratch = "$root/scratch"
-        let prefix = remote.clone()
+        let part = Snapshot { dir: "objects", prefix: remote.clone(), budget: GIB }
         let file = "$root/cache/objects/o$HASH.o"
         std.sys.Fs.make_dir_all(remote)?
         std.sys.Fs.make_dir_all(scratch)?
         provide { TestBucket } {
-            restore(prefix, root, scratch)?
+            restore(part, root, scratch)?
             assert !std.sys.Fs.exists("$root/cache")?
             std.sys.Fs.make_dir_all("$root/cache/objects")?
             std.sys.write_text(file, "first")?
-            save(prefix, root, scratch)?
-            let first = load_manifest(prefix)?
+            save(part, root, scratch)?
+            let first = load_manifest(remote)?
             assert first.previous.is_empty()
             std.sys.write_text(file, "second")?
-            save(prefix, root, scratch)?
-            let second = load_manifest(prefix)?
+            save(part, root, scratch)?
+            let second = load_manifest(remote)?
             assert second.current != first.current && second.previous == first.current
-            save(prefix, root, scratch)?
-            assert load_manifest(prefix)?.previous == first.current
+            save(part, root, scratch)?
+            assert load_manifest(remote)?.previous == first.current
             std.sys.write_text("$remote/deny-publish", "1")?
             std.sys.write_text(file, "third")?
-            assert (try save(prefix, root, scratch)).is_err()
-            assert load_manifest(prefix)?.current == second.current
-            assert std.sys.Fs.read_text("$root/restored")? == second.current
+            assert (try save(part, root, scratch)).is_err()
+            assert load_manifest(remote)?.current == second.current
+            assert std.sys.Fs.read_text("$root/cache/.restored-objects")? == second.current
             assert std.sys.Fs.exists("$remote/${first.current}.tar.zst")?
             std.sys.Fs.remove("$remote/deny-publish")?
             std.sys.Fs.remove_tree("$root/cache")?
-            std.sys.Fs.remove("$root/restored")?
             std.sys.write_text("$remote/${second.current}.tar.zst", "broken")?
             std.sys.write_text("$remote/transient", "1")?
-            restore(prefix, root, scratch)?
+            restore(part, root, scratch)?
             assert std.sys.Fs.read_text(file)? == "first"
             std.sys.write_text(file, "new")?
-            save(prefix, root, scratch)?
-            assert load_manifest(prefix)?.previous == first.current
+            save(part, root, scratch)?
+            assert load_manifest(remote)?.previous == first.current
             assert !std.sys.Fs.exists("$remote/${second.current}.tar.zst")?
             std.sys.Fs.remove_tree("$root/cache")?
             let before = std.sys.Fs.read_text("$remote/latest.json")?
             std.sys.write_text("$remote/outage", "1")?
-            assert (try restore(prefix, root, scratch)).is_err()
+            assert (try restore(part, root, scratch)).is_err()
             std.sys.Fs.remove("$remote/outage")?
             std.sys.Fs.make_dir_all("$root/cache/objects")?
             std.sys.write_text(file, "cold")?
-            assert (try save(prefix, root, scratch)).is_err()
+            assert (try save(part, root, scratch)).is_err()
             assert std.sys.Fs.read_text("$remote/latest.json")? == before
             std.sys.write_text("$remote/latest.json", "invalid")?
-            assert (try save(prefix, root, scratch)).is_err()
+            assert (try save(part, root, scratch)).is_err()
             assert std.sys.Fs.read_text("$remote/latest.json")? == "invalid"
         }
     }
@@ -123,21 +123,102 @@ test "pruning removes whole expired or oversized entries and preserves unrelated
         std.sys.write_text("$base/objects/plan.key", "private")?
         std.sys.write_text("$base/packages/$HASH/a", "a")?
         std.sys.write_text("$base/packages/$HASH/b", "zz")?
-        assert select_files(base, root, 0, 2)? == ["objects/o$HASH.o"]
+        let objects = Snapshot { dir: "objects", prefix: "", budget: 2 }
+        let packages = Snapshot { dir: "packages", prefix: "", budget: 2 }
+        assert select_files(base, root, 0, objects)? == ["objects/o$HASH.o"]
+        assert std.sys.Fs.exists("$base/packages/$HASH")?
+        assert select_files(base, root, 0, packages)?.is_empty()
         assert !std.sys.Fs.exists("$base/packages/$HASH")?
         let lock = std.sys.Fs.open("$root/cache.lock", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move lock)
         std.sys.Fs.lock(lock, .Shared)?
-        assert (try snapshot(root, root)).is_err()
+        assert (try snapshot(objects, root, root)).is_err()
         for prefix in [".git-", ".tag-", ".ws-", ".ws-none-"] {
             std.sys.write_text("$base/packages/$prefix$HASH", HASH)?
         }
         std.sys.Fs.make_dir_all("$root/next")?
-        assert select_files(base, "$root/next", std.sys.Clock.wall().ns + 1_000_000_000, MAX_BYTES)?.is_empty()
+        let cutoff = std.sys.Clock.wall().ns + 1_000_000_000
+        assert select_files(base, "$root/next", cutoff, objects)?.is_empty()
+        assert select_files(base, "$root/next", cutoff, packages)?.is_empty()
         assert !std.sys.Fs.exists("$base/objects/o$HASH.o")?
         assert std.sys.Fs.exists("$base/objects/plan.key")?
         for prefix in [".git-", ".tag-", ".ws-", ".ws-none-"] {
             assert std.sys.Fs.exists("$base/packages/$prefix$HASH")?
         }
+    }
+}
+
+priv fn seed_caches(root: str, parts: Vec<Snapshot>, paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all("$root/scratch")?
+    for part in parts { std.sys.Fs.make_dir_all(part.prefix)? }
+    for path in paths {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, "first")?
+    }
+}
+
+test "a fresh environment reuses both dependency snapshots but leaves compiled objects behind" {
+    provide { std.sys.Host, TestBucket } {
+        let t = std.r#test.TempDir.with_prefix("cache-portable")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let remote = "$root/remote"
+        let scratch = "$root/scratch"
+        let parts = snapshots(remote, HASH)
+        let pkg = "$root/cache/packages/$HASH/package.blood"
+        let crate = "$root/cache/registry/cache/index.crates.io-1949cf8c6b5b557f/lib-1.0.crate"
+        let obj = "$root/cache/objects/o$HASH.o"
+        seed_caches(root, parts, [pkg.clone(), crate.clone(), obj.clone()])?
+        std.sys.write_text("$root/cache/packages/.git-$HASH", HASH)?
+        transfer_all("save", parts, root, scratch)?
+        let packages = load_manifest("$remote/blood-packages/v1")?
+        let registry = load_manifest("$remote/cargo-registry/v1")?
+        let objects = load_manifest("$remote/objects/$HASH")?
+        assert !objects.current.is_empty()
+        std.sys.Fs.remove_tree("$root/cache")?
+        let next = snapshots(remote, "new-host")
+        transfer_all("restore", next, root, scratch)?
+        assert std.sys.Fs.read_text(pkg)? == "first"
+        assert std.sys.Fs.read_text("$root/cache/packages/.git-$HASH")? == HASH
+        assert std.sys.Fs.read_text(crate)? == "first"
+        assert std.sys.Fs.read_text("$root/cache/.restored-packages")? == packages.current
+        assert std.sys.Fs.read_text("$root/cache/.restored-registry")? == registry.current
+        assert !std.sys.Fs.exists("$root/cache/objects")?
+        assert !std.sys.Fs.exists("$root/cache/.restored-objects")?
+        assert (try transfer_all("restore", parts, root, scratch)).is_err()
+        assert !std.sys.Fs.exists(obj)?
+    }
+}
+
+test "failed package restore protects its manifest while other snapshots restore and rotate" {
+    provide { std.sys.Host, TestBucket } {
+        let t = std.r#test.TempDir.with_prefix("cache-partial")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let remote = "$root/remote"
+        let scratch = "$root/scratch"
+        let parts = snapshots(remote, HASH)
+        let pkg = "$root/cache/packages/$HASH/package.blood"
+        let crate = "$root/cache/registry/cache/index.crates.io-1949cf8c6b5b557f/lib-1.0.crate"
+        let obj = "$root/cache/objects/o$HASH.o"
+        seed_caches(root, parts, [pkg.clone(), crate.clone(), obj.clone()])?
+        transfer_all("save", parts, root, scratch)?
+        let packages = load_manifest(parts[0].prefix)?
+        let registry = load_manifest(parts[1].prefix)?
+        let objects = load_manifest(parts[2].prefix)?
+        std.sys.Fs.remove_tree("$root/cache")?
+        std.sys.write_text("$remote/blood-packages/v1/outage", "1")?
+        assert (try transfer_all("restore", parts, root, scratch)).is_err()
+        assert !std.sys.Fs.exists(pkg)?
+        assert !std.sys.Fs.exists("$root/cache/.restored-packages")?
+        assert std.sys.Fs.read_text(crate)? == "first"
+        assert std.sys.Fs.read_text(obj)? == "first"
+        std.sys.Fs.remove("$remote/blood-packages/v1/outage")?
+        std.sys.Fs.make_dir_all("$root/cache/packages/$HASH")?
+        for path in [pkg.clone(), crate.clone(), obj.clone()] { std.sys.write_text(path, "second")? }
+        assert (try transfer_all("save", parts, root, scratch)).is_err()
+        assert load_manifest(parts[0].prefix)? == packages
+        assert load_manifest(parts[1].prefix)?.previous == registry.current
+        assert load_manifest(parts[2].prefix)?.previous == objects.current
     }
 }
