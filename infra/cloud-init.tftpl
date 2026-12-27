@@ -197,8 +197,8 @@ runcmd:
     mkdir -p /opt/blood
     tar --zstd --no-same-owner -xf toolchain.tar.zst -C /opt/blood
     # Use the bundled archive for -lcurl without changing the system libcurl.so.4.
-    install -d /usr/local/include
-    ln -s /opt/blood/curl/include/curl /usr/local/include/curl
+    # Blood resolves external package includes and checks their physical paths.
+    install -Dm644 -t /usr/local/include/curl /opt/blood/curl/include/curl/*.h
     echo 'INPUT ( /opt/blood/curl/lib/libcurl.a AS_NEEDED ( -lssl -lcrypto ) )' > blood-curl.ld
     install -m 0644 blood-curl.ld /usr/lib/x86_64-linux-gnu/libcurl.so
     printf '%s\n' '#include <curl/curl.h>' 'int main(void) { return LIBCURL_VERSION_NUM != 0x081500 || curl_version_info(CURLVERSION_FIRST)->version_num != LIBCURL_VERSION_NUM; }' | clang -x c - -lcurl -o check-curl
