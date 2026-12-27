@@ -15,6 +15,7 @@ priv layer TestBucket: Bucket needs { std.sys.Fs, std.sys.Process } {
         let dir = std.path.parent(key) ?? fail std.sys.io(.Invalid, key)
         if std.sys.Fs.exists("$dir/deny-publish")? { fail std.sys.io(.Denied, key) }
         std.sys.write_text(key, json)?
+        if std.sys.Fs.exists("$dir/lose-reply")? { fail std.sys.io(.Invalid, "lost manifest reply") }
     }
     fn upload(key: str, path: str) fails { std.sys.IoError } {
         let _ = run(["cp", "--", path.clone(), key.clone()])?
@@ -23,6 +24,33 @@ priv layer TestBucket: Bucket needs { std.sys.Fs, std.sys.Process } {
         let _ = run(["cp", "--", key.clone(), path.clone()])?
     }
     fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+}
+
+test "a lost first publication reply allows the same worker to rotate a changed snapshot" {
+    provide { std.sys.Host, TestBucket } {
+        let t = std.r#test.TempDir.with_prefix("cache-lost")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let remote = "$root/remote"
+        let scratch = "$root/scratch"
+        let file = "$root/cache/objects/o$HASH.o"
+        std.sys.Fs.make_dir_all(remote)?
+        std.sys.Fs.make_dir_all(scratch)?
+        std.sys.Fs.make_dir_all("$root/cache/objects")?
+        std.sys.write_text(file, "first")?
+        std.sys.write_text("$remote/lose-reply", "1")?
+        assert (try save(remote, root, scratch)).is_err()
+        let first = load_manifest(remote)?
+        assert !first.current.is_empty() && first.previous.is_empty()
+        assert std.sys.Fs.read_text("$root/restored")? == first.current
+        std.sys.Fs.remove("$remote/lose-reply")?
+        std.sys.write_text(file, "second")?
+        save(remote, root, scratch)?
+        let next = load_manifest(remote)?
+        assert next.current != first.current && next.previous == first.current
+        assert std.sys.Fs.exists("$remote/${first.current}.tar.zst")?
+        assert std.sys.Fs.read_text("$root/restored")? == next.current
+    }
 }
 
 test "save rotates validated generations and preserves the last usable fallback" {
@@ -54,6 +82,7 @@ test "save rotates validated generations and preserves the last usable fallback"
             std.sys.write_text(file, "third")?
             assert (try save(prefix, root, scratch)).is_err()
             assert load_manifest(prefix)?.current == second.current
+            assert std.sys.Fs.read_text("$root/restored")? == second.current
             assert std.sys.Fs.exists("$remote/${first.current}.tar.zst")?
             std.sys.Fs.remove("$remote/deny-publish")?
             std.sys.Fs.remove_tree("$root/cache")?

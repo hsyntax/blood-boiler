@@ -8,11 +8,12 @@
 | --- | --- |
 | [Controller](../controller/src/model_tests.blood) | Reports from previous workers cannot change the lease. Launch retries reuse the EC2 token. Clients cannot acquire stale or draining workers. |
 | [Worker leases](../worker/src/lease_tests.blood) | Stale jobs cannot affect other leases. Fenced workers reject reservations and drain when leases clear. |
+| [Idle heartbeats](../worker/src/heartbeat_tests.blood) | An old client cannot reserve after the controller commits a drain, even if the reply is lost and the service restarts. A confirmed ready reply restores admission after a timeout. |
 | [Slot reclamation](../worker/src/lease_tests.blood) | Surviving children retain the last slot after launcher death, compiler failure or cancellation. Cleanup lets a sole waiter start. |
 | [CPU sharing](../worker/src/allocation_tests.blood) | Runnable jobs share spare CPU within slice and job caps on the default four-slot worker. Stopping scopes can still consume CPU. |
 | [Wrapper routing](../wrapper/src/model_tests.blood) | After target selection, only `auto` permits local fallback before submission. Remote `cargo clean` never deletes local files. |
 | [Checkpoint ordering](../worker/src/checkpoint_tests.blood) | Each completed write reaches the snapshot or leaves a retry marker, even on upload failure. |
-| [Snapshot publication](../cache/src/model_tests.blood) | Interruptions and lost acknowledgements cannot leave dangling blob references or discard the verified fallback. |
+| [Snapshot publication](../cache/src/model_tests.blood) | Interruptions cannot leave dangling blob references or discard the verified fallback. After a lost manifest reply, the same worker can publish identical or changed bytes. |
 | [Rust toolchains](../worker/src/rust_tests.blood) | The compiler probe must pass. Clippy also requires a successful component check or install. |
 
 ## The checkpoint race
@@ -23,6 +24,7 @@ Builds take the shared lock first so the timer must capture the writes or leave 
 
 ## Assumptions
 
+- **Heartbeat replies.** The idle model starts with a client that already knows the worker address. It runs the worker heartbeat against a mock Lambda and reconstructs the worker from local markers between attempts. The controller serializes requests and never returns ready after committing a drain for that instance. The lease model covers jobs after admission.
 - **Storage.** Lock acquisition, marker rotations and individual object writes are atomic. Models assume one publisher, unique live job IDs, serialized controller updates, no corruption and no lifecycle deletions.
 - **Progress.** The slot model treats expiry as an event and successful scope termination as one step. One waiter renews and polls without competition. The holder exits or expires and cleanup succeeds. Draining requires jobs to finish or stop renewing and the controller to answer repeated heartbeats.
 - **CPU.** Service rounds repeat with enough parallel work to use each share. [Worker profiles](../worker/src/profile_tests.blood), [per-run overrides](../worker/src/override_tests.blood) and [Terraform tests](../infra/tests/builder.tftest.hcl) check configuration. The model cannot predict Linux scheduling, peak memory or which process the kernel kills under memory pressure.

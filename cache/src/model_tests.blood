@@ -19,7 +19,7 @@ priv fn bit(name: str) -> u64 {
 }
 
 @derive(Copy)
-priv struct Publication { priv skip_upload: bool }
+priv struct Publication { priv skip_upload: bool = false, priv late_first_marker: bool = false }
 
 impl verify.Named<str> for Publication {
     fn action_name(_m: Self, action: str) -> str { action.clone() }
@@ -29,7 +29,7 @@ impl verify.Model<Store, str> for Publication {
     fn init(_m: Self, mut out: Vec<Store>) {
         out.push(Store { manifest: Manifest { current: "", previous: "" } })
     }
-    fn actions(_m: Self, s: Store, mut out: Vec<str>) {
+    fn actions(m: Self, s: Store, mut out: Vec<str>) {
         if s.upload.is_empty() {
             out.push("cold restore failed")
             out.push("restore current")
@@ -37,8 +37,9 @@ impl verify.Model<Store, str> for Publication {
             for name in ["a", "b", "c"] { out.push(name.clone()) }
         } else {
             out.push("interrupt")
-            if !s.published { out.push("publish") }
-            else if s.good != s.upload { out.push("write marker") }
+            let first = s.manifest.current.is_empty() && !m.late_first_marker
+            if (first || s.published) && s.good != s.upload { out.push("write marker") }
+            else if !s.published { out.push("publish") }
             else { out.push("collect") }
         }
     }
@@ -49,6 +50,13 @@ impl verify.Model<Store, str> for Publication {
         else if a == "restore current" { n.good = old.current.clone() }
         else if a == "restore fallback" { n.good = old.previous.clone() }
         else if a == "interrupt" || a == "collect" {
+            // The manifest PUT may have committed before its reply was lost.
+            // The same worker must be able to save identical or changed bytes.
+            if s.published {
+                for sum in ["a", "b", "c"] {
+                    if next_manifest(old, s.good, sum) is .None { n.fault = "cannot retry publication" }
+                }
+            }
             if a == "collect" { n.objects = s.objects ^ (s.objects & s.garbage) }
             n.upload = ""
             n.published = false
@@ -82,7 +90,7 @@ impl verify.Model<Store, str> for Publication {
 }
 
 test "interrupted checkpoints keep a usable manifest and protect a verified fallback" {
-    let spec = verify.spec<Publication, Store, str>(Publication { skip_upload: false })
+    let spec = verify.spec<Publication, Store, str>(Publication {})
     let graph = spec.explore(.{ name: "generation rotation" })
     let rotated = false
     for i in 0..graph.states_len() {
@@ -90,7 +98,10 @@ test "interrupted checkpoints keep a usable manifest and protect a verified fall
     }
     assert rotated
     let broken = verify.spec<Publication, Store, str>(Publication { skip_upload: true })
+    let late = verify.spec<Publication, Store, str>(Publication { late_first_marker: true })
     verify.assert_all_break([
+        verify.breaks("marker after first PUT", late.try_explore(.{ name: "lost reply" }).verdict,
+            op: .Some("rotation"), kind: .Some(.Custom("cannot retry publication"))),
         verify.breaks("publish before upload", broken.try_explore(.{ name: "missing upload" }).verdict,
             op: .Some("manifest"), kind: .Some(.Custom("missing blob"))),
     ])

@@ -71,6 +71,11 @@ priv fn obsolete(m: Manifest, prior: str) -> bool {
     !prior.is_empty() && prior != m.current && prior != m.previous
 }
 
+priv fn record_generation(root: str, scratch: str, sum: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$scratch/generation", sum)?
+    std.sys.Fs.rename("$scratch/generation", "$root/restored")?
+}
+
 priv fn save(prefix: str, root: str, scratch: str) needs { Bucket, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let sum = snapshot(root, scratch)?
     if sum.is_empty() { return }
@@ -79,8 +84,12 @@ priv fn save(prefix: str, root: str, scratch: str) needs { Bucket, std.sys.Fs, s
     let m = next_manifest(old, good, sum) ?? fail std.sys.io(.Invalid, "preserving remote cache after unsuccessful restore")
     // Re-upload even identical bytes to renew the lifecycle expiry of the blob.
     Bucket.upload("$prefix/$sum.tar.zst", "$scratch/data")?
+    // For the first publication there is no verified fallback to preserve.
+    // Record the confirmed upload first so a lost PUT reply remains retryable.
+    // On rotations the old marker is valid on both sides of the PUT.
+    if old.current.is_empty() { record_generation(root, scratch, sum)? }
     Bucket.publish("$prefix/latest.json", std.json.encode(m))?
-    std.sys.write_text("$root/restored", sum)?
+    if !old.current.is_empty() { record_generation(root, scratch, sum)? }
     for prior in [old.current.clone(), old.previous.clone()] {
         if obsolete(m, prior) {
             Bucket.remove("$prefix/$prior.tar.zst")?

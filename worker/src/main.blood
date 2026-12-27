@@ -213,8 +213,13 @@ priv fn occupied(root: str, ws: str) -> bool
     false
 }
 
-priv fn accepting(draining: bool, retiring: bool) -> bool {
-    !draining && !retiring
+priv fn accepting(draining: bool, retiring: bool, pending: bool) -> bool {
+    !draining && !retiring && !pending
+}
+
+priv fn admission_open(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    accepting(std.sys.Fs.exists("$root/draining")?, std.sys.Fs.exists("$root/retiring")?,
+        std.sys.Fs.exists("$root/idle-pending")?)
 }
 
 priv fn can_start(draining: bool, stale: bool, started: bool) -> bool {
@@ -249,7 +254,7 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         let gate = std.sys.Fs.open("$root/gate", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move gate)
         if !take_lock(gate)? { return 75 }
-        if !accepting(std.sys.Fs.exists("$root/draining")?, std.sys.Fs.exists("$root/retiring")?) { return 75 }
+        if !admission_open(root)? { return 75 }
         if occupied(root, ws)? { return 75 }
         std.sys.Fs.make_dir_all("$ws/src")?
         std.sys.Fs.make_dir_all("$root/jobs")?

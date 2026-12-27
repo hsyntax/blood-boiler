@@ -152,6 +152,35 @@ test "worker retries failed or malformed invocations even when the payload looks
     }
 }
 
+test "only a confirmed ready heartbeat reopens reservations after an idle timeout" {
+    provide { std.sys.Host, std.os.Libc, aws.mock.Backend([
+        .Err(aws.Error.Transport { detail: "timeout" }),
+        aws.mock.text(200, r#"{"state":"error","host":""}"#),
+        aws.mock.text(200, r#"{"state":"ready","host":"100.64.0.4"}"#),
+        aws.mock.text(200, r#"{"state":"ready","host":"100.64.0.3"}"#),
+        .Err(aws.Error.Transport { detail: "timeout" }),
+        aws.mock.text(200, r#"{"state":"draining","host":""}"#),
+    ]), lambda.Live() } {
+        let t = std.r#test.TempDir.with_prefix("worker-admission")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/workspaces")?
+        let job = Job { workspace: "ws", id: "job" }
+        let reporter = Reporter { controller: "test", instance: "i-test", host: "100.64.0.3" }
+        for _ in 0..3 {
+            assert heartbeat(root, reporter)? is .Retry
+            assert dispatch(root, "reserve", job)? == 75
+        }
+        assert heartbeat(root, reporter)? is .Continue
+        assert dispatch(root, "reserve", job)? == 0
+        assert dispatch(root, "release", job)? == 0
+        assert heartbeat(root, reporter)? is .Retry
+        assert dispatch(root, "reserve", job)? == 75
+        assert heartbeat(root, reporter)? is .Drain
+        assert dispatch(root, "reserve", job)? == 75
+    }
+}
+
 test "worker rechecks activity on retry and never drains with an active lease" {
     provide { std.sys.Host, std.os.Libc, aws.mock.Backend([
         aws.mock.text(503, "{}"),
@@ -165,8 +194,10 @@ test "worker rechecks activity on retry and never drains with an active lease" {
         std.sys.Fs.make_dir_all("$root/workspaces")?
         let job = Job { workspace: "ws", id: "job" }
         let reporter = Reporter { controller: "test", instance: "i-test", host: "100.64.0.3" }
-        assert heartbeat(root, reporter)? is .Retry
         assert dispatch(root, "reserve", job)? == 0
+        assert heartbeat(root, reporter)? is .Retry
+        assert dispatch(root, "renew", job)? == 0
+        assert admission_open(root)?
         assert heartbeat(root, reporter)? is .Continue
         assert std.sys.Fs.exists("$root/retiring")?
         assert heartbeat(root, reporter)? is .Continue
@@ -177,7 +208,7 @@ test "worker rechecks activity on retry and never drains with an active lease" {
         assert calls.len() == 4
         for i in 0..calls.len() {
             let report = std.json.decode<Report>(std.text.from_utf8_slice(calls[i].body.view_of())?)?
-            assert report.busy == (i == 1 || i == 2)
+            assert report.busy == (i < 3)
         }
     }
 }

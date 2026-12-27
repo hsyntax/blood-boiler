@@ -1,0 +1,92 @@
+namespace worker;
+
+// A client already has a ready address. An idle heartbeat may start a drain
+// before that client reserves a workspace. The controller commits at most
+// one drain and never returns ready once it has committed.
+@derive(Copy, Eq, Hash)
+priv struct Admission {
+    priv controller_draining: bool = false,
+    priv pending: bool = false,
+    priv draining: bool = false,
+    priv reserved: bool = false,
+    priv fault: bool = false,
+}
+
+@derive(Copy)
+priv struct Heartbeats { priv forget_pending: bool = false }
+
+impl verify.Named<str> for Heartbeats {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+// Rebuild the worker from its on-disk markers at each step, as after a restart.
+// Exercise the actual heartbeat and reservation checks with a fresh mock Lambda.
+priv fn admission_step(m: Heartbeats, s: Admission, a: str) -> Admission
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = "/worker"
+    std.sys.Fs.make_dir_all("$root/workspaces")?
+    if s.pending { std.sys.write_text("$root/idle-pending", "1")? }
+    if s.draining { std.sys.write_text("$root/draining", "1")? }
+    let n = s
+    if a == "reserve" {
+        n.reserved = admission_open(root)?
+        return n
+    }
+    n.controller_draining = s.controller_draining || a == "lose drain reply" || a == "drain"
+    let lost = a == "lose drain reply" || a == "timeout"
+    let reply: Result<aws.Response, aws.Error> = if lost {
+        .Err(aws.Error.Transport { detail: "timeout" })
+    } else if n.controller_draining {
+        aws.mock.text(200, r#"{"state":"draining","host":""}"#)
+    } else {
+        aws.mock.text(200, r#"{"state":"ready","host":"100.64.0.3"}"#)
+    }
+    provide { aws.mock.Backend([move reply]), lambda.Live(), TestCommands } {
+        let beat = heartbeat(root, Reporter { controller: "test", instance: "i-test", host: "100.64.0.3" })?
+        if lost { n.fault = !(beat is .Retry) }
+        else if n.controller_draining { n.fault = !(beat is .Drain) }
+        else { n.fault = !(beat is .Continue) || !admission_open(root)? }
+    }
+    n.pending = !m.forget_pending && std.sys.Fs.exists("$root/idle-pending")?
+    n.draining = std.sys.Fs.exists("$root/draining")?
+    n
+}
+
+impl verify.Model<Admission, str> for Heartbeats {
+    fn init(_m: Self, mut out: Vec<Admission>) { out.push(Admission {}) }
+    fn actions(_m: Self, s: Admission, mut out: Vec<str>) {
+        if s.reserved { return }
+        out.push("reserve")
+        if s.draining { return }
+        out.push("timeout")
+        out.push("lose drain reply")
+        out.push("drain")
+        if !s.controller_draining { out.push("ready") }
+    }
+    fn step(m: Self, s: Admission, a: str) -> Option<Admission> {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            .Some(admission_step(m, s, a) ?? Admission { fault: true })
+        }
+    }
+    fn check(_m: Self, s: Admission, mut broken: Vec<verify.FailureId>) {
+        if s.fault { broken.push(verify.FailureId.invariant("heartbeat", .Custom("incorrect recovery"))) }
+        if s.controller_draining && s.reserved {
+            broken.push(verify.FailureId.invariant("admission", .Custom("reserved after drain")))
+        }
+    }
+}
+
+test "a lost idle heartbeat reply cannot admit an old client after a remote drain" {
+    let spec = verify.spec<Heartbeats, Admission, str>(Heartbeats {})
+    let graph = spec.explore(.{ name: "idle heartbeat", deadlock: false })
+    let lost = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.controller_draining && s.pending && !s.draining { lost = true }
+    }
+    assert lost
+    let original = verify.spec<Heartbeats, Admission, str>(Heartbeats { forget_pending: true })
+    verify.assert_all_break([
+        verify.breaks("reopen after timeout", original.try_explore(.{ name: "lost fence", deadlock: false }).verdict,
+            op: .Some("admission"), kind: .Some(.Custom("reserved after drain"))),
+    ])
+}
