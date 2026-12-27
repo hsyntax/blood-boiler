@@ -46,7 +46,7 @@ The verification code is a string, valid for five minutes with up to five attemp
 
 ## Build and install
 
-From the repository root on Linux x86-64 with Blood 0.0.23, libcurl and OpenSSL development headers, Python 3 and OpenSSH server installed, run the following as a regular user.
+From the repository root on Linux x86-64 with Blood 0.0.24, libcurl and OpenSSL development headers, Python 3 and OpenSSH server installed, run the following as a regular user.
 
 ```sh
 mkdir -p dist

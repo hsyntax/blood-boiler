@@ -4,7 +4,7 @@ Build and test SSH signup, email verification and key management without a worke
 
 ## Local build and test
 
-Use Linux x86-64, Blood 0.0.23, Clang 16+, libcurl and OpenSSL development headers, OpenSSH client and server, Python 3 with boto3 and cryptography, and Docker or Podman. On Ubuntu 24.04 install `clang lld libcurl4-openssl-dev libssl-dev openssh-client openssh-server python3-boto3 python3-cryptography` in addition to your container runtime.
+Use Linux x86-64, Blood 0.0.24, Clang 16+, libcurl and OpenSSL development headers, OpenSSH client and server, Python 3 with boto3 and cryptography, and Docker or Podman. On Ubuntu 24.04 install `clang lld libcurl4-openssl-dev libssl-dev openssh-client openssh-server python3-boto3 python3-cryptography` in addition to your container runtime.
 
 Run as a regular user from the repository root. Use the direct compiler to avoid starting an existing remote builder via an installed shim.
 
