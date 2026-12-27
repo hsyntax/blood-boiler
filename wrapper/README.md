@@ -8,14 +8,15 @@ From the repository root on Linux, install the [packaged client](../packaging/RE
 Keep the original compiler at `~/.blood/bin/blood` or set `BLOOD_REAL` to its absolute path.
 
 <details>
-<summary>Need to build just the client?</summary>
+<summary>Need to build just the Blood and Cargo clients?</summary>
 
 Install libcurl development headers with SigV4 support (`libcurl4-openssl-dev` on Ubuntu). Use the original compiler to avoid calling the shim recursively.
 
 ```sh
-mkdir -p dist
-(cd wrapper && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch &&
-  "${BLOOD_REAL:-$HOME/.blood/bin/blood}" build --release wrapper.main -o ../dist/blood)
+mkdir -p dist &&
+  (cd wrapper && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch &&
+    "${BLOOD_REAL:-$HOME/.blood/bin/blood}" build --release wrapper.main -o ../dist/blood) &&
+  install -m 0755 dist/blood dist/cargo
 ```
 
 </details>
