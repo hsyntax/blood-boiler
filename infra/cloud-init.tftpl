@@ -80,19 +80,38 @@ write_files:
       systemctl is-active --quiet blood-lifetime.timer
 %{ if profile.memory_mib == null }
       # A newly booted kernel can expose a different MemTotal.
-      memory_mib=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int(($2 / 1024 - 1536) / ${profile.slots})}' /proc/meminfo)
+      memory_mib=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int(($2 / 1024 - 2560) / ${profile.slots})}' /proc/meminfo)
       test "$memory_mib" -gt 0
 %{ else }
       memory_mib=${profile.memory_mib}
 %{ endif }
       echo "${profile.slots} ${profile.cpus} $memory_mib" > use-systemd.tmp
       mv -fT use-systemd.tmp use-systemd
+  - path: /etc/systemd/system/blood-sccache.service
+    content: |
+      [Unit]
+      Description=Shared Rust compiler cache
+      After=network-online.target
+      RequiresMountsFor=/srv/boiler
+      ConditionPathIsMountPoint=/srv/boiler
+      ConditionFileIsExecutable=/usr/local/bin/sccache
+
+      [Service]
+      User=builder
+      WorkingDirectory=/srv/boiler/worker
+      Environment=TMPDIR=/srv/boiler/worker/tmp
+      ExecStart=/usr/local/bin/boiler-sccache serve
+      CPUQuota=100%
+      MemoryMax=1G
+      UMask=0077
+      Restart=always
+      RestartSec=5
   - path: /etc/systemd/system/blood-worker.service
     content: |
       [Unit]
       Description=Blood build worker
-      After=network-online.target tailscaled.service
-      Wants=network-online.target
+      After=network-online.target tailscaled.service blood-sccache.service
+      Wants=network-online.target blood-sccache.service
       Requires=blood-tailnet.service
       RequiresMountsFor=/srv/boiler /home/builder/.cache
       ConditionPathIsMountPoint=/srv/boiler
@@ -208,6 +227,7 @@ runcmd:
       tar -xzf sccache.tar.gz --strip-components=1 sccache-v0.23.0-x86_64-unknown-linux-musl/sccache
       install -m 0755 sccache /usr/local/bin/sccache
       ln -s /usr/local/bin/sccache /srv/boiler/worker/cargo/bin/sccache
+      ln -s /srv/boiler/worker/sccache.sock /srv/boiler/worker/cargo/bin/sccache.sock
       ln -s /usr/local/bin/boiler-sccache /srv/boiler/worker/cargo/bin/boiler-sccache
     else
       echo 'sccache download unavailable, using Cargo without compiler caching' >&2

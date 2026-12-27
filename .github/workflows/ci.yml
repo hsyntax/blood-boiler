@@ -82,6 +82,14 @@ jobs:
           sudo loginctl enable-linger "$(id -un)"
           sudo systemctl start "user@$(id -u).service"
           ./worker/test-slots.sh
+      - name: Verify shared Rust cache isolation and fallback
+        if: matrix.component == 'worker'
+        run: |
+          archive="$RUNNER_TEMP/sccache.tar.gz"
+          curl -fsSL --retry 4 -o "$archive" https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz
+          echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 sccache-v0.23.0-x86_64-unknown-linux-musl/sccache
+          PATH="$RUNNER_TEMP:$PATH" ./worker/test-sccache.sh
       - name: Test Blood and Cargo over loopback
         if: matrix.component == 'wrapper'
         run: |

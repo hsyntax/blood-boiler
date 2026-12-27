@@ -163,7 +163,7 @@ test "four Blood and Cargo slots share the CPU budget and make progress" {
     let limits = provide { std.sys.MemFs, std.sys.Env.Test } {
         mock_host("/proc", 16, 31549)?
         std.sys.Fs.make_dir_all("/root")?
-        std.sys.write_text("/root/use-systemd", "4 15 7503\n")?
+        std.sys.write_text("/root/use-systemd", "4 15 7247\n")?
         build_limits("/root")?
     }
     let spec = verify.spec<CpuModel, CpuState, CpuEvent>(CpuModel { limits })

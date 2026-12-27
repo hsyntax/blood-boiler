@@ -81,7 +81,7 @@ test "both compilers launch within the shared CPU and memory budgets of each pro
     provide { std.sys.Host, std.os.Libc } {
         for tool in ["blood", "cargo"] {
             // One MiB remains after rounding down the per-slot limit.
-            check_launch(Machine { cpus: 16, slice: 15, total_mib: 31549 }, "4 15 7503\n", tool)?
+            check_launch(Machine { cpus: 16, slice: 15, total_mib: 31549 }, "4 15 7247\n", tool)?
             check_launch(Machine { cpus: 32, slice: 28, total_mib: 65536 }, "4 28 14336\n", tool)?
             check_launch(Machine { cpus: 64, slice: 56, total_mib: 131072 }, "8 56 14336\n", tool)?
         }
@@ -92,7 +92,7 @@ test "unlimited and mismatched parent quotas fail before slot admission" {
     provide { std.sys.Host, std.os.Libc } {
         let m = Machine { cpus: 16, slice: 15, total_mib: 31549 }
         for wrong in ["infinity", "28s", "7s"] {
-            check_launch(m, "4 15 7503", "cargo", wrong)?
+            check_launch(m, "4 15 7247", "cargo", wrong)?
         }
     }
 }
@@ -105,22 +105,22 @@ test "deployed workers reject incompatible markers, missing memory and unsupport
         // The integration fixture must never override a deployed host.
         mock_host("/fixture", 32, 65536)?
         std.sys.Env.Test.set("BLOOD_BOILER_PROC", "/fixture")
-        for marker in ["4", "4 28 7503", "4 15 7504", "4 15 7502", "8 15 3751", "4 15 14336", "4 28 14336"] {
+        for marker in ["4", "4 28 7247", "4 15 7503", "4 15 7248", "4 15 7246", "8 15 3623", "4 15 14336", "4 28 14336"] {
             std.sys.write_text("$root/use-systemd", marker)?
             assert (try build_limits(root)).is_err()
         }
-        std.sys.write_text("$root/use-systemd", "4 15 7503")?
-        assert build_limits(root)?.memory_mib == 7503
+        std.sys.write_text("$root/use-systemd", "4 15 7247")?
+        assert build_limits(root)?.memory_mib == 7247
         mock_host("/proc", 15, 31549)?
         assert (try build_limits(root)).is_err()
-        mock_host("/proc", 16, 1536)?
+        mock_host("/proc", 16, 2560)?
         assert (try build_limits(root)).is_err()
         std.sys.write_text("/proc/meminfo", "MemTotal: broken kB\n")?
         assert (try build_limits(root)).is_err()
         std.sys.write_text("$root/use-systemd", "4 28 14336")?
-        mock_host("/proc", 32, 58879)?
+        mock_host("/proc", 32, 59903)?
         assert (try build_limits(root)).is_err()
-        mock_host("/proc", 32, 58880)?
+        mock_host("/proc", 32, 59904)?
         assert build_limits(root)?.pool == 28
     }
 }

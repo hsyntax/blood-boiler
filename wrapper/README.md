@@ -145,7 +145,7 @@ To update, repeat the install command. To uninstall, remove the symlink you crea
 | `cargo clippy --workspace --all-targets -- -D warnings` | Install Clippy if needed and run it remotely. `--fix` stays local. |
 | `cargo +nightly-2026-04-15 build --profile fast -j 4` | Use a dated nightly, a named Cargo profile and four build jobs. |
 | `cargo clean --release --dry-run` | Preview removal of release artifacts on the worker. Omit `--dry-run` to remove them. |
-| `BOILER_CACHE_STATS=1 cargo build --release` | Print sccache statistics for this job on stderr. |
+| `BOILER_CACHE_STATS=1 cargo build --release` | Print cumulative sccache statistics for the worker on stderr. |
 | `BOILER_REMOTE=never cargo test` | Use the local toolchain and local fixtures. |
 
 The client uses local `cargo metadata --no-deps` to locate the workspace and select the binary for `run`. A single binary or a package's `default-run` works without `--bin`. The active rustup toolchain must target `x86_64-unknown-linux-gnu`. Stable releases, beta and nightly are supported, including project pins and leading `+toolchain` selectors. Prefer dated channels because rolling channels can differ between machines. The worker installs missing toolchains on first use. The full `rustc -vV` output must match before source upload. Downloaded programs need compatible system libraries on the client.
