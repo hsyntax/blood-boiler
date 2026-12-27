@@ -77,6 +77,15 @@ write_files:
 
       [Install]
       WantedBy=multi-user.target
+  # SSH commands and their systemd-run --scope children inherit these mounts.
+  # Leave the host's live temporary files and sockets visible to boot services.
+  - path: /etc/systemd/system/tailscaled.service.d/boiler.conf
+    content: |
+      [Unit]
+      RequiresMountsFor=/srv/boiler
+      ConditionPathIsMountPoint=/srv/boiler
+      [Service]
+      BindPaths=/srv/boiler/tmp:/tmp /srv/boiler/var-tmp:/var/tmp
   - path: /etc/systemd/system/blood-tailnet.service
     content: |
       [Unit]
@@ -110,9 +119,18 @@ runcmd:
     echo "UUID=$(blkid -s UUID -o value "$disk") /srv/boiler ext4 defaults,nosuid,nodev 0 2" >> /etc/fstab
     mount /srv/boiler
     mountpoint -q /srv/boiler
+    install -d -m 1777 /srv/boiler/tmp /srv/boiler/var-tmp
     bind_nvme() {
       mkdir -p "$2"
-      cp -a "$2" "/srv/boiler/$1"
+      source="/srv/boiler/$1"
+      if [ "$1" = apt-lists ]; then
+        # The update below rebuilds the indexes. Never copy live APT locks.
+        mkdir -m 0755 "$source"
+      elif ! cp -a "$2" "$source"; then
+        # A cache writer can unlink a file during the copy. Retry from scratch.
+        rm -rf -- "$source"
+        cp -a "$2" "$source"
+      fi
       echo "/srv/boiler/$1 $2 none bind,x-systemd.requires-mounts-for=/srv/boiler 0 0" >> /etc/fstab
       mount "$2"
       mountpoint -q "$2"

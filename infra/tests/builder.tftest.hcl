@@ -18,7 +18,14 @@ mock_provider "aws" {
     defaults = { locations = ["us-east-1d", "us-east-1b", "us-east-1c"] }
   }
   mock_data "aws_ami" {
-    defaults = { id = "ami-0123456789abcdef0", root_device_name = "/dev/sda1" }
+    defaults = {
+      id               = "ami-0123456789abcdef0"
+      root_device_name = "/dev/sda1"
+      block_device_mappings = [
+        { device_name = "/dev/sda1", ebs = { volume_size = "8" } },
+        { device_name = "/dev/sdf", ebs = { volume_size = "32" } }
+      ]
+    }
   }
   mock_data "aws_caller_identity" {
     defaults = { account_id = "123456789012" }
@@ -50,6 +57,7 @@ run "single_builder" {
     condition = (
       alltrue([for command in [
         "mountpoint -q /srv/boiler",
+        "install -d -m 1777 /srv/boiler/tmp /srv/boiler/var-tmp",
         "install -d -m 0700 -o builder -g builder /srv/boiler/worker /srv/boiler/worker/tmp",
         "bind_nvme user-cache /home/builder/.cache",
         "bind_nvme root-cache /root/.cache",
@@ -66,6 +74,16 @@ run "single_builder" {
       !strcontains(local.bootstrap, "cd /root")
     )
     error_message = "Mount caches and stage downloads on NVMe before provisioning, keeping installed tools on the root disk."
+  }
+  assert {
+    condition = one([
+      for file in yamldecode(local.bootstrap).write_files :
+      contains(split("\n", file.content), "RequiresMountsFor=/srv/boiler") &&
+      contains(split("\n", file.content), "ConditionPathIsMountPoint=/srv/boiler") &&
+      contains(split("\n", file.content), "BindPaths=/srv/boiler/tmp:/tmp /srv/boiler/var-tmp:/var/tmp")
+      if file.path == "/etc/systemd/system/tailscaled.service.d/boiler.conf"
+    ])
+    error_message = "Give SSH jobs NVMe temporary directories without covering the host's /tmp or /var/tmp."
   }
   assert {
     condition = alltrue([
@@ -211,6 +229,33 @@ run "larger_machine" {
     )
     error_message = "The 16xlarge worker must retain eight 14 GiB slots and 56 vCPUs for builds."
   }
+}
+
+run "oversized_ami_root" {
+  command = plan
+  override_data {
+    target = data.aws_ami.ubuntu
+    values = {
+      root_device_name = "/dev/sda1"
+      block_device_mappings = [
+        { device_name = "/dev/sda1", ebs = { volume_size = "9" } },
+        { device_name = "/dev/sdf", ebs = { volume_size = "4" } }
+      ]
+    }
+  }
+  expect_failures = [aws_launch_template.worker]
+}
+
+run "unknown_ami_root_size" {
+  command = plan
+  override_data {
+    target = data.aws_ami.ubuntu
+    values = {
+      root_device_name      = "/dev/sda1"
+      block_device_mappings = [{ device_name = "/dev/sda1", ebs = {} }]
+    }
+  }
+  expect_failures = [aws_launch_template.worker]
 }
 
 run "unsupported_worker" {

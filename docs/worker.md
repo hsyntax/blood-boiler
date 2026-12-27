@@ -18,6 +18,8 @@ Ten minutes before the maximum lifetime, the worker closes admission and waits f
 
 The encrypted 8 GiB root disk holds Ubuntu and installed tools, including the AWS CLI, Blood toolchain, worker, cache helper and sccache. The builder's home cache (`~/.cache`), root's cache, `/var/cache` and APT lists use separate directories on NVMe. Provisioning removes its private NVMe download directory on exit. Root-owned caches and installer files live outside the builder's writable workspace.
 
+Builds get their own `TMPDIR`. Tools that hard-code `/tmp` or `/var/tmp` also write to NVMe. The Tailscale SSH service and its child processes share these two sticky directories across jobs. The host keeps its original temporary directories so running services can still reach their files and sockets. Other home directories such as `~/Downloads` still use the small root volume.
+
 The worker uses `/srv/boiler/worker` directly on the NVMe filesystem. The directory is private to `builder`. The builder's `~/.cargo` and `~/.rustup` point into this workspace. Only the [selected snapshot contents](#s3-snapshots) and S3-backed sccache entries survive termination.
 
 | Path under `/srv/boiler/worker` | Lifetime and ownership |
