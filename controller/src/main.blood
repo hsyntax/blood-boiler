@@ -2,6 +2,8 @@
 /// source and artifact traffic directly with the client.
 namespace controller;
 
+priv const DEFAULT_MAX_SECONDS: u64 = 10_800
+
 priv fn setting(name: str) -> str needs { std.sys.Env } fails { Problem } {
     let value = std.sys.Env.var(name) ?? ""
     if value.is_empty() { fail Problem { message: "missing $name" } }
@@ -20,7 +22,7 @@ priv fn serve() needs { std.sys.Env, Api, std.sys.Clock, std.sys.Stdio } fails {
         table: setting("BLOOD_TABLE")?,
         template: setting("BLOOD_TEMPLATE")?,
         idle: seconds("BLOOD_IDLE_SECONDS", 600)?,
-        maximum: seconds("BLOOD_MAX_SECONDS", 21600)?,
+        maximum: seconds("BLOOD_MAX_SECONDS", DEFAULT_MAX_SECONDS)?,
         project: setting("BLOOD_PROJECT")?,
         subnets: setting("BLOOD_SUBNETS")?,
         group: setting("BLOOD_SECURITY_GROUP")?,

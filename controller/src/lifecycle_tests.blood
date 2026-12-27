@@ -1,7 +1,7 @@
 namespace controller;
 
 priv fn config() -> Config {
-    Config { table: "state", template: "lt-abc", project: "state", subnets: "subnet-a", group: "sg-a", idle: 900, maximum: 21600 }
+    Config { table: "state", template: "lt-abc", project: "state", subnets: "subnet-a", group: "sg-a", idle: 900, maximum: DEFAULT_MAX_SECONDS }
 }
 
 priv fn pulse(busy: bool) -> Event {
@@ -38,7 +38,7 @@ test "watches launch, missing heartbeats and hard lifetime" {
     assert advance(mut lease, tick, 140, "c", config()) is .Wait
     assert advance(mut lease, tick, 350, "d", config()) is .Wait
     assert advance(mut lease, tick, 425, "d", config()) is .Terminate
-    assert advance(mut lease, pulse(true), 21605, "e", config()) is .Terminate
+    assert advance(mut lease, pulse(true), 10805, "e", config()) is .Terminate
 }
 
 test "validate worker endpoints and require explicit busy flag" {
@@ -51,7 +51,7 @@ test "validate worker endpoints and require explicit busy flag" {
 
 test "time spent bootstrapping does not consume idle grace" {
     let lease = Lease { token: "request", born: 1, activity: 1, instance: "i-123" }
-    let cfg = Config { table: "state", template: "lt-abc", idle: 120, maximum: 21600 }
+    let cfg = Config { table: "state", template: "lt-abc", idle: 120, maximum: DEFAULT_MAX_SECONDS }
     assert advance(mut lease, pulse(false), 500, "ready", cfg) is .Serve
     assert lease.activity == 500
     assert advance(mut lease, pulse(false), 619, "retry", cfg) is .Serve
@@ -74,9 +74,9 @@ test "control outage gives a live worker time to report without extending the ha
 test "lifetime closes admission and waits for a quiet final snapshot" {
     let lease = Lease { token: "1", born: 5, instance: "i-123" }
     assert advance(mut lease, pulse(false), 50, "ready", config()) is .Serve
-    assert advance(mut lease, pulse(true), 21004, "job", config()) is .Serve
-    assert advance(mut lease, pulse(true), 21005, "job", config()) is .Retire
-    assert advance(mut lease, Event { action: "acquire" }, 21007, "new", config()) is .Retire
-    assert advance(mut lease, pulse(false), 21035, "idle", config()) is .Drain
-    assert advance(mut lease, Event { action: "tick" }, 21605, "hard", config()) is .Terminate
+    assert advance(mut lease, pulse(true), 10204, "job", config()) is .Serve
+    assert advance(mut lease, pulse(true), 10205, "job", config()) is .Retire
+    assert advance(mut lease, Event { action: "acquire" }, 10207, "new", config()) is .Retire
+    assert advance(mut lease, pulse(false), 10235, "idle", config()) is .Drain
+    assert advance(mut lease, Event { action: "tick" }, 10805, "hard", config()) is .Terminate
 }
