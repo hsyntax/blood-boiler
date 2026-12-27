@@ -1,12 +1,27 @@
 #cloud-config
 bootcmd:
   - |
-    # Arm this before provisioning. It must still fire if the NVMe mount,
-    # package installation, tailnet, or the controller never becomes usable.
-    # Ubuntu runs bootcmd before sysinit.target. Neither unit may wait for it.
-    systemd-run --no-block --unit=blood-lifetime --on-boot=${poweroff}s \
+    # bootcmd runs before sysinit on every boot. Keep the original deadline
+    # on the root disk even if provisioning or the controller fails.
+    set -eu
+    trap '/usr/bin/systemctl --no-block poweroff' EXIT
+    boot=$(awk '$1 == "btime" {print $2}' /proc/stat)
+    test "$boot" -gt 0
+    deadline=/var/lib/cloud/instance/blood-poweroff
+    if [ ! -e "$deadline" ]; then
+      echo "$((boot + ${poweroff}))" > "$deadline"
+    fi
+    read -r end < "$deadline"
+    remaining=$((end - boot))
+    test "$remaining" -gt 0
+    systemd-run --no-block --unit=blood-lifetime --on-boot="$remaining"s \
       --timer-property=DefaultDependencies=no --property=DefaultDependencies=no --timer-property=AccuracySec=1s \
-      /usr/bin/systemctl --no-block poweroff || /usr/bin/systemctl --no-block poweroff
+      /usr/bin/systemctl --no-block poweroff
+    trap - EXIT
+power_state:
+  mode: reboot
+  delay: now
+  condition: [test, -f, /run/blood-reboot]
 users:
   - default
   - name: builder
@@ -51,6 +66,21 @@ write_files:
     content: |
       [Slice]
       CPUQuota=${profile.cpus}00%
+  - path: /usr/local/bin/blood-profile
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      set -eu
+      systemctl is-active --quiet blood-lifetime.timer
+%{ if profile.memory_mib == null }
+      # A newly booted kernel can expose a different MemTotal.
+      memory_mib=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int(($2 / 1024 - 1536) / ${profile.slots})}' /proc/meminfo)
+      test "$memory_mib" -gt 0
+%{ else }
+      memory_mib=${profile.memory_mib}
+%{ endif }
+      echo "${profile.slots} ${profile.cpus} $memory_mib" > use-systemd.tmp
+      mv -fT use-systemd.tmp use-systemd
   - path: /etc/systemd/system/blood-worker.service
     content: |
       [Unit]
@@ -68,6 +98,7 @@ write_files:
       Environment=BLOOD_CONTROLLER=${controller}
       Environment=BLOOD_CACHE_BUCKET=${bucket}
       EnvironmentFile=/etc/blood-worker.env
+      ExecStartPre=/usr/local/bin/blood-profile
       ExecStart=/usr/local/bin/blood-worker serve
       Restart=on-failure
       RestartSec=10
@@ -151,8 +182,12 @@ runcmd:
     echo '3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39  tailscale.gpg' | sha256sum -c -
     install -m 0644 tailscale.gpg /usr/share/keyrings/tailscale.gpg
     echo 'deb [signed-by=/usr/share/keyrings/tailscale.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main' > /etc/apt/sources.list.d/tailscale.list
-    apt-get -o Acquire::Retries=4 update
-    apt-get -y --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip \
+    worker_apt() {
+      apt-get -y -o Acquire::Retries=4 -o DPkg::Lock::Timeout=60 -o DPkg::Options::=--force-confold "$@"
+    }
+    worker_apt --error-on=any update
+    worker_apt --with-new-pkgs upgrade
+    worker_apt --no-install-recommends install dbus-user-session tailscale rsync tar zstd unzip \
       clang lld build-essential git openssl pkg-config libssl-dev btop jq ripgrep
     # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
     curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
@@ -206,18 +241,14 @@ runcmd:
     echo "BLOOD_INSTANCE_ID=$(cat /var/lib/cloud/data/instance-id)" > /etc/blood-worker.env
     echo "BLOOD_CACHE_SCOPE=$${scope%% *}" >> /etc/blood-worker.env
     echo "TMPDIR=/srv/boiler/worker/tmp" >> /etc/blood-worker.env
-    systemctl daemon-reload
+    # The worker pulls in the tailnet. Only join once we can stay up.
+    systemctl enable blood-worker.service blood-checkpoint.timer
     loginctl enable-linger builder
-    systemctl start "user@$(id -u builder).service"
-%{ if profile.memory_mib == null }
-    # Leave 1.5 GiB for the host and round each slot down to whole MiB.
-    memory_mib=$(awk '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print int(($2 / 1024 - 1536) / ${profile.slots})}' /proc/meminfo)
-    test "$memory_mib" -gt 0
-%{ else }
-    memory_mib=${profile.memory_mib}
-%{ endif }
-    echo "${profile.slots} ${profile.cpus} $memory_mib" > /srv/boiler/worker/use-systemd
-    systemctl enable --now tailscaled.service
-    systemctl enable --now blood-tailnet.service
-    systemctl enable --now blood-worker.service
-    systemctl enable --now blood-checkpoint.timer
+    if [ -f /run/reboot-required ]; then
+      # Only request a reboot after successful provisioning. Cloud-init's
+      # power_state runs once, after the installer and its cleanup finish.
+      touch /run/blood-reboot
+    else
+      systemctl start "user@$(id -u builder).service"
+      systemctl start blood-worker.service blood-checkpoint.timer
+    fi

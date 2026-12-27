@@ -102,7 +102,7 @@ run "single_builder" {
       aws_subnet.builder.availability_zone == "us-east-1b" &&
       aws_lambda_function.controller.reserved_concurrent_executions == 1 &&
       aws_lambda_function.controller.environment[0].variables["BLOOD_IDLE_SECONDS"] == "600" &&
-      aws_lambda_function.controller.environment[0].variables["BLOOD_MAX_SECONDS"] == "21600" &&
+      aws_lambda_function.controller.environment[0].variables["BLOOD_MAX_SECONDS"] == "10800" &&
       aws_launch_template.worker.metadata_options[0].http_tokens == "required" &&
       aws_launch_template.worker.update_default_version
     )
@@ -125,7 +125,9 @@ run "single_builder" {
   assert {
     condition = (
       aws_launch_template.worker.instance_initiated_shutdown_behavior == "terminate" &&
-      strcontains(yamldecode(local.bootstrap).bootcmd[0], "--on-boot=21720s") &&
+      strcontains(yamldecode(local.bootstrap).bootcmd[0], "boot + 10920") &&
+      strcontains(yamldecode(local.bootstrap).bootcmd[0], "remaining=$((end - boot))") &&
+      strcontains(yamldecode(local.bootstrap).bootcmd[0], "--on-boot=\"$remaining\"s") &&
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "--timer-property=DefaultDependencies=no") &&
       strcontains(yamldecode(local.bootstrap).bootcmd[0], "systemctl --no-block poweroff") &&
       strcontains(yamldecode(local.bootstrap).runcmd[0], "is-active --quiet blood-lifetime.timer") &&
@@ -145,6 +147,18 @@ run "single_builder" {
       strcontains(yamldecode(local.bootstrap).runcmd[0], "BLOOD_CACHE_SCOPE=")
     )
     error_message = "Early independent termination and runtime cache identity are required."
+  }
+  assert {
+    condition = (
+      yamldecode(local.bootstrap).power_state.mode == "reboot" &&
+      yamldecode(local.bootstrap).power_state.condition == ["test", "-f", "/run/blood-reboot"] &&
+      strcontains(split("dpkg-query -W", yamldecode(local.bootstrap).runcmd[0])[0], "worker_apt --with-new-pkgs upgrade") &&
+      strcontains(yamldecode(local.bootstrap).runcmd[0], "systemctl enable blood-worker.service blood-checkpoint.timer") &&
+      can(regex("(?s)if .* /run/reboot-required .*then.*touch /run/blood-reboot.*else.*systemctl start blood-worker.service", yamldecode(local.bootstrap).runcmd[0])) &&
+      !strcontains(yamldecode(local.bootstrap).runcmd[0], "--now") &&
+      one([for f in yamldecode(local.bootstrap).write_files : strcontains(f.content, "ExecStartPre=/usr/local/bin/blood-profile") if f.path == "/etc/systemd/system/blood-worker.service"])
+    )
+    error_message = "Upgrade before fingerprinting and only start the worker on the final boot."
   }
   assert {
     condition = (
@@ -175,10 +189,12 @@ run "single_builder" {
     condition = (
       aws_launch_template.worker.instance_type == "c8id.4xlarge" &&
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=1500%" &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "MemTotal:") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "int(($2 / 1024 - 1536) / 4)") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "test \"$memory_mib\" -gt 0") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 15 $memory_mib\" > /srv/boiler/worker/use-systemd")
+      one([for f in yamldecode(local.bootstrap).write_files : (
+        strcontains(f.content, "MemTotal:") &&
+        strcontains(f.content, "int(($2 / 1024 - 1536) / 4)") &&
+        strcontains(f.content, "test \"$memory_mib\" -gt 0") &&
+        strcontains(f.content, "echo \"4 15 $memory_mib\" > use-systemd.tmp")
+      ) if f.path == "/usr/local/bin/blood-profile"])
     )
     error_message = "The default worker must share 15 vCPUs across four slots and reserve 1.5 GiB of usable memory."
   }
@@ -199,8 +215,10 @@ run "previous_default" {
   assert {
     condition = (
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=2800%" &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"4 28 $memory_mib\" > /srv/boiler/worker/use-systemd")
+      one([for f in yamldecode(local.bootstrap).write_files : (
+        strcontains(f.content, "memory_mib=14336") &&
+        strcontains(f.content, "echo \"4 28 $memory_mib\" > use-systemd.tmp")
+      ) if f.path == "/usr/local/bin/blood-profile"])
     )
     error_message = "The 8xlarge worker must retain four 14 GiB slots and 28 vCPUs for builds."
   }
@@ -220,15 +238,17 @@ run "larger_machine" {
       length(aws_subnet.fallback) == 0 &&
       length(aws_vpc_ipv4_cidr_block_association.fallback) == 0 &&
       aws_lambda_function.controller.environment[0].variables["BLOOD_SUBNETS"] == aws_subnet.builder.id &&
-      strcontains(yamldecode(local.bootstrap).bootcmd[0], "--on-boot=3720s")
+      strcontains(yamldecode(local.bootstrap).bootcmd[0], "boot + 3720")
     )
     error_message = "Pinning one AZ must disable fallback while the lifetime remains configurable."
   }
   assert {
     condition = (
       one([for f in yamldecode(local.bootstrap).write_files : trimspace(f.content) if f.path == "/etc/systemd/user/boiler.slice"]) == "[Slice]\nCPUQuota=5600%" &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "memory_mib=14336") &&
-      strcontains(yamldecode(local.bootstrap).runcmd[0], "echo \"8 56 $memory_mib\" > /srv/boiler/worker/use-systemd")
+      one([for f in yamldecode(local.bootstrap).write_files : (
+        strcontains(f.content, "memory_mib=14336") &&
+        strcontains(f.content, "echo \"8 56 $memory_mib\" > use-systemd.tmp")
+      ) if f.path == "/usr/local/bin/blood-profile"])
     )
     error_message = "The 16xlarge worker must retain eight 14 GiB slots and 56 vCPUs for builds."
   }

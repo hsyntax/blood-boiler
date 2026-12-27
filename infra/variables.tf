@@ -60,7 +60,7 @@ variable "idle_seconds" {
 
 variable "max_seconds" {
   type    = number
-  default = 21600
+  default = 10800
   validation {
     condition     = floor(var.max_seconds) == var.max_seconds && var.max_seconds >= 900
     error_message = "The lifetime must allow at least 15 minutes for provisioning."

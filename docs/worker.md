@@ -1,7 +1,7 @@
 # Worker lifecycle
 
 1. **Acquire.** The [controller](../controller/src/lifecycle.blood) serializes Lambda requests and records the subnet and EC2 client token in DynamoDB before launch. A definite capacity rejection allows an immediate retry in another availability zone. A lost response triggers lookup by token. Concurrent clients poll for the same worker.
-2. **Boot.** [Cloud-init](../infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/boiler`, creates the worker directory and bind-mounts the cache directories, installs checksum-pinned artifacts and joins Tailscale with the EC2 role. The [worker](../worker/src/service.blood) attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
+2. **Boot.** [Cloud-init](../infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/boiler`, creates the worker directory and bind-mounts the cache directories, upgrades Ubuntu packages and installs the toolchain. If Ubuntu requests a restart, cloud-init reboots once before joining Tailscale with the EC2 role. The [worker](../worker/src/service.blood) attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
 3. **Sync.** The client uses Git to select files and rsync over Tailscale SSH to update the mirror and delete stale files. [Review the inputs](../wrapper/README.md#input-boundary) for secrets. Source and compiler output bypass Lambda.
 4. **Execute.** For Blood projects with `package.lock` at the synced root, the selected compiler [fetches locked dependencies](../worker/src/packages.blood) into `cache/packages` within the build scope. The command runs from the mirrored working directory. The client streams output and downloads successful executable builds. Supported [`run` commands](../wrapper/README.md#operation) execute the downloaded program locally.
 5. **Drain.** The worker reports every 30 seconds. On failure, retries start at 500–999 ms with exponential backoff and jitter up to 30 seconds. After ten idle minutes by default, the worker closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration covers abrupt host loss.
@@ -16,7 +16,7 @@ The controller uses [libcurl](../controller/transport.c) for Lambda events and r
 
 The [watchdog](../infra/controller.tf) runs every minute. The controller allows 15 minutes for bootstrap, withholds the worker from clients after 90 seconds without a heartbeat and terminates it after five minutes of silence. Recovery from a controller outage allows 75 seconds of grace. The watchdog also checks for orphaned workers by project, role and launch template. It allows three minutes for new instances and enforces the hard age limit even if it cannot read the lease.
 
-Ten minutes before the maximum lifetime, the worker closes admission and waits for active jobs to finish before checkpointing. A stalled drain gets up to ten minutes. **The hard lifetime limit (six hours by default) can interrupt builds or a snapshot.** [Check the independent poweroff timer and CloudWatch alarm](../infra/README.md#operation-and-cleanup) and verify termination after deployment.
+Ten minutes before the maximum lifetime, the worker closes admission and waits for active jobs to finish before checkpointing. A stalled drain gets up to ten minutes. **The hard lifetime limit (three hours by default, including provisioning and any reboot) can interrupt builds or a snapshot.** [Check the independent poweroff timer and CloudWatch alarm](../infra/README.md#operation-and-cleanup) and verify termination after deployment.
 
 ## Concurrency and storage
 
@@ -46,7 +46,7 @@ Different workspaces can build concurrently when slots are free. A slot stays oc
 
 ## Build limits
 
-Each command runs in its own systemd scope for up to six hours. Blood and Cargo default to seven parallel jobs and a seven-vCPU cap. [Per-run limits](../wrapper/README.md#per-run-cpu-and-job-limits) can lower either setting. The worker caps compiler parallelism at the requested CPU limit. All scopes share the `boiler.slice` CPU quota with equal weights. The Blood jobserver uses the shared CPU budget as its slot count.
+Each command runs in a systemd scope for at most the remaining worker lifetime. A separate six-hour scope limit still applies on deployments with longer lifetimes. Blood and Cargo default to seven parallel jobs and a seven-vCPU cap. [Per-run limits](../wrapper/README.md#per-run-cpu-and-job-limits) can lower either setting. The worker caps compiler parallelism at the requested CPU limit. All scopes share the `boiler.slice` CPU quota with equal weights. The Blood jobserver uses the shared CPU budget as its slot count.
 
 | Instance type | Concurrent slots | Shared vCPU limit | Memory limit per slot |
 | --- | ---: | ---: | ---: |
