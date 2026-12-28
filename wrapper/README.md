@@ -105,7 +105,7 @@ Check stderr for the routing decision. Diagnostics may show remote paths.
 
 - **Configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the [environment region](#controller-access). Without a target, `auto` runs locally.
 - **Project.** Use a Blood workspace or package in a Git working tree with rsync 3.1+, a POSIX shell and `sha256sum`. For ordinary builds, the local and deployed compiler digests must match.
-- **Command.** Absolute source paths, explicit stores, `--frozen`, `--read-only-store`, extra output files and [client-specific settings](src/main.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. In Blood 0.0.24, `--frozen` permits local cache writes. Use `--read-only-store` to prevent them. See the [supported flags](src/plan.blood).
+- **Command.** Absolute source paths, explicit stores, `--frozen`, `--read-only-store`, extra output files and [client-specific settings](src/main.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. In Blood 0.0.26, `--frozen` permits local cache writes. Use `--read-only-store` to prevent them. See the [supported flags](src/plan.blood).
 - **Worker.** In `auto`, acquisition failures, tracked exclusions and compiler mismatches can trigger fallback. For `run`, your temporary directory must allow execution.
 
 </details>
