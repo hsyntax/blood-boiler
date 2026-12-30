@@ -31,12 +31,22 @@ extra = []
 EOF
 cat > app/src/main.rs <<'EOF'
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("config") {
+        println!("{:?} {:?}", option_env!("PROBE_MODE"), std::env::var("PROBE_MODE").ok());
+        return;
+    }
     println!("first {} {}", std::env::args().nth(1).unwrap(), std::env::current_dir().unwrap().display());
 }
 #[test]
 fn on_worker() { assert!(env!("CARGO_MANIFEST_DIR").contains("/server/workspaces/")); }
 #[test]
 fn job_limit() { assert_eq!(std::env::var("CARGO_BUILD_JOBS").unwrap(), "3"); }
+#[test]
+fn workspace_config() {
+    assert_eq!(env!("PROBE_FLAGS"), "-DVALUE=alpha -DOTHER=42");
+    assert_eq!(std::env::var("PROBE_MODE").unwrap(), "enabled");
+    assert!(!std::path::Path::new("../.cargo/config.toml").exists());
+}
 EOF
 echo 'fn main() { println!("{}", cfg!(feature = "extra")); }' > app/src/bin/other.rs
 mkdir -p .cargo target
@@ -76,10 +86,37 @@ BOILER_REMOTE=auto cargo check --locked
 test -z "$(find "$sandbox/server/workspaces" -name Cargo.toml)"
 rm "$sandbox/server/cargo/bin/rustup"
 mv "$sandbox/server/cargo/bin/real" "$sandbox/server/cargo/bin/rustup"
-# No project config or ignored dependency lock may be silently dropped.
-touch .cargo/config.toml
+# Only tracked, supported configuration may leave the client.
+printf '[env]\nPRIVATE_SETTING = "local"\n' > .cargo/config.toml
+if cargo check --locked; then exit 1; fi
+BOILER_REMOTE=auto cargo check --locked
+cat > .cargo/config.toml <<'EOF'
+[env]
+PROBE_FLAGS = "-DVALUE=alpha -DOTHER=42"
+PROBE_MODE = "enabled"
+[profile.dev]
+debug = "line-tables-only"
+EOF
+echo .cargo/config.toml > .gitignore
+if cargo check --locked; then exit 1; fi
+rm .gitignore
+git add .cargo/config.toml
+if PROBE_MODE=override cargo check --locked; then exit 1; fi
+mv .cargo/config.toml "$sandbox/original"
+ln -s "$sandbox/original" .cargo/config.toml
 if cargo check --locked; then exit 1; fi
 rm .cargo/config.toml
+printf '[env]\nPROBE_TOKEN = "private-value"\n' > .cargo/config.toml
+if cargo check --locked 2>"$sandbox/refusal"; then exit 1; fi
+grep -q 'unsupported workspace' "$sandbox/refusal"
+if grep -q 'private-value' "$sandbox/refusal"; then exit 1; fi
+if BOILER_REMOTE=auto cargo clean; then exit 1; fi
+test -f target/private
+mv "$sandbox/original" .cargo/config.toml
+mkdir -p app/.cargo
+touch app/.cargo/config.toml
+if (cd app && cargo check --locked); then exit 1; fi
+rm app/.cargo/config.toml
 echo Cargo.lock > .gitignore
 if cargo check --locked; then exit 1; fi
 rm .gitignore
@@ -118,9 +155,15 @@ test "$code" = 75
 set -- "$sandbox"/server/workspaces/*
 test -f "$1/src/app/src/main.rs"
 test ! -e "$1/src/.cargo/credentials.toml"
+test ! -e "$1/src/.cargo/config.toml"
 test ! -e "$1/src/target"
 test -d "$1/target/debug"
 CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test -p probe -- on_worker --nocapture
+cargo test -p probe -- workspace_config
+test "$(cargo run -p probe --bin probe -- config)" = 'Some("enabled") Some("enabled")'
+mv .cargo/config.toml "$sandbox/original"
+test "$(cargo run -p probe --bin probe -- config)" = 'None None'
+mv "$sandbox/original" .cargo/config.toml
 BOILER_CPUS=3 CARGO_BUILD_JOBS=1 cargo test -p probe -j6 -- job_limit
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
 cargo build --manifest-path app/Cargo.toml --profile quick -j 2

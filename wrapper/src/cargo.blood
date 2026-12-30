@@ -296,11 +296,9 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
     if m.target_directory != "$root/target" || !(cwd == root || cwd.starts_with("$root/")) {
         fail Problem { message: "custom Cargo target directory or external workspace" }
     }
-    // Local runners, registry tokens and linker overrides are all possible
-    // in project Cargo config. Do not guess which parts can be forwarded.
     let ancestor = cwd.clone()
     loop {
-        if std.sys.Fs.exists("$ancestor/.cargo/config")? || std.sys.Fs.exists("$ancestor/.cargo/config.toml")? {
+        if std.sys.Fs.exists("$ancestor/.cargo/config")? || (ancestor != root && std.sys.Fs.exists("$ancestor/.cargo/config.toml")?) {
             fail Problem { message: "workspace Cargo configuration requires local execution" }
         }
         if ancestor == root { break }
@@ -323,6 +321,7 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
             p.args.push(name)
         }
     }
+    p.config = workspace_config(root)?
     root.clone()
 }
 

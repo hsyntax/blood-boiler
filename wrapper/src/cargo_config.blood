@@ -1,0 +1,94 @@
+namespace wrapper;
+
+priv fn profile_setting(entry: toml.Entry) -> Option<str> {
+    if entry.key != "debug" && entry.key != "incremental" { return .None }
+    if entry.value is .Bool(v) { return .Some(if v { "true" } else { "false" }) }
+    if entry.key != "debug" { return .None }
+    if entry.value is .Int(n) && n >= 0 && n <= 2 { return .Some("$n") }
+    if entry.value is .Str(s) {
+        match s {
+            "none" | "line-directives-only" | "line-tables-only" | "limited" | "full" => return .Some("\"$s\""),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv struct CargoConfig {
+    priv text: str = "",
+    priv env: std.sys.EnvPatch = std.sys.EnvPatch.new(),
+}
+
+/// Only literal project defaults travel. Cargo would prefer a client environment
+/// override, so keep the command local instead of copying the override.
+priv fn project_variable(key: str, value: str) -> bool needs { std.sys.Env } {
+    if !toml.is_valid_bare_key(key) || key.starts_with("-") || value.contains("\0") { return false }
+    let name = std.text.ascii_upper_str(key)
+    for prefix in ["CARGO_", "RUSTUP_", "RUSTC_", "RUSTDOC_", "BOILER_", "BLOOD_",
+            "SCCACHE_", "LD_", "DYLD_", "AWS_", "SSH_", "GIT_", "XDG_"] {
+        if name.starts_with(prefix) { return false }
+    }
+    for sensitive in ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "APIKEY", "ACCESS_KEY"] {
+        if name.contains(sensitive) { return false }
+    }
+    match name {
+        "HOME" | "PATH" | "USER" | "SHELL" | "TMP" | "TEMP" | "TMPDIR" | "PWD" | "CARGO" |
+        "RUSTC" | "RUSTDOC" | "RUSTFLAGS" | "RUSTDOCFLAGS" | "RUST_BACKTRACE" | "RUST_TEST_THREADS" |
+        "CC" | "CXX" | "AR" | "CFLAGS" | "CXXFLAGS" | "PKG_CONFIG_PATH" | "MAKEFLAGS" | "NUM_JOBS" |
+        "DATABASE_URL" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "SOURCE_DATE_EPOCH" => return false,
+        _ => (),
+    }
+    if value.starts_with("/") || value.starts_with("~/") || value.starts_with("../") || value.starts_with("./") {
+        return false
+    }
+    std.sys.Env.var_bytes(key) is .None
+}
+
+/// Render a fresh document containing only supported settings. The client
+/// environment is used for conflict checks and never serialized.
+priv fn cargo_config(text: str) -> Option<CargoConfig> needs { std.sys.Env } {
+    let doc = toml.parse_with(text, .V1_0) ?? return .None
+    let .Table(sections) = doc else { return .None }
+    let config = CargoConfig {}
+    for section in sections {
+        let .Table(entries) = section.value else { return .None }
+        if section.key == "env" {
+            for entry in entries {
+                let .Str(value) = entry.value else { return .None }
+                if !project_variable(entry.key, value) { return .None }
+                config.env = config.env.set(entry.key, value) ?? return .None
+                config.text.push("env.${entry.key} = ${toml.format_toml_string(value)}\n")
+            }
+        } else if section.key == "profile" {
+            for profile in entries {
+                let name = profile.key
+                if name != "dev" && name != "test" && name != "release" && name != "bench" { return .None }
+                let .Table(settings) = profile.value else { return .None }
+                for entry in settings {
+                    let .Some(value) = profile_setting(entry) else { return .None }
+                    let key = std.text.ascii_upper_str("CARGO_PROFILE_${name}_${entry.key}")
+                    if std.sys.Env.var_bytes(key) is .Some { return .None }
+                    config.text.push("profile.$name.${entry.key} = $value\n")
+                }
+            }
+        } else { return .None }
+    }
+    .Some(config)
+}
+
+priv fn workspace_config(root: str) -> CargoConfig
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let path = "$root/.cargo/config.toml"
+    if !std.sys.Fs.exists(path)? { return CargoConfig {} }
+    if !(std.sys.Fs.lstat("$root/.cargo")?.kind is .Dir) || !(std.sys.Fs.lstat(path)?.kind is .File) {
+        fail Problem { message: "workspace Cargo configuration must be a regular file" }
+    }
+    let tracked = std.sys.argv_command(["git", "-C", root.clone(), "ls-files", "--cached", "--", ".cargo/config.toml"])
+    tracked.stdout = .Capture
+    let result = std.sys.Process.run_status(tracked)?
+    if status(result.status) != 0 || result.stdout != ".cargo/config.toml\n" {
+        fail Problem { message: "untracked .cargo/config.toml requires local execution" }
+    }
+    let text = std.sys.Fs.read_text(path) ?? fail Problem { message: "cannot read workspace Cargo configuration" }
+    cargo_config(text) ?? fail Problem { message: "unsupported workspace .cargo/config.toml requires local execution" }
+}

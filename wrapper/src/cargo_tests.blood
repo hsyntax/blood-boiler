@@ -121,3 +121,45 @@ test "remote CPU and Blood worker settings accept one through seven" {
         }
     }
 }
+
+test "Cargo config preserves project literals and profiles without forwarding comments" {
+    provide { std.sys.Env.Test } {
+        let text = "[env]\n# local note\nMY_FLAGS = '-DVALUE=alpha -DOTHER=42'\nMODE = 'ready'\n[profile.dev]\ndebug = 'line-tables-only'\nincremental = false"
+        let .Some(config) = cargo_config(text) else { assert false; return }
+        assert config.text == "env.MY_FLAGS = \"-DVALUE=alpha -DOTHER=42\"\nenv.MODE = \"ready\"\nprofile.dev.debug = \"line-tables-only\"\nprofile.dev.incremental = false\n"
+        assert cargo_config("profile.test.debug = 0") is .Some(t) && t.text == "profile.test.debug = 0\n"
+        assert cargo_config("profile.release.debug = true") is .Some(r) && r.text == "profile.release.debug = true\n"
+        assert cargo_config("# comments only") is .Some(empty) && empty.text.is_empty()
+        std.sys.Env.Test.set("CARGO_PROFILE_TEST_DEBUG", "2")
+        assert cargo_config("profile.test.debug = 0") is .None
+        std.sys.Env.Test.set("MY_FLAGS", "-DLOCAL")
+        assert cargo_config(text) is .None
+    }
+}
+
+test "Cargo config treats quotes and newlines as data" {
+    provide { std.sys.Env.Test } {
+        let value = "a\"\\b\n[build]\njobs=20"
+        let .Some(config) = cargo_config("env.MESSAGE = ${toml.format_toml_string(value)}") else { assert false; return }
+        let doc = toml.parse(config.text)?
+        assert doc.get("build") is .None
+        assert doc.get("env") is .Some(env) && env.get_str("MESSAGE") == .Some(value.clone())
+    }
+}
+
+test "Cargo config refuses the entire document for unknown or unsafe settings" {
+    provide { std.sys.Env.Test } {
+        for key in ["HOME", "PATH", "TMPDIR", "CARGO_HOME", "CARGO_BUILD_JOBS", "RUSTC_WRAPPER",
+                "LD_PRELOAD", "BOILER_CPUS", "SCCACHE_DIR", "AWS_ACCESS_KEY_ID", "deploy_token",
+                "PASSWORD", "DB_SECRET", "API_KEY", "SSH_AUTH_SOCK", "GIT_CONFIG", "CARGO_TARGET_DIR"] {
+            assert cargo_config("env.OTHER='allowed'\nenv.$key='private'") is .None
+        }
+        for text in ["[env", "build.jobs=5", "profile.dev.debug=3",
+                "profile.dev.debug='unknown'", "profile.dev.incremental='yes'", "profile.custom.debug=0",
+                "env.FLAG={value='a',force=true}", "env.DIR={value='bin',relative=true}", "env.DIR='/home/me'",
+                "env.'A.B'='test'", "env.FLAG=123", "env.FLAG='ok'\n[registry]\ntoken='private'",
+                "profile.dev.debug=1\n[target.x86_64-unknown-linux-gnu]\nrunner='local'"] {
+            assert cargo_config(text) is .None
+        }
+    }
+}

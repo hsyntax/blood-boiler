@@ -156,7 +156,31 @@ With a remote configured, `cargo clean` clears that workspace's remote target di
 
 Use a relative `--manifest-path` within the workspace. The client forwards only validated values of `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (1–7), `CARGO_INCREMENTAL` and `BOILER_CACHE_STATS` (0 or 1), `RUST_BACKTRACE` (0, 1 or full) and `CARGO_TERM_COLOR` (auto, always or never).
 
-Unsupported commands and flags stay local, including `fmt`, `publish`, cross targets, clean with `--target-dir` and custom message formats. Workspace `.cargo/config` or `.cargo/config.toml`, ignored lockfiles, external path dependencies, custom target directories and detected client-specific compiler settings cause local fallback in `auto` for non-clean jobs and fail in `always`. Home-directory configuration, registry credentials and arbitrary environment variables are never forwarded. Use `BOILER_REMOTE=never` for private registries, local configuration, custom linkers, unsupported native libraries or builds requiring Git metadata.
+Unsupported commands and flags stay local, including `fmt`, `publish`, cross targets, clean with `--target-dir` and custom message formats. Ignored lockfiles, external path dependencies, custom target directories and detected client-specific compiler settings cause local fallback in `auto` for non-clean jobs and fail in `always`. Use `BOILER_REMOTE=never` for private registries, local configuration, custom linkers, unsupported native libraries or builds requiring Git metadata.
+
+### Workspace Cargo configuration
+
+Boiler automatically supports a Git-tracked `.cargo/config.toml` at the Cargo workspace root. The client reads the current file, including local edits, and writes supported settings into a temporary TOML file for each job. The worker reads it with `cargo --config`. The original file and comments stay out of the source upload.
+
+For example, this configuration works with remote builds and tests.
+
+```toml
+[env]
+APP_MODE = "development"
+NATIVE_FLAGS = "-DVALUE=alpha -DOTHER=42"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+```
+
+- `[env]` accepts literal strings. The same defaults apply to the local program launched by `cargo run`. A client environment override, a table such as `{ value = "bin", relative = true }`, or a value starting with `/`, `~/`, `./` or `../` requires local execution.
+- The `dev`, `test`, `release` and `bench` profiles accept `debug` and boolean `incremental`. A matching `CARGO_PROFILE_…` environment override requires local execution.
+- Boiler reserves worker, toolchain and cache controls such as `HOME`, `PATH`, `CARGO_*`, `RUSTC_WRAPPER`, `BOILER_*` and `SCCACHE_*`. Registry, runner and linker configuration stays local.
+
+Any unsupported setting keeps the whole command local in `auto` and fails in `always`. The same applies to untracked or symlinked configs, `.cargo/config` and nested configs on the path to the workspace root. Remote clean validates the file, sends no config and never falls back to local deletion.
+
+**Keep secrets out of tracked settings.** The client rejects common credential names such as `API_KEY` and `*_TOKEN`, but it cannot identify every sensitive value. Review local edits before building. Use `BOILER_REMOTE=never` for private settings.
 
 ## Input boundary
 
@@ -165,7 +189,7 @@ Exclusions cannot catch every secret.
 
 | Direction | Files |
 | --- | --- |
-| To the worker | Tracked files with local edits, plus untracked files allowed by Git ignore rules |
+| To the worker | Tracked files with local edits, untracked files allowed by Git ignore rules and supported [workspace Cargo settings](#workspace-cargo-configuration) |
 | Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout. Cargo also excludes `target` directories, `.cargo/config` and `.cargo/config.toml`. |
 | Back to your machine | The requested Blood executable or selected Cargo binaries after successful builds |
 
