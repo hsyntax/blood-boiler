@@ -187,7 +187,7 @@ Use a committed, current `Cargo.lock` and `--locked` for reproducible builds. Ch
 
 For `build`, `run`, `check`, `test` and `clippy`, the client accepts `--target-dir PATH` and `--target-dir=PATH`. Either flag overrides `CARGO_TARGET_DIR`. Relative paths start in the directory where you invoked Cargo, even inside a workspace member. Without an override, the destination is the workspace's `target` directory. Changing the destination preserves the worker's incremental cache.
 
-After a successful `build`, Boiler downloads only the top-level executables Cargo reports for binary targets. It installs each file atomically under `debug` (dev or test), `release` (release or bench) or the custom profile name. `run` downloads and launches the selected binary locally. Libraries, dependency files, examples, test executables, build-script outputs and incremental state stay on the worker. `check`, `test` and `clippy` download no artifacts. Use `BOILER_REMOTE=never` when you need the full target tree.
+By default, Boiler downloads only the top-level executables Cargo reports for binary targets. It installs each file atomically under `debug` (dev or test), `release` (release or bench) or the custom profile name. `run` downloads and launches the selected binary locally. Libraries, dependency files, examples, test executables, build-script outputs and incremental state stay on the worker. `check`, `test` and `clippy` download no artifacts. Use `BOILER_REMOTE=never` when you need the full target tree.
 
 With `--target-dir` or `CARGO_TARGET_DIR`, `cargo clean` runs locally. Boiler adds `CACHEDIR.TAG` to new target directories. If the target already exists without a tag, Boiler tags only newly created profile directories so later builds can skip them during source sync. Use a dedicated output directory and add it to `.gitignore`, especially if you reuse a pre-existing directory without a cache tag.
 
@@ -196,6 +196,21 @@ With a remote configured and no target override, `cargo clean` clears that works
 Use a relative `--manifest-path` within the workspace. The client forwards only validated values of `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (1–7), `CARGO_INCREMENTAL` and `BOILER_CACHE_STATS` (0 or 1), `RUST_BACKTRACE` (0, 1 or full) and `CARGO_TERM_COLOR` (auto, always or never).
 
 Unsupported commands and flags stay local, including `fmt`, `publish`, cross targets and custom message formats. Ignored lockfiles, external path dependencies, target directories set through Cargo configuration or `CARGO_BUILD_TARGET_DIR`, and detected client-specific compiler settings cause local fallback in `auto` for non-clean jobs and fail in `always`. Use `BOILER_REMOTE=never` for private registries, local configuration, custom linkers, unsupported native libraries or builds requiring Git metadata.
+
+### Debug a downloaded binary offline
+
+Set `BOILER_DEBUG_SYMBOLS=1` for remote `cargo build` or `cargo run` with Rust 1.95 or newer. Install GNU `readelf` (binutils) and GDB on the client. From the workspace root, build and debug a binary named `server` like this.
+
+```sh
+BOILER_REMOTE=always BOILER_DEBUG_SYMBOLS=1 cargo build --locked --bin server --target-dir out
+gdb out/debug/server
+```
+
+Keep `server.dwp` beside `server`. Start GDB from the workspace root so the relative source paths resolve, and keep the checkout at the revision you built, including local edits. The worker can be offline.
+
+Boiler requests `split-debuginfo = "packed"` for this job even if the workspace uses `"unpacked"`. It preserves the profile's debug level. Use `debug = "full"` for workspace code when inspecting local variables. Release builds still omit debug information by default. If Cargo produces no bundle, the transfer fails or the debug IDs disagree, Boiler reports an error before installing or running the new binary.
+
+Use the option again after edits to refresh both files. Omitting it or setting it to `0` downloads only executables. Local builds, including automatic fallback, use the original Cargo settings.
 
 ### Workspace Cargo configuration
 
@@ -208,12 +223,16 @@ For example, this configuration works with remote builds and tests.
 APP_MODE = "development"
 NATIVE_FLAGS = "-DVALUE=alpha -DOTHER=42"
 
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
 [profile.dev]
 debug = "line-tables-only"
 incremental = false
 ```
 
 - `[env]` accepts literal strings. The same defaults apply to the local program launched by `cargo run`. A client environment override, a table such as `{ value = "bin", relative = true }`, or a value starting with `/`, `~/`, `./` or `../` requires local execution.
+- The exact selector above and `[target.x86_64-unknown-linux-gnu]` accept a `rustflags` array of `-C target-cpu` options. Use separate arguments as shown or a single `"-Ctarget-cpu=x86-64-v3"` argument. Supported CPUs are `x86-64`, `x86-64-v2`, `x86-64-v3` and `x86-64-v4`. Choose a baseline supported wherever the code runs. Cargo matches the selectors and combines the flags in order. `native` and other compiler options require local execution.
 - The `dev`, `test`, `release` and `bench` profiles accept `debug` and boolean `incremental`. A matching `CARGO_PROFILE_…` environment override requires local execution.
 - Boiler reserves worker, toolchain and cache controls such as `HOME`, `PATH`, `CARGO_*`, `RUSTC_WRAPPER`, `BOILER_*` and `SCCACHE_*`. Registry, runner and linker configuration stays local.
 

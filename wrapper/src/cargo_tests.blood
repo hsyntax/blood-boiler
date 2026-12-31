@@ -209,6 +209,27 @@ test "Cargo config treats quotes and newlines as data" {
     }
 }
 
+test "target rustflags stay ordered and scoped alongside workspace defaults" {
+    provide { std.sys.Env.Test } {
+        let selector = r#"cfg(target_arch = "x86_64")"#
+        let flags = r#"["-Ctarget-cpu=x86-64-v2", "-C", "target-cpu=x86-64-v3"]"#
+        let text = "[env]\nLIBSQLITE3_FLAGS = '-DHAVE_FDATASYNC=__linux__'\n[target.'$selector']\nrustflags = $flags"
+        let .Some(config) = cargo_config(text) else { assert false; return }
+        let doc = toml.parse(config.text)?
+        assert doc.get("env") is .Some(env) && env.get_str("LIBSQLITE3_FLAGS") == .Some("-DHAVE_FDATASYNC=__linux__")
+        assert doc.get("target") is .Some(target) && target.get(selector) is .Some(cpu) &&
+            cpu.get_array("rustflags") is .Some(items) && items.len() == 3 &&
+            items[0] is .Str("-Ctarget-cpu=x86-64-v2") && items[1] is .Str("-C") && items[2] is .Str("target-cpu=x86-64-v3")
+        assert cargo_config(text.replace(selector, "x86_64-unknown-linux-gnu")) is .Some
+        assert cargo_config(text.replace(selector, "cfg(unix)")) is .None
+        assert cargo_config("$text\nlinker = 'local'") is .None
+        for invalid in ["[]", "['-C']", "['-C', 1]", "['target-cpu=x86-64']", "'-Ctarget-cpu=x86-64'",
+                "['-Ctarget-cpu=native']", "['-C', 'link-arg=-s']", "['-Ctarget-cpu=x86-64', '--cfg', 'other']"] {
+            assert cargo_config(text.replace(flags, invalid)) is .None
+        }
+    }
+}
+
 test "Cargo config refuses the entire document for unknown or unsafe settings" {
     provide { std.sys.Env.Test } {
         for key in ["HOME", "PATH", "TMPDIR", "CARGO_HOME", "CARGO_BUILD_JOBS", "RUSTC_WRAPPER",
@@ -223,5 +244,78 @@ test "Cargo config refuses the entire document for unknown or unsafe settings" {
                 "profile.dev.debug=1\n[target.x86_64-unknown-linux-gnu]\nrunner='local'"] {
             assert cargo_config(text) is .None
         }
+    }
+}
+
+test "a debug job overrides only its own profile and keeps target CPU settings" {
+    provide { std.sys.Env.Test } {
+        let original = "profile.dev.debug = 'full'\ntarget.x86_64-unknown-linux-gnu.rustflags = ['-Ctarget-cpu=x86-64']"
+        let .Some(config) = cargo_config(original) else { assert false; return }
+        let p = Plan { args: ["build"], output: "", profile: "fast", config }
+        assert job_config(p, "/worker/src") == p.config.text
+        p.debug_symbols = true
+        let doc = toml.parse(job_config(p, "/worker/src"))?
+        assert doc.get("profile") is .Some(profiles) && profiles.get("fast") is .Some(fast) &&
+            fast.get_str("split-debuginfo") == .Some("packed") && profiles.get("dev") is .Some(dev) &&
+            dev.get_str("debug") == .Some("full") && dev.get("split-debuginfo") is .None
+        assert doc.get("target") is .Some(targets) && targets.get("x86_64-unknown-linux-gnu") is .Some(cpu) &&
+            cpu.get_array("rustflags") is .Some(args) && args.len() == 1 && args[0] is .Str("-Ctarget-cpu=x86-64")
+    }
+}
+
+test "only a package reported with its binary is eligible for download" {
+    let item = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"app"},"executable":"/out/app","filenames":["/out/app","/out/app.dwp"]}"#
+    let log = "$item\n{\"reason\":\"build-finished\",\"success\":true}\n"
+    assert binary_names(log, "/out", true)? == ["app"]
+    for wrong in ["/out/other.dwp", "/out/sub/../app.dwp", "/outside/app.dwp"] {
+        let stale = log.replace("/out/app.dwp", wrong)
+        assert (try binary_names(stale, "/out", true)).is_err()
+        assert binary_names(stale, "/out")? == ["app"]
+    }
+}
+
+test "every split compilation unit must have a matching package index entry" {
+    let info = "    <18>   DW_AT_GNU_dwo_id  : 0x1122\n   DWO ID:        0x3344\n"
+    let index = "Contents of the .debug_cu_index section:\n [  0] 0x1122 0 0\n [ 15] 0x3344 100 25\n"
+    assert matching_symbols(info, index)
+    assert !matching_symbols("", index)
+    assert !matching_symbols(info, "")
+    assert !matching_symbols(info, index.replace("0x3344", "0x3345"))
+    assert !matching_symbols(info, index.replace(".debug_cu_index", ".debug_tu_index"))
+}
+
+test "failed binary publication restores previous symbols and refuses redirects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cargo-publish")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let stage = "$dir/stage"
+        std.sys.Fs.create_dir(stage)?
+        std.sys.write_text("$dir/app", "old executable")?
+        std.sys.write_text("$dir/app.dwp", "old symbols")?
+        std.sys.write_text("$stage/app.dwp", "new symbols")?
+        // Missing staged executable forces the second rename to fail.
+        assert try {
+            install_binaries(dir, stage, ["app"], true)?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            e => fail e,
+        }
+        assert std.sys.Fs.read_text("$dir/app")? == "old executable"
+        assert std.sys.Fs.read_text("$dir/app.dwp")? == "old symbols"
+        std.sys.Fs.remove("$dir/app.dwp")?
+        std.sys.Fs.symlink("$dir/missing", "$dir/app.dwp")?
+        std.sys.write_text("$stage/app", "new executable")?
+        std.sys.write_text("$stage/app.dwp", "new symbols")?
+        assert try {
+            install_binaries(dir, stage, ["app"], true)?
+            false
+        } catch {
+            Problem { .. } => true,
+            e => fail e,
+        }
+        assert std.sys.Fs.lstat("$dir/app.dwp")?.kind is .Symlink
+        assert std.sys.Fs.read_text("$dir/app")? == "old executable"
     }
 }

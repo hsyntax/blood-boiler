@@ -19,6 +19,46 @@ priv struct CargoConfig {
     priv env: std.sys.EnvPatch = std.sys.EnvPatch.new(),
 }
 
+// A separate matching selector lets Cargo combine the debug path mapping
+// with project flags. Remap only debug info, leaving file!() and diagnostics
+// alone. Never send the client's absolute checkout path to the worker.
+priv fn job_config(p: Plan, source: str) -> str {
+    let text = p.config.text.clone()
+    if p.debug_symbols {
+        text.push("profile.${p.profile}.split-debuginfo = 'packed'\n")
+        text.push("target.'cfg(target_os = \"linux\")'.rustflags = ['--remap-path-scope=debuginfo', '--remap-path-prefix=$source=.']\n")
+    }
+    text
+}
+
+// Keep the selector and argument boundaries intact. Cargo decides which
+// entries apply and in what order to combine matching target tables.
+priv fn target_flags(target: toml.Entry) -> Option<str> {
+    if target.key != r#"cfg(target_arch = "x86_64")"# && target.key != "x86_64-unknown-linux-gnu" { return .None }
+    let .Table(settings) = target.value else { return .None }
+    if settings.len() != 1 || settings[0].key != "rustflags" { return .None }
+    let .Array(items) = settings[0].value else { return .None }
+    let args: Vec<str> = []
+    let codegen = false
+    for item in items {
+        let .Str(arg) = item else { return .None }
+        if !codegen && arg == "-C" {
+            codegen = true
+        } else {
+            let prefix = if codegen { "target-cpu=" } else { "-Ctarget-cpu=" }
+            if !arg.starts_with(prefix) { return .None }
+            match arg[prefix.len()..arg.len()] {
+                "x86-64" | "x86-64-v2" | "x86-64-v3" | "x86-64-v4" => (),
+                _ => return .None,
+            }
+            codegen = false
+        }
+        args.push(toml.format_toml_string(arg))
+    }
+    if codegen || args.is_empty() { return .None }
+    .Some("target.${toml.format_toml_string(target.key)}.rustflags = [${std.text.join(args, ", ")}]\n")
+}
+
 /// Only literal project defaults travel. Cargo would prefer a client environment
 /// override, so keep the command local instead of copying the override.
 priv fn project_variable(key: str, value: str) -> bool needs { std.sys.Env } {
@@ -58,6 +98,10 @@ priv fn cargo_config(text: str) -> Option<CargoConfig> needs { std.sys.Env } {
                 if !project_variable(entry.key, value) { return .None }
                 config.env = config.env.set(entry.key, value) ?? return .None
                 config.text.push("env.${entry.key} = ${toml.format_toml_string(value)}\n")
+            }
+        } else if section.key == "target" {
+            for target in entries {
+                config.text.push(target_flags(target) ?? return .None)
             }
         } else if section.key == "profile" {
             for profile in entries {

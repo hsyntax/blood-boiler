@@ -185,6 +185,13 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     let cpus = remote_limit("BOILER_CPUS")?
     let blood_jobs = if cargo { 7u64 } else { remote_limit("BLOOD_JOBS")? }
     if cargo && p.cargo_jobs is .None { let _ = remote_limit("CARGO_BUILD_JOBS")? }
+    if cargo && p.args[0] == "build" {
+        p.debug_symbols = match std.sys.Env.var("BOILER_DEBUG_SYMBOLS") ?? "0" {
+            "0" => false,
+            "1" => true,
+            _ => fail Problem { message: "BOILER_DEBUG_SYMBOLS must be 0 or 1" },
+        }
+    }
 
     let demand = estimated_cpus(cargo, p)
     // A failed remote clean must never delete local artifacts as a fallback.

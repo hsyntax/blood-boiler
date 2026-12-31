@@ -323,8 +323,8 @@ priv fn run_session(s: Session, tmp: str, move request: Request, mut output: str
     notice("Worker ready · ${elapsed(std.sys.Clock.now() - s.requested)}")
     let files: Vec<str> = ["rsync", "-e", RSH, "--", "$tmp/request.json"]
     // A job-private file avoids stale workspace settings and keeps values out of argv.
-    if cargo && request.args[0] != "clean" && !p.config.text.is_empty() {
-        std.sys.write_text("$tmp/config.toml", p.config.text)?
+    if cargo && request.args[0] != "clean" && (!p.config.text.is_empty() || p.debug_symbols) {
+        std.sys.write_text("$tmp/config.toml", job_config(p, s.source))?
         files.push("$tmp/config.toml")
         request.args.insert(1, "--config=${s.dir}/config.toml") ?? fail Problem { message: "missing Cargo command" }
     }

@@ -85,10 +85,10 @@ test -f target/private
 BOILER_REMOTE=auto cargo check --locked
 # Preflight fallback must pass the original flags and environment to Cargo.
 CARGO_TARGET_DIR="$sandbox/env" BOILER_REMOTE=auto cargo build --target-dir "$sandbox/cli" --locked
-test -d "$sandbox/cli/debug/deps"
+test -x "$sandbox/cli/debug/probe"
 test ! -e "$sandbox/env"
 CARGO_TARGET_DIR="$sandbox/env" BOILER_REMOTE=auto cargo build --locked
-test -d "$sandbox/env/debug/deps"
+test -x "$sandbox/env/debug/probe"
 test -z "$(find "$sandbox/server/workspaces" -name Cargo.toml)"
 rm "$sandbox/server/cargo/bin/rustup"
 mv "$sandbox/server/cargo/bin/real" "$sandbox/server/cargo/bin/rustup"
@@ -185,7 +185,8 @@ test -x target/quick/probe
 cargo build --locked --release -p probe --target-dir target
 test -x target/release/probe
 test ! -e target/release/deps
-test -d "$1/target/release/deps"
+test ! -e target/release/build
+test -d "$1/target/release/build"
 cmp target/release/probe "$1/target/release/probe"
 CARGO_TARGET_DIR="$sandbox/unused" cargo build --locked --release -p probe --target-dir="$sandbox/absolute dir"
 test ! -e "$sandbox/unused"
@@ -250,4 +251,145 @@ cargo clean
 test ! -e "$sandbox/server/dirty"
 test ! -e "$1/target"
 test -x ../target/debug/probe
+
+# Keep the Cargo target cache warm while changing only the tracked CPU flag.
+mkdir -p "$sandbox/symbols/app/src/bin" "$sandbox/symbols/.cargo"
+cd "$sandbox/symbols"
+git init -q
+cat > Cargo.toml <<'EOF'
+[workspace]
+members = ["app"]
+resolver = "2"
+
+[profile.dev]
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = "line-tables-only"
+EOF
+cat > app/Cargo.toml <<'EOF'
+[package]
+name = "symbols"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+require-v3 = []
+EOF
+cat > app/src/main.rs <<'EOF'
+#[inline(never)]
+fn compute(input: i32) -> i32 {
+    let local_value = input + 7;
+    let result = local_value * 3;
+    std::hint::black_box(result)
+}
+#[cfg(all(feature = "require-v3", not(target_feature = "avx2")))]
+compile_error!("missing AVX2");
+fn main() {
+    println!("avx2={} {} {}", cfg!(target_feature = "avx2"), compute(5), env!("LIBSQLITE3_FLAGS"));
+}
+#[test]
+fn features() {
+    assert!(env!("CARGO_MANIFEST_DIR").contains("/server/workspaces/"));
+    main();
+}
+EOF
+echo 'fn main() {}' > app/src/bin/unused.rs
+cat > .cargo/config.toml <<'EOF'
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=__linux__"
+
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+EOF
+"$CARGO_REAL" generate-lockfile --offline
+git add .
+sed -i 's/x86-64-v3/native/' .cargo/config.toml
+if cargo check --locked 2>"$sandbox/error"; then exit 1; fi
+grep -q 'unsupported workspace' "$sandbox/error"
+BOILER_REMOTE=auto cargo check --locked --target-dir "$sandbox/fallback-target" 2>"$sandbox/fallback"
+grep -q 'Local execution.*unsupported workspace' "$sandbox/fallback"
+sed -i 's/native/x86-64-v3/' .cargo/config.toml
+cargo check --locked -p symbols --features require-v3
+out="$sandbox/custom target"
+for cpu in v3 v2 v3; do
+    sed -i "s/x86-64-v[23]/x86-64-$cpu/" .cargo/config.toml
+    expected=$("$CARGO_REAL" run --locked --bin symbols -q --target-dir "$sandbox/local")
+    cargo build --locked --bin symbols --target-dir "$out"
+    test "$("$out/debug/symbols")" = "$expected"
+    cargo test --locked --bin symbols -- --nocapture > "$sandbox/features"
+    grep -Fq "$expected" "$sandbox/features"
+    test ! -e "$out/debug/symbols.dwp"
+done
+test ! -e "$out/debug/deps"
+test ! -e "$out/debug/build"
+
+# Hide the worker checkout, target and job directory from GDB. The breakpoint
+# alone can still work without the DWP, so check the local value and stepping.
+debug_offline() {
+    mv "$sandbox/server" "$sandbox/unavailable"
+    DEBUGINFOD_URLS= gdb -nx -batch -iex 'set auto-load off' \
+        -ex 'break app/src/main.rs:4' -ex run -ex 'bt 2' -ex 'print local_value' \
+        -ex next -ex next -ex 'frame' "$out/debug/symbols" > "$sandbox/gdb.log" 2>&1 || {
+        cat "$sandbox/gdb.log"; exit 1
+    }
+    mv "$sandbox/unavailable" "$sandbox/server"
+    grep -Eq 'Breakpoint 1, .*compute.*app/src/main.rs:4' "$sandbox/gdb.log" &&
+        grep -Eq '^#1 .*symbols::main' "$sandbox/gdb.log" &&
+        grep -Fxq "$1" "$sandbox/gdb.log" &&
+        grep -Eq '^#0 .*app/src/main.rs:[56]' "$sandbox/gdb.log" &&
+        grep -Fq 'std::hint::black_box(result)' "$sandbox/gdb.log" || {
+        cat "$sandbox/gdb.log"; exit 1
+    }
+}
+BOILER_DEBUG_SYMBOLS=1 cargo build --locked --bin symbols --target-dir "$out"
+test -s "$out/debug/symbols.dwp"
+test ! -e "$out/debug/unused.dwp"
+debug_offline '$1 = 12'
+cp "$out/debug/symbols" "$sandbox/previous"
+cp "$out/debug/symbols.dwp" "$sandbox/previous.dwp"
+sed -i 's/input + 7/input + 27/' app/src/main.rs
+
+# Inject faults on the client after rsync copies the new executable.
+REAL_RSYNC=$(command -v rsync)
+export REAL_RSYNC
+cat > "$sandbox/bin/rsync" <<'EOF'
+#!/bin/sh
+set -eu
+case "$*" in
+    *loopback:*/symbols.dwp*)
+        "$REAL_RSYNC" "$@"
+        for dest do :; done
+        if [ -d "$dest" ]; then dest="$dest/symbols.dwp"; fi
+        case "$FAULT" in
+            partial) : > "$dest"; exit 23 ;;
+            missing) rm "$dest" ;;
+            stale) cp "$(dirname "$0")/../previous.dwp" "$dest" ;;
+        esac ;;
+    *) exec "$REAL_RSYNC" "$@" ;;
+esac
+EOF
+chmod +x "$sandbox/bin/rsync"
+for fault in partial missing stale; do
+    if FAULT=$fault BOILER_DEBUG_SYMBOLS=1 cargo run --locked --bin symbols --target-dir "$out" > "$sandbox/stdout" 2> "$sandbox/error"; then exit 1; fi
+    case "$fault" in
+        partial) grep -q 'symbols.dwp.*rsync failed' "$sandbox/error" ;;
+        missing) grep -q 'missing debug symbols.*symbols.dwp' "$sandbox/error" ;;
+        stale) grep -q 'mismatched debug symbols.*symbols.dwp' "$sandbox/error" ;;
+    esac
+    test ! -s "$sandbox/stdout"
+    cmp "$sandbox/previous" "$out/debug/symbols"
+    cmp "$sandbox/previous.dwp" "$out/debug/symbols.dwp"
+    test -z "$(find "$out" -name '.boiler-*')"
+done
+rm "$sandbox/bin/rsync"
+test "$(BOILER_DEBUG_SYMBOLS=1 CARGO_TARGET_DIR="$out" cargo run --locked --bin symbols)" = 'avx2=true 96 -DHAVE_FDATASYNC=__linux__'
+debug_offline '$1 = 32'
+BOILER_DEBUG_SYMBOLS=1 cargo build --locked --bins
+test -s target/debug/symbols.dwp
+test -s target/debug/unused.dwp
+test ! -e target/debug/build
+if BOILER_DEBUG_SYMBOLS=1 cargo build --locked --release --bin symbols --target-dir "$out" 2>"$sandbox/error"; then exit 1; fi
+grep -q 'symbols.dwp' "$sandbox/error"
+test ! -e "$out/release/symbols"
 echo 'Cargo loopback passed'
