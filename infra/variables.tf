@@ -51,7 +51,7 @@ variable "controller_image_digest" {
 
 variable "idle_seconds" {
   type    = number
-  default = 600
+  default = 300
   validation {
     condition     = floor(var.idle_seconds) == var.idle_seconds && var.idle_seconds >= 120
     error_message = "Use at least 120 seconds to allow for heartbeat intervals."

@@ -4,7 +4,7 @@
 
 Run [`cargo`](wrapper/README.md#rust-and-cargo), [`go`](wrapper/README.md#go) and `blood` as usual. Boiler transparently offloads CPU-intensive work to powerful, on-demand EC2 workers, keeping your machine responsive while multiple agents build in parallel.
 
-After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
+After **5 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
 ![In auto mode, Boiler asks Lambda for a ready EC2 worker. If none is ready, it builds on the local machine or VM when the estimate fits, at least two CPUs are free and memory pressure is low. Otherwise it requests a worker. Remote builds exchange changes and results over Tailscale SSH.](docs/architecture.png)
 
@@ -59,21 +59,21 @@ Concurrent builds share the local CPU budget across worktrees. Each worktree lea
 
 ## Costs
 
-Ten hours of builds cost **about $10.80 a month** on the default `c8id.4xlarge` in Oregon (`us-west-2`) when split into ten one-hour sessions. Count overlapping builds once. Four jobs running together for an hour count as one active build hour.
+Ten hours of builds cost **about $10.05 a month** on the default `c8id.4xlarge` in Oregon (`us-west-2`) when split into ten one-hour sessions. Count overlapping builds once. Four jobs running together for an hour count as one active build hour.
 
-These monthly estimates assume each session starts a new worker and adds two minutes for startup and shutdown plus the default ten idle minutes. Back-to-back builds share that overhead. Frequent short sessions cost more.
+These monthly estimates assume each session starts a new worker and adds two minutes for startup and shutdown plus the default five idle minutes. Back-to-back builds share that overhead. Frequent short sessions cost more.
 
 | Active build hours | Billed worker hours | Compute + disk | S3 | Networking | Other AWS | Monthly total |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1.2 | $1.07 | $0.02 | $0.01 | $0.05 | **$1.15** |
-| 5 | 6 | $5.33 | $0.03 | $0.03 | $0.05 | **$5.44** |
-| 10 | 12 | $10.66 | $0.03 | $0.06 | $0.05 | **$10.80** |
-| 100 | 120 | $106.55 | $0.12 | $0.60 | $0.05 | **$107.32** |
+| 1 | 1.12 | $0.99 | $0.02 | $0.01 | $0.05 | **$1.07** |
+| 5 | 5.58 | $4.96 | $0.03 | $0.03 | $0.05 | **$5.06** |
+| 10 | 11.17 | $9.92 | $0.03 | $0.06 | $0.05 | **$10.05** |
+| 100 | 111.67 | $99.15 | $0.12 | $0.56 | $0.05 | **$99.88** |
 
 <details>
 <summary>Pricing assumptions and how to adjust the estimate</summary>
 
-For a different schedule, multiply billed worker hours by $0.89376 and add $0.073 per month. Each extra ten-minute idle period costs about $0.15. Estimates use December 2026 prices in USD for a 30-day month, before credits, discounts and taxes.
+For a different schedule, multiply billed worker hours by $0.89376 and add $0.073 per month. Each extra five-minute idle period costs about $0.07. Estimates use December 2026 prices in USD for a 30-day month, before credits, discounts and taxes.
 
 - **Compute + disk** includes [Linux On-Demand EC2](https://aws.amazon.com/ec2/pricing/on-demand/) at $0.88704/hour and an 8 GiB [gp3 root disk](https://aws.amazon.com/ebs/pricing/) at $0.08/GB-month, prorated while the worker exists.
 - **[S3 Standard](https://aws.amazon.com/s3/pricing/)** assumes 1 GB of average storage at $0.023/GB-month, plus 150 PUT/LIST and 200 GET requests per billed worker hour at $0.005 and $0.0004 per 1,000 respectively. Cache objects expire after seven days. A larger cache or heavy sccache use increases this cost.
