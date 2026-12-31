@@ -1,0 +1,99 @@
+namespace wrapper;
+
+priv const TEST_ROLE: str = r#"{"roleCredentials":{"accessKeyId":"synthetic","secretAccessKey":"fake","sessionToken":"test","expiration":8000000000000}}"#
+
+priv fn role_request() -> aws.Request {
+    aws.Request {
+        service_name: "sso", method: "GET", path: "/federation/credentials", auth: .SsoBearer,
+        query: [aws.Header { name: "account_id", value: "012345678901" }, aws.Header { name: "role_name", value: "Developer" }],
+        headers: [aws.Header { name: "x-amz-sso_bearer_token", value: "test-login" }],
+    }
+}
+
+test "cache partitions role exchanges by profile, portal, account, role and login" {
+    let origin = "https://portal.sso.us-east-1.amazonaws.com"
+    let req = role_request()
+    let key = sso_key("dev", origin, req)
+    assert key is .Some(name) && !name.contains("test-login") && !name.contains("Developer")
+    assert key != sso_key("prod", origin, req)
+    assert key != sso_key("dev", "https://portal.sso.us-west-2.amazonaws.com", req)
+    req.query[0].value = "123456789012"
+    assert key != sso_key("dev", origin, req)
+    req = role_request()
+    req.query[1].value = "Reader"
+    assert key != sso_key("dev", origin, req)
+    req = role_request()
+    req.headers[0].value = "new-login"
+    assert key != sso_key("dev", origin, req)
+    req.headers = []
+    assert sso_key("dev", origin, req).is_none()
+    req = role_request()
+    for auth in [aws.RequestAuth.SigV4, .Metadata, .SsoOidc] {
+        req.auth = auth
+        assert sso_key("dev", origin, req).is_none()
+    }
+}
+
+test "cache expires before the SDK refresh window and rejects malformed responses" {
+    let bytes = std.bytes.of_str(TEST_ROLE)
+    let expiry = 8_000_000_000_000u64
+    assert sso_ttl(bytes.view_of(), 0) == 300
+    assert sso_ttl(bytes.view_of(), expiry - 301_000) == 1
+    assert sso_ttl(bytes.view_of(), expiry - 300_000) == 0
+    assert sso_ttl(bytes.view_of(), expiry + 1) == 0
+    assert sso_ttl("{", 0) == 0
+    assert sso_ttl(r#"{"roleCredentials":{"expiration":900000}}"#, 0) == 0
+}
+
+// Only the final exchange is synthetic. Each acquire creates a new SDK provider.
+priv layer TestRoleCache: RoleCache {
+    let entries: Mutex<Map<str, Vec<u8>>> = Mutex.new(Map.new<str, Vec<u8>>())
+    fn read(name: str) -> Vec<u8> {
+        Mutex.with(entries) { mut map => map.get(name) ?? [] }
+    }
+    fn store(name: str, body: [u8], ttl: u64) {
+        assert ttl == 300
+        Mutex.with(entries) { mut map => map.insert(name.clone(), body.to_vec()) }
+    }
+}
+
+priv layer TestExchange(online: bool): aws.runtime.Attempt {
+    fn execute(cfg: aws.Config, endpoint: aws.Endpoint, req: aws.Request, creds: aws.Credentials,
+        deadline_ns: u64) -> aws.runtime.AttemptOutcome {
+        if req.auth == .SigV4 {
+            assert req.service_name == "lambda" && creds.access_key == "synthetic"
+            return .Done { response: aws.Response { status: 200, body: std.bytes.of_str(r#"{"state":"ready","host":"loopback"}"#) } }
+        }
+        assert req.auth == .SsoBearer
+        if !online { return .Done { response: aws.Response { status: 401 } } }
+        .Done { response: aws.Response { status: 200, body: std.bytes.of_str(TEST_ROLE) } }
+    }
+}
+
+test "a new invocation can reuse an SSO role only while the same CLI login exists" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, TestRoleCache } {
+        std.sys.Env.Test.set("HOME", "/test")
+        let cfg = Controller { controller: "test", aws_region: "us-west-2" }
+        std.sys.Fs.make_dir_all("/test/.aws/sso/cache")?
+        let name = std.enc.hex_str(std.crypto.sha1("boiler-test"))
+        let path = "/test/.aws/sso/cache/$name.json"
+        std.sys.write_text("/test/.aws/config", "[default]\nsso_session=boiler-test\nsso_account_id=012345678901\nsso_role_name=Developer\n[sso-session boiler-test]\nsso_region=us-east-1\nsso_start_url=https://example.awsapps.com/start\n")?
+        let login = r#"{"accessToken":"test-login","expiresAt":"2200-01-01T00:00:00Z"}"#
+        std.sys.write_text(path, login)?
+        provide { TestExchange(true), SsoCache("default", true) } {
+            assert acquire(cfg, true)? == .Some("loopback")
+        }
+        provide { TestExchange(false), SsoCache("default", false) } {
+            assert (try acquire(cfg, true)).is_err()
+        }
+        provide { TestExchange(false), SsoCache("default", true) } {
+            assert acquire(cfg, true)? == .Some("loopback")
+            std.sys.write_text(path, login.replace("test-login", "rotated"))?
+            assert (try acquire(cfg, true)).is_err()
+            std.sys.write_text(path, login.replace("2200", "1970"))?
+            assert (try acquire(cfg, true)).is_err()
+            std.sys.Fs.remove(path)?
+            assert (try acquire(cfg, true)).is_err()
+        }
+    }
+}

@@ -243,15 +243,19 @@ priv fn run(tool: protocol.Toolchain, args: Vec<str>) -> u8
 /// Install separate copies named blood, cargo and go. self_path resolves the
 /// user-facing symlink without relying on shell-specific argv[0] behavior.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, LinuxClock, aws.curl.Raw, aws.curl.Signed } {
-        try {
-            run(shim(std.sys.Process.self_path()?), std.os.args())?
-        } catch {
-            Problem { message, code } => { std.sys.Stdio.eprintln("blood-boiler: $message"); code },
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("blood-boiler: $path: ${kind.message()}")
-                2u8
-            },
+    provide { std.sys.Host, std.os.Libc, LinuxClock, aws.curl.Raw, aws.curl.Signed, Keyring, LinuxRoleCache } {
+        let profile = std.sys.Env.var("AWS_PROFILE") ?? "default"
+        let enabled = std.sys.Env.var("BOILER_SSO_CACHE") != .Some("0")
+        provide { SsoCache(profile, enabled) } {
+            try {
+                run(shim(std.sys.Process.self_path()?), std.os.args())?
+            } catch {
+                Problem { message, code } => { std.sys.Stdio.eprintln("blood-boiler: $message"); code },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("blood-boiler: $path: ${kind.message()}")
+                    2u8
+                },
+            }
         }
     }
 }

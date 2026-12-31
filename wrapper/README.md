@@ -59,6 +59,14 @@ The shims use [blood-aws v0.4.0](https://github.com/hsyntax/blood-aws/blob/v0.4.
 
 `BLOOD_BOILER_HOST` bypasses the controller and AWS credential lookup entirely. Use it only for a trusted Tailscale peer.
 
+### SSO latency
+
+The Linux shims share temporary IAM Identity Center role credentials through the [user keyring](https://man7.org/linux/man-pages/man7/user-keyring.7.html). The first controller call after a miss performs the SSO exchange. Subsequent processes can reuse the result for up to five minutes. Reuse stops five minutes before the role expires. The cache is optional and falls back to the normal SDK exchange if the kernel denies access or the keyring is full.
+
+Each new invocation still checks the CLI login. The cache key binds the profile, SSO endpoint, account, role and a digest of the current access token. Removing or rotating the login prevents subsequent lookups from using the old entry. The [kernel timeout](https://man7.org/linux/man-pages/man2/keyctl_set_timeout.2const.html) removes access to the entry independently of the CLI login. Processes running as the same Linux user can read it until then. Boiler writes no credentials to disk. The SDK can still refresh the CLI login as described above.
+
+Set `BOILER_SSO_CACHE=0` to bypass both cache reads and writes. To compare timings, run the same command with and without the override using `BLOOD_BOILER_TIMING=1`. The controller time includes credential resolution.
+
 ## Operation
 
 All three clients use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
