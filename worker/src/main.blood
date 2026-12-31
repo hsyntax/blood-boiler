@@ -170,6 +170,7 @@ priv fn clear(root: str, ws: str, id: str)
     if !valid_id(id) { fail std.sys.io(.Invalid, "invalid lease") }
     stop_scope(root, id)?
     let job = "$root/jobs/$id"
+    if std.sys.Fs.exists("$ws/tmp")? { std.sys.Fs.remove_tree("$ws/tmp")? }
     if std.sys.Fs.exists(job)? { std.sys.Fs.remove_tree(job)? }
     std.sys.Fs.remove("$ws/lease")?
 }

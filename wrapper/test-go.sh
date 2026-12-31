@@ -143,6 +143,7 @@ cat > worker_test.go <<'GO'
 package probe
 import ("os"; "runtime"; "strings"; "testing")
 func TestWorker(t *testing.T) {
+    t.TempDir()
     cwd, err := os.Getwd()
     if err != nil || !strings.Contains(cwd, "/server/workspaces/") { t.Fatal("unexpected cwd", cwd, err) }
     if runtime.GOMAXPROCS(0) != 2 { t.Fatal("CPU budget", runtime.GOMAXPROCS(0)) }
@@ -160,6 +161,10 @@ func TestRaceEnabled(t *testing.T) {}
 GO
 touch .env
 go test ./...
+# A fresh reservation must preserve cache hits for tests reading TMPDIR.
+go test ./... > "$sandbox/repeat.log"
+grep -E '^ok[[:space:]]+example.org/probe[[:space:]]+\(cached\)$' "$sandbox/repeat.log"
+test -z "$(find "$sandbox/server/workspaces" -mindepth 2 -maxdepth 2 -name tmp)"
 BOILER_CPUS=3 go test -p 2 -run TestWorker -count=1 ./...
 go test -race -count=1 -v ./... > "$sandbox/race.log" || { cat "$sandbox/race.log"; exit 1; }
 grep 'PASS: TestRaceEnabled' "$sandbox/race.log"
@@ -291,4 +296,5 @@ wait "$client" || code=$?
 test -f "$mirror/started"
 test "$code" -eq 143
 test -z "$(find "$sandbox/server/workspaces" -name lease)"
+test -z "$(find "$sandbox/server/workspaces" -mindepth 2 -maxdepth 2 -name tmp)"
 test -z "$(ls -A "$sandbox/server/jobs")"

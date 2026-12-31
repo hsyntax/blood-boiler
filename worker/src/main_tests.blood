@@ -223,13 +223,21 @@ test "expired and canceled jobs are reaped and stale commands cannot touch a new
         assert dispatch(root, "reserve", a)? == 0
         assert dispatch(root, "renew", a)? == 0
         assert dispatch(root, "renew", b)? == 2
+        let tmp = "$root/workspaces/a/tmp"
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.write_text("$tmp/leftover", "job1")?
         let touch = std.sys.argv_command(["touch", "-d", "@1", "$root/jobs/job1/live"])
         assert std.sys.Process.run_status(touch)?.status is .Code { code: 0 }
         assert dispatch(root, "renew", a)? == 2
         assert dispatch(root, "reserve", b)? == 0
         assert !std.sys.Fs.exists("$root/jobs/job1")?
+        assert !std.sys.Fs.exists(tmp)?
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.write_text("$tmp/active", "job2")?
         assert dispatch(root, "cancel", a)? == 2
+        assert read("$tmp/active")? == "job2"
         assert dispatch(root, "cancel", b)? == 0
+        assert !std.sys.Fs.exists(tmp)?
         assert !std.sys.Fs.exists("$root/jobs/job2")?
         assert !busy(root)?
         assert dispatch(root, "reserve", a)? == 0

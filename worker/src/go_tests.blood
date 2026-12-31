@@ -50,6 +50,7 @@ test "Go worker binds the toolchain and CGO choice to the reserved job" {
                 assert cmd.args.contains("GOMAXPROCS=$width")
                 assert cmd.args.contains("GOCACHE=/root/cache/go-build")
                 assert cmd.args.contains("GOMODCACHE=/root/cache/go-mod")
+                assert cmd.args.contains("TMPDIR=/ws/tmp")
                 assert cmd.args.contains("GOTOOLCHAIN=local") && cmd.args.contains("CGO_ENABLED=1")
                 assert cmd.args.slice(n - 8, n) == ["/root/go/toolchains/go1.27.5/bin/go", "build",
                     "-p", "$width", "-o", "/job/out/artifact", "-buildvcs=false", "./cmd"]
