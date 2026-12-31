@@ -17,7 +17,7 @@ priv struct Plan {
     priv verb: str = "",
     priv demand: u64 = 4,
     priv config: CargoConfig = CargoConfig {},
-    priv debug_symbols: bool = false,
+    priv debug_symbols: DebugSymbols = .Off,
     priv selector: str = "",
     priv cargo_target: str = "",
     priv cargo_jobs: Option<str> = .None,

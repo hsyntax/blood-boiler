@@ -8,6 +8,7 @@ export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"
 export CARGO_REAL="${CARGO_REAL:-$HOME/.cargo/bin/cargo}"
 export BLOOD_WORKER="$sandbox/worker" BLOOD_BOILER_ROOT="$sandbox/server"
 export BOILER_REMOTE=always BLOOD_BOILER_HOST=loopback
+unset BOILER_DEBUG_SYMBOLS
 mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin" "$sandbox/client/app/src/bin"
 (cd worker && "$BLOOD_REAL" build --dev worker.main -o "$BLOOD_WORKER")
 (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/cargo")
@@ -266,6 +267,20 @@ split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = "line-tables-only"
+
+[profile.quick]
+inherits = "dev"
+
+[profile.embedded]
+inherits = "dev"
+split-debuginfo = "off"
+
+[profile.light]
+inherits = "dev"
+debug = 0
+
+[profile.release]
+split-debuginfo = "packed"
 EOF
 cat > app/Cargo.toml <<'EOF'
 [package]
@@ -315,7 +330,7 @@ out="$sandbox/custom target"
 for cpu in v3 v2 v3; do
     sed -i "s/x86-64-v[23]/x86-64-$cpu/" .cargo/config.toml
     expected=$("$CARGO_REAL" run --locked --bin symbols -q --target-dir "$sandbox/local")
-    cargo build --locked --bin symbols --target-dir "$out"
+    BOILER_DEBUG_SYMBOLS=0 cargo build --locked --bin symbols --target-dir "$out"
     test "$("$out/debug/symbols")" = "$expected"
     cargo test --locked --bin symbols -- --nocapture > "$sandbox/features"
     grep -Fq "$expected" "$sandbox/features"
@@ -342,7 +357,7 @@ debug_offline() {
         cat "$sandbox/gdb.log"; exit 1
     }
 }
-BOILER_DEBUG_SYMBOLS=1 cargo build --locked --bin symbols --target-dir "$out"
+BOILER_REMOTE=auto cargo build --locked --bin symbols --target-dir "$out"
 test -s "$out/debug/symbols.dwp"
 test ! -e "$out/debug/unused.dwp"
 debug_offline '$1 = 12'
@@ -371,7 +386,7 @@ esac
 EOF
 chmod +x "$sandbox/bin/rsync"
 for fault in partial missing stale; do
-    if FAULT=$fault BOILER_DEBUG_SYMBOLS=1 cargo run --locked --bin symbols --target-dir "$out" > "$sandbox/stdout" 2> "$sandbox/error"; then exit 1; fi
+    if FAULT=$fault cargo run --locked --bin symbols --target-dir "$out" > "$sandbox/stdout" 2> "$sandbox/error"; then exit 1; fi
     case "$fault" in
         partial) grep -q 'symbols.dwp.*rsync failed' "$sandbox/error" ;;
         missing) grep -q 'missing debug symbols.*symbols.dwp' "$sandbox/error" ;;
@@ -383,13 +398,35 @@ for fault in partial missing stale; do
     test -z "$(find "$out" -name '.boiler-*')"
 done
 rm "$sandbox/bin/rsync"
-test "$(BOILER_DEBUG_SYMBOLS=1 CARGO_TARGET_DIR="$out" cargo run --locked --bin symbols)" = 'avx2=true 96 -DHAVE_FDATASYNC=__linux__'
+test "$(CARGO_TARGET_DIR="$out" cargo run --locked --bin symbols)" = 'avx2=true 96 -DHAVE_FDATASYNC=__linux__'
 debug_offline '$1 = 32'
-BOILER_DEBUG_SYMBOLS=1 cargo build --locked --bins
+sed -i 's/"unpacked"/"packed"/' Cargo.toml
+cargo build --locked --bins
 test -s target/debug/symbols.dwp
 test -s target/debug/unused.dwp
 test ! -e target/debug/build
+(cd app && cargo build --locked --profile quick --bin symbols)
+test -s target/quick/symbols.dwp
+for profile in embedded light release; do
+    cargo build --locked --profile "$profile" --bin symbols
+    test -x "target/$profile/symbols"
+    test ! -e "target/$profile/symbols.dwp"
+done
+BOILER_DEBUG_SYMBOLS=1 cargo build --locked --profile embedded --bin symbols
+test -s target/embedded/symbols.dwp
+BOILER_DEBUG_SYMBOLS=0 cargo build --locked --bin symbols --target-dir "$sandbox/packed-off"
+test ! -e "$sandbox/packed-off/debug/symbols.dwp"
 if BOILER_DEBUG_SYMBOLS=1 cargo build --locked --release --bin symbols --target-dir "$out" 2>"$sandbox/error"; then exit 1; fi
 grep -q 'symbols.dwp' "$sandbox/error"
 test ! -e "$out/release/symbols"
+
+# Profile settings in tracked config also work when they are the only
+# settings in that file, and take precedence over the workspace manifest.
+printf '[profile.dev]\nsplit-debuginfo = "off"\n' > .cargo/config.toml
+cargo build --locked --bin unused --target-dir "$sandbox/config-off"
+test -x "$sandbox/config-off/debug/unused"
+test ! -e "$sandbox/config-off/debug/unused.dwp"
+printf '[profile.release]\ndebug = 2\nsplit-debuginfo = "unpacked"\n' > .cargo/config.toml
+cargo build --locked --release --bin unused
+test -s target/release/unused.dwp
 echo 'Cargo loopback passed'

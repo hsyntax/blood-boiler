@@ -101,13 +101,13 @@ test "Cargo binary selection requires a successful build and validated paths" {
     let item = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"my-tool"},"executable":"/target/debug/my-tool","fresh":true}"#
     let done = r#"{"reason":"build-finished","success":true}"#
     let log = "$item\n$done\n"
-    assert binary_names(log, "/target/debug")? == ["my-tool"]
-    assert binary_names(log.replace("\"bin\"", "\"example\""), "/target/debug")?.is_empty()
-    assert (try binary_names(log, "/target/release")).is_err()
-    assert (try binary_names(log.replace("my-tool", "../escape"), "/target/debug")).is_err()
-    assert (try binary_names(log.replace("my-tool", "tool;date"), "/target/debug")).is_err()
-    assert (try binary_names(item, "/target/debug")).is_err()
-    assert (try binary_names("$item\n$log", "/target/debug")).is_err()
+    assert cargo_binaries(log, "/target/debug")? == [CargoBinary { name: "my-tool" }]
+    assert cargo_binaries(log.replace("\"bin\"", "\"example\""), "/target/debug")?.is_empty()
+    assert (try cargo_binaries(log, "/target/release")).is_err()
+    assert (try cargo_binaries(log.replace("my-tool", "../escape"), "/target/debug")).is_err()
+    assert (try cargo_binaries(log.replace("my-tool", "tool;date"), "/target/debug")).is_err()
+    assert (try cargo_binaries(item, "/target/debug")).is_err()
+    assert (try cargo_binaries("$item\n$log", "/target/debug")).is_err()
 }
 
 test "Clippy accepts lint switches and keeps source edits and arbitrary compiler arguments local" {
@@ -253,7 +253,7 @@ test "a debug job overrides only its own profile and keeps target CPU settings" 
         let .Some(config) = cargo_config(original) else { assert false; return }
         let p = Plan { args: ["build"], output: "", profile: "fast", config }
         assert job_config(p, "/worker/src") == p.config.text
-        p.debug_symbols = true
+        p.debug_symbols = .Required
         let doc = toml.parse(job_config(p, "/worker/src"))?
         assert doc.get("profile") is .Some(profiles) && profiles.get("fast") is .Some(fast) &&
             fast.get_str("split-debuginfo") == .Some("packed") && profiles.get("dev") is .Some(dev) &&
@@ -266,11 +266,11 @@ test "a debug job overrides only its own profile and keeps target CPU settings" 
 test "only a package reported with its binary is eligible for download" {
     let item = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"app"},"executable":"/out/app","filenames":["/out/app","/out/app.dwp"]}"#
     let log = "$item\n{\"reason\":\"build-finished\",\"success\":true}\n"
-    assert binary_names(log, "/out", true)? == ["app"]
+    assert cargo_binaries(log, "/out", .Required)? == [CargoBinary { name: "app", symbols: true }]
     for wrong in ["/out/other.dwp", "/out/sub/../app.dwp", "/outside/app.dwp"] {
         let stale = log.replace("/out/app.dwp", wrong)
-        assert (try binary_names(stale, "/out", true)).is_err()
-        assert binary_names(stale, "/out")? == ["app"]
+        assert (try cargo_binaries(stale, "/out", .Required)).is_err()
+        assert cargo_binaries(stale, "/out")? == [CargoBinary { name: "app" }]
     }
 }
 
@@ -296,7 +296,7 @@ test "failed binary publication restores previous symbols and refuses redirects"
         std.sys.write_text("$stage/app.dwp", "new symbols")?
         // Missing staged executable forces the second rename to fail.
         assert try {
-            install_binaries(dir, stage, ["app"], true)?
+            install_binaries(dir, stage, [CargoBinary { name: "app", symbols: true }])?
             false
         } catch {
             std.sys.IoError { kind: .NotFound, .. } => true,
@@ -309,7 +309,7 @@ test "failed binary publication restores previous symbols and refuses redirects"
         std.sys.write_text("$stage/app", "new executable")?
         std.sys.write_text("$stage/app.dwp", "new symbols")?
         assert try {
-            install_binaries(dir, stage, ["app"], true)?
+            install_binaries(dir, stage, [CargoBinary { name: "app", symbols: true }])?
             false
         } catch {
             Problem { .. } => true,
@@ -318,4 +318,69 @@ test "failed binary publication restores previous symbols and refuses redirects"
         assert std.sys.Fs.lstat("$dir/app.dwp")?.kind is .Symlink
         assert std.sys.Fs.read_text("$dir/app")? == "old executable"
     }
+}
+
+test "split debug detection follows the selected workspace profile and inheritance" {
+    let manifest = std.bytes.of_str("""
+        [profile.dev]
+        split-debuginfo = 'unpacked'
+        [profile.dev.package.'*']
+        debug = 'line-tables-only'
+        [profile.release]
+        split-debuginfo = 'packed'
+        [profile.quick]
+        inherits = 'dev'
+        [profile.child]
+        inherits = 'quick'
+        [profile.embedded]
+        inherits = 'dev'
+        split-debuginfo = 'off'
+        [profile.small]
+        inherits = 'release'
+        strip = true
+        [profile.large]
+        inherits = 'small'
+        strip = 'none'
+        """)
+    for name in ["dev", "test", "release", "bench", "quick", "child", "large"] {
+        assert split_profile(manifest.view_of(), name, CargoConfig {})?
+    }
+    for name in ["embedded", "small"] {
+        assert !split_profile(manifest.view_of(), name, CargoConfig {})?
+    }
+    let default = std.bytes.of_str("[workspace]\nmembers=[]")
+    assert !split_profile(default.view_of(), "dev", CargoConfig {})?
+    let cycle = std.bytes.of_str("profile.a.inherits='b'\nprofile.b.inherits='a'")
+    assert (try split_profile(cycle.view_of(), "a", CargoConfig {})).is_err()
+}
+
+test "tracked Cargo config overrides split settings without duplicate job keys" {
+    provide { std.sys.Env.Test } {
+        let manifest = std.bytes.of_str("profile.dev.split-debuginfo='packed'")
+        let text = "profile.dev.split-debuginfo='off'\nprofile.release.split-debuginfo='unpacked'"
+        let .Some(config) = cargo_config(text) else { assert false; return }
+        assert !split_profile(manifest.view_of(), "test", config)?
+        assert split_profile(manifest.view_of(), "bench", config)?
+        let p = Plan { args: ["build"], output: "", profile: "release", config }
+        let original = toml.parse(job_config(p, "/worker/src"))?
+        assert original.get("profile") is .Some(profiles) && profiles.get("release") is .Some(release) &&
+            release.get_str("split-debuginfo") == .Some("unpacked")
+        p.debug_symbols = .Auto
+        let packed = toml.parse(job_config(p, "/worker/src"))?
+        assert packed.get("profile") is .Some(profiles) && profiles.get("release") is .Some(release) &&
+            release.get_str("split-debuginfo") == .Some("packed") && profiles.get("dev") is .Some(dev) &&
+            dev.get_str("split-debuginfo") == .Some("off")
+        assert cargo_config("profile.dev.split-debuginfo='unknown'") is .None
+        std.sys.Env.Test.set("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
+        assert cargo_config(text) is .None
+    }
+}
+
+test "automatic downloads follow each Cargo artifact in a mixed build" {
+    let one = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"app"},"executable":"/out/app","filenames":["/out/app","/out/app.dwp"]}"#
+    let two = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"cli"},"executable":"/out/cli","filenames":["/out/cli"]}"#
+    let messages = "$one\n$two\n{\"reason\":\"build-finished\",\"success\":true}\n"
+    assert cargo_binaries(messages, "/out", .Auto)? == [CargoBinary { name: "app", symbols: true }, CargoBinary { name: "cli" }]
+    assert cargo_binaries(messages, "/out", .Off)? == [CargoBinary { name: "app" }, CargoBinary { name: "cli" }]
+    assert (try cargo_binaries(messages, "/out", .Required)).is_err()
 }

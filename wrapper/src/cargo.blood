@@ -347,6 +347,10 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
         }
     }
     p.config = workspace_config(root)?
+    if p.debug_symbols is .Auto {
+        let manifest = std.sys.Fs.read("$root/Cargo.toml")?
+        if !split_profile(manifest.view_of(), p.profile, p.config)? { p.debug_symbols = .Off }
+    }
     root.clone()
 }
 
@@ -372,9 +376,12 @@ priv struct CargoMessage {
     priv success: Option<bool>,
 }
 
+@derive(Eq)
+priv struct CargoBinary { priv name: str, priv symbols: bool = false }
+
 /// Never use arbitrary paths from build output as local destinations or SSH arguments.
-priv fn binary_names(messages: str, remote_dir: str, symbols: bool = false) -> Vec<str> fails { Problem } {
-    let names: Vec<str> = []
+priv fn cargo_binaries(messages: str, remote_dir: str, mode: DebugSymbols = .Off) -> Vec<CargoBinary> fails { Problem } {
+    let binaries: Vec<CargoBinary> = []
     let finished = false
     for line in messages.lines() {
         if line.is_empty() { continue }
@@ -385,16 +392,17 @@ priv fn binary_names(messages: str, remote_dir: str, symbols: bool = false) -> V
         let .Some(t) = m.target else { fail Problem { message: "missing Cargo target" } }
         if !t.kind.contains("bin") { continue }
         if t.name.is_empty() || t.name.contains("/") || t.name.starts_with(".") ||
-            !safe_path("/${t.name}") || path != "$remote_dir/${t.name}" || names.contains(t.name) {
+            !safe_path("/${t.name}") || path != "$remote_dir/${t.name}" || binaries.any({ b => b.name == t.name }) {
             fail Problem { message: "unexpected or duplicate Cargo binary: $path" }
         }
-        if symbols && !(m.filenames is .Some(files) && files.contains("$path.dwp")) {
+        let symbols = !(mode is .Off) && m.filenames is .Some(files) && files.contains("$path.dwp")
+        if mode is .Required && !symbols {
             fail Problem { message: "Cargo did not produce ${t.name}.dwp, enable debug info for this profile" }
         }
-        names.push(t.name.clone())
+        binaries.push(CargoBinary { name: t.name.clone(), symbols })
     }
     if !finished { fail Problem { message: "missing Cargo build completion" } }
-    names
+    binaries
 }
 
 /// Fold relative components even for directories that don't exist yet.
@@ -455,35 +463,36 @@ priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Puls
     let profile = cargo_profile(p.profile)
     let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
     let remote = "$ws/target/$profile"
-    let names = binary_names(messages, remote, p.debug_symbols)?
-    if p.program is .Some && (names.len() != 1 || option_value(p.args, "--bin") != .Some(names[0].clone())) {
+    let binaries = cargo_binaries(messages, remote, p.debug_symbols)?
+    if p.program is .Some && (binaries.len() != 1 || option_value(p.args, "--bin") != .Some(binaries[0].name.clone())) {
         fail Problem { message: "expected one matching executable for cargo run" }
     }
-    if names.is_empty() { return "" }
+    if binaries.is_empty() { return "" }
     let dir = cargo_output_dir(p.cargo_target, profile)?
     let tmp = std.r#test.TempDir.new_in(dir, "boiler-cargo")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let stage = tmp.path()
-    for name in names {
+    for binary in binaries {
+        let name = binary.name
         let files: Vec<str> = ["rsync", "-e", RSH, "-pt", "--", "${s.host}:$remote/$name"]
-        if p.debug_symbols { files.push("${s.host}:$remote/$name.dwp") }
+        if binary.symbols { files.push("${s.host}:$remote/$name.dwp") }
         files.push("$stage/")
         upload(s, watch, mut pulse, files) catch {
             Problem { message, code } => {
-                let what = if p.debug_symbols { "$name and $name.dwp" } else { name.clone() }
+                let what = if binary.symbols { "$name and $name.dwp" } else { name.clone() }
                 fail Problem { message: "cannot download $what: $message", code }
             },
             e => fail e,
         }
         if !cargo_file("$stage/$name")? { fail Problem { message: "missing executable: $name" } }
-        if p.debug_symbols {
+        if binary.symbols {
             if !cargo_file("$stage/$name.dwp")? { fail Problem { message: "missing debug symbols: $name.dwp" } }
             verify_symbols(s, watch, mut pulse, stage, name)?
         }
     }
     interrupted(watch)?
-    install_binaries(dir, stage, names, p.debug_symbols)?
-    "$dir/${names[0]}"
+    install_binaries(dir, stage, binaries)?
+    "$dir/${binaries[0].name}"
 }
 
 priv fn valid_setting(setting: str) -> bool {
@@ -511,15 +520,16 @@ priv fn cargo_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
 
 // Finish every transfer and validation before touching existing outputs.
 // Serialize publishers and keep the old sidecar until the executable commits.
-priv fn install_binaries(dir: str, stage: str, names: Vec<str>, symbols: bool)
+priv fn install_binaries(dir: str, stage: str, binaries: Vec<CargoBinary>)
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let gate = std.sys.Fs.open(dir, .Read)?
     defer std.sys.Fs.close_quiet(move gate)
     std.sys.Fs.lock(gate, .Exclusive)?
-    for name in names {
+    for binary in binaries {
+        let name = binary.name
         let out = "$dir/$name"
         let _ = cargo_file(out)?
-        if symbols {
+        if binary.symbols {
             let previous = cargo_file("$out.dwp")?
             let backup = "$stage/.old-$name.dwp"
             if previous { std.sys.Fs.rename("$out.dwp", backup)? }

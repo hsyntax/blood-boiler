@@ -15,7 +15,7 @@ Before the first loopback test and whenever either lockfile changes, fetch the l
 
 [`./wrapper/test-cargo.sh`](test-cargo.sh) requires a numbered stable Rust toolchain (1.95 or newer) and Clippy via rustup, `flock`, readable `/proc/locks`, GNU `readelf` and GDB with permission to debug a child process.
 
-The locked CPU fixture compares AVX2 with local Cargo across changes to the target CPU. The offline debugging test hides the worker directory and checks a breakpoint, backtrace, stepping and a local variable before and after an edit. It also simulates a failed download and a stale symbol bundle.
+The locked CPU fixture compares AVX2 with local Cargo across changes to the target CPU. The suite checks automatic symbol retrieval for packed, unpacked and inherited profiles, both explicit overrides, embedded symbols and builds without debug information. The offline debugging test hides the worker directory and checks a breakpoint, backtrace, stepping and a local variable before and after an edit. It also simulates a failed download and a stale symbol bundle.
 
 The test covers binary downloads to default and custom target directories, CLI and environment precedence, local cleanup, source exclusions, preflight fallback, rebuilds after backdated edits, rustup locking on failed installs, [checkpoint ordering](../docs/verification.md#the-checkpoint-race) and remote exit code 75 without local replay.
 

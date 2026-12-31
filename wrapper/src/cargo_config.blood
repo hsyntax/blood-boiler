@@ -17,6 +17,40 @@ priv fn profile_setting(entry: toml.Entry) -> Option<str> {
 priv struct CargoConfig {
     priv text: str = "",
     priv env: std.sys.EnvPatch = std.sys.EnvPatch.new(),
+    priv split: std.Map<str, str> = std.Map.new(),
+}
+
+@derive(Copy)
+priv enum DebugSymbols { Off, Auto, Required }
+
+// Cargo metadata identifies the workspace root but omits profiles. Resolve
+// split settings there, with tracked config taking precedence at each level.
+// Cargo's artifact list tells us which binaries actually have debug info.
+priv fn split_profile(manifest: [u8], profile: str, config: CargoConfig) -> bool fails { Problem } {
+    let profiles = toml.select_bytes(manifest, ["profile"]) ??
+        fail Problem { message: "cannot inspect Cargo.toml profiles for split debug information" }
+    let visited = std.Set.new<str>()
+    let name = profile.clone()
+    let split: Option<str> = .None
+    let stripped: Option<bool> = .None
+    loop {
+        if !visited.insert(name.clone()) { fail Problem { message: "cyclic Cargo profile inheritance" } }
+        if split is .None { split = config.split.lookup(name) }
+        let parent: Option<str> = .None
+        if profiles is .Some(all) && all.get_table(name) is .Some(settings) {
+            if split is .None { split = settings.get_str("split-debuginfo") }
+            if stripped is .None && settings.get("strip") is .Some(value) {
+                stripped = .Some(value is .Bool(true) || value is .Str("debuginfo") || value is .Str("symbols"))
+            }
+            parent = settings.get_str("inherits")
+        }
+        name = parent ?? match name {
+            "test" => "dev",
+            "bench" => "release",
+            _ => break,
+        }
+    }
+    !(stripped ?? false) && (split is .Some("packed") || split is .Some("unpacked"))
 }
 
 // A separate matching selector lets Cargo combine the debug path mapping
@@ -24,7 +58,12 @@ priv struct CargoConfig {
 // alone. Never send the client's absolute checkout path to the worker.
 priv fn job_config(p: Plan, source: str) -> str {
     let text = p.config.text.clone()
-    if p.debug_symbols {
+    p.config.split.for_each { name, mode =>
+        if name != p.profile || p.debug_symbols is .Off {
+            text.push("profile.$name.split-debuginfo = '$mode'\n")
+        }
+    }
+    if !(p.debug_symbols is .Off) {
         text.push("profile.${p.profile}.split-debuginfo = 'packed'\n")
         text.push("target.'cfg(target_os = \"linux\")'.rustflags = ['--remap-path-scope=debuginfo', '--remap-path-prefix=$source=.']\n")
     }
@@ -109,9 +148,15 @@ priv fn cargo_config(text: str) -> Option<CargoConfig> needs { std.sys.Env } {
                 if name != "dev" && name != "test" && name != "release" && name != "bench" { return .None }
                 let .Table(settings) = profile.value else { return .None }
                 for entry in settings {
-                    let .Some(value) = profile_setting(entry) else { return .None }
-                    let key = std.text.ascii_upper_str("CARGO_PROFILE_${name}_${entry.key}")
+                    let key = std.text.ascii_upper_str("CARGO_PROFILE_${name}_${entry.key}".replace("-", "_"))
                     if std.sys.Env.var_bytes(key) is .Some { return .None }
+                    if entry.key == "split-debuginfo" {
+                        let .Str(mode) = entry.value else { return .None }
+                        if mode != "off" && mode != "packed" && mode != "unpacked" { return .None }
+                        config.split.insert(name.clone(), mode.clone())
+                        continue
+                    }
+                    let .Some(value) = profile_setting(entry) else { return .None }
                     config.text.push("profile.$name.${entry.key} = $value\n")
                 }
             }
