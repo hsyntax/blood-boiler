@@ -22,7 +22,8 @@ mkdir -p "$sandbox/bin" "$sandbox/client/cmd/app" "$sandbox/server/go/toolchains
 profile=--dev
 if [ "$mode" = --benchmark ]; then profile=--release; fi
 (cd worker && "$BLOOD_REAL" build "$profile" worker.main -o "$BLOOD_WORKER")
-(cd wrapper && "$BLOOD_REAL" build "$profile" wrapper.main -o "$sandbox/bin/go")
+(cd wrapper && "$BLOOD_REAL" build "$profile" wrapper.main -o "$sandbox/go")
+ln -s "$sandbox/go" "$sandbox/bin/go"
 (cd wrapper/loopback && "$BLOOD_REAL" build "$profile" loopback.main -o "$sandbox/bin/tailscale")
 cd "$sandbox/client"
 export HOME="$sandbox/home"
@@ -82,7 +83,10 @@ if [ "$mode" = --benchmark ]; then
 fi
 
 test "$(go version)" = "$("$GO_REAL" version)"
-(unset GO_REAL; test "$(go version)" = "go version $version linux/amd64")
+# Match the symlink installation. Reject a recursive override before testing PATH lookup.
+if GO_REAL="$sandbox/bin/go" timeout 5 go version 2>"$sandbox/recursive.log"; then exit 1; fi
+grep -q 'GO_REAL points back to this wrapper' "$sandbox/recursive.log"
+(unset GO_REAL; test "$(timeout 5 go version)" = "go version $version linux/amd64")
 # Exercise first-use installation offline. The download stub verifies the
 # version lock and supplies an archive whose digest can be deliberately wrong.
 (

@@ -15,13 +15,15 @@ priv fn real_go() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     let shim = std.sys.Fs.stat(std.sys.Process.self_path()?)?.file_id()
     if std.sys.Env.var("GO_REAL") is .Some(real) {
         if !real.starts_with("/") { fail Problem { message: "GO_REAL must be absolute" } }
-        if std.sys.Fs.stat(real)?.file_id() == shim { fail Problem { message: "GO_REAL points back to this wrapper" } }
+        if std.sys.Fs.stat(std.sys.Fs.resolve(real)?)?.file_id() == shim {
+            fail Problem { message: "GO_REAL points back to this wrapper" }
+        }
         return real.clone()
     }
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
         if !dir.starts_with("/") { continue }
         let .Some(candidate) = std.sys.which("$dir/go", .BinaryOnly) else { continue }
-        if std.sys.Fs.stat(candidate)?.file_id() != shim { return candidate.clone() }
+        if std.sys.Fs.stat(std.sys.Fs.resolve(candidate)?)?.file_id() != shim { return candidate.clone() }
     }
     fail Problem { message: "set GO_REAL to the absolute Go executable path" }
 }
