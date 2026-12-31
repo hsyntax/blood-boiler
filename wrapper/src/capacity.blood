@@ -102,9 +102,11 @@ priv fn cpu_scope(sample: CpuSample) -> u64 {
 
 priv fn capacity(before: CpuSample, after: CpuSample) -> Option<Capacity> {
     if before.allowed != after.allowed || before.cpus != after.cpus ||
-        after.total <= before.total || after.idle < before.idle { return .None }
+        after.total <= before.total { return .None }
     let elapsed = after.total - before.total
-    let idle = after.idle - before.idle
+    // Linux iowait can step backwards. With total ticks advancing, a
+    // negative idle delta gives no evidence of available CPU time.
+    let idle = std.sys.telemetry_sub_sat(after.idle, before.idle)
     if idle > elapsed { return .None }
     let result = Capacity { total: after.cpus, scope: cpu_scope(after),
         idle_milli: std.sys.telemetry_mul_div(after.cpus * ONE_CPU, idle, elapsed) }

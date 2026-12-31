@@ -31,8 +31,9 @@ priv fn read_peaks(path: str) -> Vec<u64> needs { std.sys.Fs } {
 }
 
 // Nearest-rank p90, with double weight for the last five observations.
-// Bound the learned estimate to the range supported by explicit job counts.
-priv fn learned_demand(path: str, default_cpus: u64) -> u64 needs { std.sys.Fs } {
+// Only learned estimates are capped. A previous build may have had more
+// CPUs available, and a permanently remote job cannot update its history.
+priv fn learned_demand(path: str, default_cpus: u64, sampled: Option<Capacity> = .None) -> u64 needs { std.sys.Fs } {
     if path == "" { return default_cpus }
     let peaks = read_peaks(path)
     if peaks.len() < 5 { return default_cpus }
@@ -40,7 +41,8 @@ priv fn learned_demand(path: str, default_cpus: u64) -> u64 needs { std.sys.Fs }
     for i in (n - 5)..n { peaks.push(peaks[i]) }
     peaks.sort()
     let milli = peaks[(peaks.len() * 9 + 9) / 10 - 1]
-    std.num.min(7u64, (milli + ONE_CPU - 1) / ONE_CPU)
+    let limit = if sampled is .Some(cpu) && cpu.total >= MIN_FREE_CPUS { std.num.min(7u64, cpu.total) } else { 7u64 }
+    std.num.min(limit, measured_cores(milli))
 }
 
 priv fn record_peak(path: str, peak: Peaks) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {

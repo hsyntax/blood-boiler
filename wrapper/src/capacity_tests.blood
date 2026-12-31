@@ -58,7 +58,15 @@ test "unknown or inconsistent CPU counters do not authorize a launch" {
         let first = CpuSample { allowed: "0-3", cpus: 4, total: 100, idle: 50 }
         assert measure(.Some(first.clone())) is .None
         assert capacity(first, first) is .None
-        assert capacity(first, CpuSample { allowed: "0-3", cpus: 4, total: 110, idle: 49 }) is .None
+        assert capacity(first, CpuSample { allowed: "0-3", cpus: 4, total: 110, idle: 61 }) is .None
         assert capacity(first, CpuSample { allowed: "1-4", cpus: 4, total: 110, idle: 50 }) is .None
     }
+}
+
+test "a backwards idle tick with rising total ticks leaves no CPU available" {
+    let first = CpuSample { allowed: "0-3", cpus: 4, total: 100, idle: 50 }
+    let next = CpuSample { allowed: "0-3", cpus: 4, total: 110, idle: 49 }
+    let measured = capacity(first, next)
+    assert measured is .Some(c) && c.idle_milli == 0
+    assert admit(Budget {}, measured, 2) is .None
 }

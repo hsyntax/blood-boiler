@@ -59,21 +59,30 @@ priv fn cpu_rate(previous: u64, ticks: u64, elapsed_ns: u64, hz: u64) -> Option<
 @derive(Copy)
 priv struct Peaks { priv samples: u64 = 0, priv milli: u64 = 0 }
 
+@derive(Copy)
+priv struct Baseline { priv ticks: Option<u64> = .None, priv at: u64 = 0 }
+
+// A child can disappear during the walk. Bridge a missed reading with
+// the last complete snapshot, but re-anchor after a long gap or reset.
+priv fn sample_rate(mut base: Baseline, current: Option<u64>, now: u64, hz: u64) -> Option<u64> {
+    let .Some(ticks) = current else { return .None }
+    let previous = base
+    base = Baseline { ticks: current, at: now }
+    let .Some(start) = previous.ticks else { return .None }
+    cpu_rate(start, ticks, now - previous.at, hz)
+}
+
 priv fn observe(mut child: std.sys.IoChild, path: str, demand: u64, scope: u64, hz: u64) -> Peaks
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let pid = child.pid().to_u64()
     let state = Adaptive { cores: demand }
     let peak = Peaks {}
-    let last = std.sys.Clock.now()
-    let baseline = tree_ticks(pid)
+    let first = tree_ticks(pid)
+    let baseline = Baseline { ticks: first, at: std.sys.Clock.now() }
     while child.wait_within(MONITOR_NS)? is .None {
         let current = tree_ticks(pid)
         let now = std.sys.Clock.now()
-        let elapsed = now - last
-        last = now
-        let previous = baseline
-        baseline = current
-        if previous is .Some(a) && current is .Some(b) && cpu_rate(a, b, elapsed, hz) is .Some(milli) {
+        if sample_rate(mut baseline, current, now, hz) is .Some(milli) {
             state = adjust(state, milli)
             peak.samples += 1
             peak.milli = std.num.max(peak.milli, milli)

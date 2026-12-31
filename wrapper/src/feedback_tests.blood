@@ -23,8 +23,21 @@ test "process CPU counts live children of nonleader threads and already reaped c
     assert cpu_rate(15, 20, FRESH_NS + 1, 100) is .None
 }
 
+test "short gaps preserve the last complete tree and long gaps re-anchor the baseline" {
+    let base = Baseline {}
+    assert sample_rate(mut base, .Some(10), 0, 100) is .None
+    assert sample_rate(mut base, .None, MONITOR_NS, 100) is .None
+    assert sample_rate(mut base, .Some(210), 2 * MONITOR_NS, 100) == .Some(2000)
+    assert sample_rate(mut base, .Some(610), 6 * MONITOR_NS, 100) is .None
+    assert sample_rate(mut base, .Some(660), 7 * MONITOR_NS, 100) == .Some(1000)
+}
+
 test "adaptive claims grow immediately and require four low samples with margin to shrink" {
-    let a = adjust(Adaptive { cores: 4 }, 6001)
+    let steady = Adaptive { cores: 4 }
+    assert adjust(steady, 4013).cores == 4
+    assert adjust(steady, 4050).cores == 4
+    assert adjust(steady, 4051).cores == 5
+    let a = adjust(steady, 6100)
     assert a.cores == 7
     for _ in 0..3 { a = adjust(a, 5750) }
     assert a.cores == 7 && a.low == 3

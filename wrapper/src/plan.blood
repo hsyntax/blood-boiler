@@ -66,7 +66,7 @@ priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
     let verb: str = ""
     let output: str = ""
     let compiler_build = false
-    let profile: str = "dev"
+    let profile: str = ""
     let flags: Vec<str> = [
         "--all-errors", "--json", "--no-color", "--self-profile", "--self-profile-json",
         "--all-reaching", "--exact", "--list", "--show-output", "--trace", "--guard",
@@ -97,6 +97,7 @@ priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
         } else if a.starts_with("-") {
             words.push(a.clone())
             if a == "--release" { profile = "release" }
+            if a == "--dev" { profile = "dev" }
             if values.contains(a) {
                 i += 1
                 if i == args.len() { return .None }
@@ -118,6 +119,7 @@ priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
         i += 1
     }
     if verb == "" || (verb == "build" && output == "") { return .None }
+    if profile == "" { profile = if verb == "build" { "release" } else { "dev" } }
     let demand = if verb == "check" || verb == "lint" { 2u64 } else { 4u64 }
     .Some(Plan { args: words, output, compiler_build, demand, verb, profile })
 }

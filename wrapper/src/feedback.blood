@@ -43,10 +43,17 @@ priv struct Adaptive {
     priv low: u64 = 0,
 }
 
+// At 100 Hz a single extra tick in half a second adds 0.02 CPU. Allow
+// 0.05 CPU of measurement noise before rounding up to another core.
+priv fn measured_cores(milli: u64) -> u64 {
+    let adjusted = std.sys.telemetry_sub_sat(milli, 50)
+    std.num.max(1u64, adjusted.saturating_add(ONE_CPU - 1) / ONE_CPU)
+}
+
 // Grow immediately. A drop requires four consecutive half-second samples
 // with room for both a one-core reduction and a quarter-core margin.
 priv fn adjust(state: Adaptive, used_milli: u64) -> Adaptive {
-    let needed = used_milli.saturating_add(ONE_CPU - 1) / ONE_CPU
+    let needed = measured_cores(used_milli)
     if needed > state.cores { return Adaptive { cores: needed } }
     if state.cores <= 1 || used_milli.saturating_add(250) > (state.cores - 1) * ONE_CPU {
         return Adaptive { cores: state.cores }
