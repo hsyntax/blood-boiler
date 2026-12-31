@@ -6,7 +6,7 @@ Run [`cargo`](wrapper/README.md#rust-and-cargo) and `blood` as usual. Boiler tra
 
 After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
-![The Blood and Cargo shims request a worker from Lambda, sync files and results over Tailscale SSH, and bypass AWS for local commands.](docs/architecture.png)
+![In auto mode, Boiler asks Lambda for a ready EC2 worker. If none is ready, it builds on the local machine or VM when the estimate fits, at least two CPUs are free and memory pressure is low. Otherwise it requests a worker. Remote builds exchange changes and results over Tailscale SSH.](docs/architecture.png)
 
 ## Requirements
 
@@ -44,6 +44,14 @@ cargo run --bin server -- --port 8080
 In `auto`, the client can fall back locally before submission. [Remote `cargo clean`](wrapper/README.md#cargo-outputs-and-cleanup) requires a ready worker and never falls back to local deletion. The shim never replays submitted jobs locally.
 
 Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally.
+
+### How Boiler learns CPU demand
+
+Boiler keeps separate estimates for each workspace path, command and build profile. For example, `cargo check` starts at **2 CPUs**. After five qualifying local builds, Boiler uses the [90th percentile of recent CPU peaks](wrapper/README.md#local-cpu-reservations). In this example, 2.8 CPUs rounds up to **3 CPUs**.
+
+![Example for cargo check in one workspace. Five builds peak at 1.6, 2.4, 1.9, 2.8 and 2.2 CPUs. The 90th percentile is 2.8, so the next estimate is 3 CPUs.](docs/cpu-learning.png)
+
+Concurrent builds share the local CPU budget across worktrees. Each worktree learns its own estimates.
 
 ## Costs
 
