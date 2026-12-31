@@ -59,7 +59,7 @@ priv fn valid_host(host: str) -> bool {
 priv fn parse_event(raw: str) -> Option<Event> {
     let root = std.json.Cursor.new(raw)
     let action = (root.field("action") ?? return .None).as_str() ?? return .None
-    if action == "acquire" || action == "tick" { return .Some(Event { action }) }
+    if action == "acquire" || action == "reuse" || action == "tick" { return .Some(Event { action }) }
     let instance = (root.field("instance") ?? return .None).as_str() ?? return .None
     if instance.is_empty() { return .None }
     if action == "drained" { return .Some(Event { action, instance }) }
@@ -135,5 +135,7 @@ priv fn advance(mut lease: Lease, event: Event, now: u64, token: str, cfg: Confi
         lease.draining = now
         return .Drain
     }
+    // Only a successful reuse should reset the worker's idle timer.
+    if event.action == "reuse" { lease.activity = now }
     .Serve
 }

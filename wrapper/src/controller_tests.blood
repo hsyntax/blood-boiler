@@ -10,7 +10,7 @@ test "controller uses synchronous non-replayed Invoke and waits for worker lifec
         aws.mock.text(200, r#"{"state":"starting","host":""}"#),
         aws.mock.text(200, READY),
     ]), lambda.Live() } {
-        assert poll_controller("my-controller")? == "loopback"
+        assert poll_controller("my-controller")? == .Some("loopback")
         assert std.sys.Clock.Test.reading() == 12_000_000_000
         assert std.sys.Stdio.Capture.stderr_text()?.split("Starting worker").len() == 2
         let calls = aws.mock.Recorder.requests()
@@ -30,7 +30,7 @@ test "controller retries only explicit throttling with the existing jitter" {
         aws.mock.text(429, r#"{"code":"ThrottlingException"}"#),
         aws.mock.text(200, READY),
     ]), lambda.Live() } {
-        assert poll_controller("test")? == "loopback"
+        assert poll_controller("test")? == .Some("loopback")
         let waited = std.sys.Clock.Test.reading()
         assert waited >= 2_000_000_000 && waited < 5_000_000_000
         assert aws.mock.Recorder.remaining() == 0
@@ -78,5 +78,38 @@ test "controller override selects the environment region and configures a one mi
         let cfg = controller_config(Controller { controller: "file", aws_region: "eu-west-1" })?
         assert cfg.r#region == "eu-west-1" && cfg.timeout_ms == 60_000
         assert (try controller_config(Controller { controller: "other", aws_region: "" })) is .Err
+    }
+}
+
+test "reuse picks a ready worker without authorizing a launch or waiting for startup" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, aws.mock.Backend([
+        aws.mock.text(200, READY),
+        aws.mock.text(200, r#"{"state":"unavailable","host":""}"#),
+        aws.mock.text(200, r#"{"state":"starting","host":""}"#),
+        aws.mock.text(429, r#"{"__type":"TooManyRequestsException"}"#),
+        aws.mock.text(200, READY),
+    ]), lambda.Live() } {
+        assert poll_controller("test", true)? == .Some("loopback")
+        assert poll_controller("test", true)? is .None
+        assert (try poll_controller("test", true)) is .Err
+        assert std.sys.Clock.Test.reading() == 0
+        assert poll_controller("test", true)? == .Some("loopback")
+        assert aws.mock.Recorder.remaining() == 0
+        assert std.sys.Clock.Test.reading() == 100_000_000
+        for req in aws.mock.Recorder.requests() {
+            assert req.body == std.bytes.of_str(r#"{"action":"reuse"}"#)
+        }
+    }
+}
+
+test "reuse throttling is bounded and never escalates to acquire" {
+    let throttle = aws.mock.text(429, r#"{"code":"ThrottlingException"}"#)
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, aws.mock.Backend(Vec.filled(25, throttle)), lambda.Live() } {
+        assert (try poll_controller("test", true)) is .Err
+        let waited = std.sys.Clock.Test.reading()
+        assert waited >= 2_000_000_000 && waited < 2_350_000_000
+        for req in aws.mock.Recorder.requests() {
+            assert req.body == std.bytes.of_str(r#"{"action":"reuse"}"#)
+        }
     }
 }

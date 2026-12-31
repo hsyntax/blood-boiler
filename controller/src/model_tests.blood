@@ -26,7 +26,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
     }
 
     fn actions(_m: Self, _s: Snapshot, mut out: Vec<str>) {
-        for action in ["time", "acquire", "lost launch", "tick", "busy", "idle", "drained", "stale heartbeat", "stale drain"] {
+        for action in ["time", "acquire", "reuse", "lost launch", "tick", "busy", "idle", "drained", "stale heartbeat", "stale drain"] {
             out.push(action.clone())
         }
     }
@@ -48,6 +48,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
             "stale drain" => Event { action: "drained", instance: "i-old" },
             "drained" => Event { action: "drained", instance: "i-123" },
             "tick" => Event { action: "tick" },
+            "reuse" => Event { action: "reuse" },
             _ => Event { action: "acquire" },
         }
         let token = lease.token.clone()
@@ -57,6 +58,10 @@ impl verify.Model<Snapshot, str> for LeaseModel {
         let cfg = config()
         cfg.idle = m.idle
         let decision = advance(mut lease, event, s.now, request, cfg)
+        if action == "reuse" && !(decision is .Serve) {
+            if decision is .Launch { return violation(s, "reuse tried to launch") }
+            return .None
+        }
         if stale && (!(decision is .Reject) || std.json.encode(lease) != s.saved) {
             return violation(s, "old worker changed the lease")
         }

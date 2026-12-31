@@ -1,0 +1,119 @@
+namespace wrapper;
+
+// One monitored build and two independent two-core checks on eight CPUs.
+// Admission is atomic here. The separate gate model checks that assumption.
+@derive(Copy, Eq, Hash)
+priv struct FeedbackState {
+    priv claim: Adaptive = Adaptive { cores: 4 },
+    priv used_milli: u64 = 0,
+    priv stale: bool = true,
+    priv others: u64 = 0,
+    priv cooldown: u64 = 0,
+    priv ticks_left: u64 = 0,
+    priv fault: bool = false,
+}
+
+@derive(Copy)
+priv struct FeedbackModel {
+    priv forget_pressure: bool = false,
+    priv count_twice: bool = false,
+    priv forget_pending: bool = false,
+    priv round_noise_up: bool = false,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FeedbackEvent { Sample(u64), Expire, Pressure, Recover, Request(u64), Finish }
+
+impl verify.Named<FeedbackEvent> for FeedbackModel {
+    fn action_name(_m: Self, action: FeedbackEvent) -> str { std.text.show(action) }
+}
+
+impl verify.Model<FeedbackState, FeedbackEvent> for FeedbackModel {
+    fn init(_m: Self, mut out: Vec<FeedbackState>) { out.push(FeedbackState {}) }
+
+    fn actions(_m: Self, s: FeedbackState, mut out: Vec<FeedbackEvent>) {
+        for milli in [0u64, 1000, 4000, 4013, 4100, 6000] { out.push(.Sample(milli)) }
+        if !s.stale { out.push(.Expire) }
+        out.push(.Pressure)
+        if s.ticks_left > 0 { out.push(.Recover) }
+        if s.others < 2 {
+            out.push(.Request(0))
+            out.push(.Request(2))
+        }
+        if s.others > 0 { out.push(.Finish) }
+    }
+
+    fn step(m: Self, s: FeedbackState, action: FeedbackEvent) -> Option<FeedbackState> {
+        let n = s
+        match action {
+            .Sample(milli) => {
+                n.used_milli = milli
+                n.stale = false
+                n.claim = adjust(s.claim, milli)
+                if m.round_noise_up && milli > s.claim.cores * ONE_CPU {
+                    n.claim.cores = (milli + ONE_CPU - 1) / ONE_CPU
+                }
+                if milli > n.claim.cores * ONE_CPU + 50 || n.claim.cores == 0 ||
+                    (n.claim.cores > s.claim.cores && milli <= (n.claim.cores - 1) * ONE_CPU + 50) ||
+                    (n.claim.cores < s.claim.cores && (s.claim.low < 3 || s.claim.cores != n.claim.cores + 1)) {
+                    n.fault = true
+                }
+            },
+            .Expire => { n.stale = true; n.claim = Adaptive { cores: 4 } },
+            .Pressure => {
+                n.cooldown = pressure_deadline(s.cooldown, 0, true)
+                n.ticks_left = 2
+            },
+            .Recover => {
+                let elapsed = COOLDOWN_NS / 2
+                let deadline = pressure_deadline(s.cooldown, elapsed, false)
+                n.cooldown = if m.forget_pressure { 0u64 } else { std.sys.telemetry_sub_sat(deadline, elapsed) }
+                n.ticks_left -= 1
+            },
+            .Request(external) => {
+                let budget = Budget {}
+                let usage = Usage { stamp: 0, scope: 1, cores: s.claim.cores, milli: s.used_milli }
+                let now = if s.stale { FRESH_NS + 1 } else { 1u64 }
+                account_usage(mut budget, Reservation { demand: 4 }, .Some(usage), 1, now)
+                if m.count_twice { budget.observed_milli = 0 }
+                if !m.forget_pending { account(mut budget, Reservation { demand: 2 * s.others }) }
+                let cpu = Capacity { total: 8, idle_milli: (8 - external) * ONE_CPU - s.used_milli, scope: 1 }
+                let local = admit(budget, .Some(cpu), 2, s.cooldown > 0).is_some()
+                // Stale measurements keep the initial reservation without
+                // any overlap credit. Fresh usage can exceed the claim.
+                let charged = if s.stale { 4000 + s.used_milli } else { std.num.max(s.used_milli, s.claim.cores * ONE_CPU) }
+                let fits = (external + 2 * s.others + 2) * ONE_CPU + charged <= 8000
+                if local != (s.ticks_left == 0 && fits) { n.fault = true }
+                if local { n.others += 1 }
+            },
+            .Finish => n.others -= 1,
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: FeedbackState, mut broken: Vec<verify.FailureId>) {
+        if s.fault { broken.push(verify.FailureId.invariant("feedback", .Custom("incorrect admission or adjustment"))) }
+    }
+}
+
+test "changing reservations and pressure preserve admission decisions across concurrent requests" {
+    let spec = verify.spec<FeedbackModel, FeedbackState, FeedbackEvent>(FeedbackModel {})
+    let graph = spec.explore(.{ name: "adaptive CPU admission", deadlock: false })
+    let spike = false
+    let recovered = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) {
+            if s.others == 2 && s.claim.cores == 6 && s.ticks_left == 1 { spike = true }
+            if s.others == 2 && s.claim.cores == 1 && s.ticks_left == 0 { recovered = true }
+        }
+    }
+    assert spike && recovered
+    for mutation in [FeedbackModel { forget_pressure: true }, FeedbackModel { count_twice: true },
+                      FeedbackModel { forget_pending: true }, FeedbackModel { round_noise_up: true }] {
+        let bad = verify.spec<FeedbackModel, FeedbackState, FeedbackEvent>(mutation)
+        verify.assert_all_break([
+            verify.breaks("faulty scheduler", bad.try_explore(.{ name: "broken feedback", deadlock: false }).verdict,
+                op: .Some("feedback"), kind: .Some(.Custom("incorrect admission or adjustment"))),
+        ])
+    }
+}

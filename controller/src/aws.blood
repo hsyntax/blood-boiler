@@ -113,11 +113,14 @@ priv fn handle(cfg: Config, event: Event, now: u64, token: str) -> Reply needs {
         }
     }
     if event.action == "tick" { reconcile(cfg, lease, now, 180)? }
-    if lease.attempting && !lease.token.is_empty() && lease.instance.is_empty() {
+    if event.action != "reuse" && lease.attempting && !lease.token.is_empty() && lease.instance.is_empty() {
         lease.instance = recover(lease.token)?
         if !lease.instance.is_empty() { lease.attempting = false }
     }
     let decision = advance(mut lease, event, now, token, cfg)
+    // A client with local capacity may claim a ready worker, but must
+    // leave every other generation untouched, including failed launches.
+    if event.action == "reuse" && !(decision is .Serve) { return Reply { state: "unavailable" } }
     if decision is .Reject { return Reply { state: "error" } }
     if decision is .Absent { return Reply { state: "terminated" } }
     if decision is .Terminate {

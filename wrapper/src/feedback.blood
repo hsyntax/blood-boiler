@@ -1,0 +1,82 @@
+namespace wrapper;
+
+// Linux "some avg10" is the percentage of time at least one task stalled
+// on memory. Ten percent means roughly a second of stalls in ten seconds.
+priv const MEMORY_HIGH_BP: u32 = 1000
+priv const COOLDOWN_NS: u64 = 20_000_000_000
+priv const MONITOR_NS: u64 = 500_000_000
+priv const FRESH_NS: u64 = 3 * MONITOR_NS
+
+priv fn memory_high() -> bool needs { std.sys.Fs } {
+    let host = std.sys.Fs.read_text("/proc/pressure/memory") ?? ""
+    if std.sys.parse_psi_some_avg10_bp(host) >= MEMORY_HIGH_BP { return true }
+    for dir in cgroup_dirs() {
+        let psi = std.sys.Fs.read_text("/sys/fs/cgroup$dir/memory.pressure") ?? ""
+        if std.sys.parse_psi_some_avg10_bp(psi) >= MEMORY_HIGH_BP { return true }
+    }
+    false
+}
+
+priv fn pressure_deadline(previous: u64, now: u64, high: bool) -> u64 {
+    let until = now.saturating_add(COOLDOWN_NS)
+    if high { return until }
+    if previous > now && previous <= until { previous } else { 0 }
+}
+
+priv fn read_small(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) ?? return ""
+    data.to_str() ?? ""
+}
+
+// Call under the admission lock so every client sees the same cooldown.
+priv fn cooling_down(dir: str, now: u64, high: bool) -> bool needs { std.sys.Fs } {
+    let path = "$dir/memory-until"
+    let previous = std.num.parse_u64(read_small(path)) ?? 0u64
+    let until = pressure_deadline(previous, now, high)
+    if high { std.sys.Fs.write_atomic(path, std.bytes.of_str("$until")) ?? () }
+    until > now
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Adaptive {
+    priv cores: u64,
+    priv low: u64 = 0,
+}
+
+// At 100 Hz a single extra tick in half a second adds 0.02 CPU. Allow
+// 0.05 CPU of measurement noise before rounding up to another core.
+priv fn measured_cores(milli: u64) -> u64 {
+    let adjusted = std.sys.telemetry_sub_sat(milli, 50)
+    std.num.max(1u64, adjusted.saturating_add(ONE_CPU - 1) / ONE_CPU)
+}
+
+// Grow immediately. A drop requires four consecutive half-second samples
+// with room for both a one-core reduction and a quarter-core margin.
+priv fn adjust(state: Adaptive, used_milli: u64) -> Adaptive {
+    let needed = measured_cores(used_milli)
+    if needed > state.cores { return Adaptive { cores: needed } }
+    if state.cores <= 1 || used_milli.saturating_add(250) > (state.cores - 1) * ONE_CPU {
+        return Adaptive { cores: state.cores }
+    }
+    if state.low == 3 { return Adaptive { cores: state.cores - 1 } }
+    Adaptive { cores: state.cores, low: state.low + 1 }
+}
+
+@derive(Copy, std.Json)
+priv struct Usage {
+    priv stamp: u64,
+    priv scope: u64,
+    priv cores: u64,
+    priv milli: u64,
+}
+
+priv fn account_usage(mut budget: Budget, initial: Reservation, sample: Option<Usage>, scope: u64, now: u64) {
+    if sample is .Some(s) && s.cores > 0 && s.cores <= 1_000_000 &&
+        s.stamp <= now && now - s.stamp <= FRESH_NS {
+        // Another affinity mask or quota may not see this job's CPU time.
+        let credit = if s.scope == scope { s.milli } else { 0u64 }
+        account(mut budget, Reservation { demand: s.cores }, credit)
+    } else {
+        account(mut budget, initial)
+    }
+}

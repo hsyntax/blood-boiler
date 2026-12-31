@@ -125,6 +125,35 @@ test "one acquire advances immediately to a zone with capacity" {
     }
 }
 
+test "reuse only claims a ready worker and refreshes its idle timer" {
+    provide { std.sys.MemFs, MockAws } {
+        let cfg = config()
+        let reuse = parse_event(r#"{"action":"reuse"}"#) ?? fail Problem { message: "invalid reuse event" }
+        assert handle(cfg, reuse, 1, "first")?.state == "unavailable"
+        assert !std.sys.Fs.exists("/item")? && !std.sys.Fs.exists("/instance")?
+        let acquire = Event { action: "acquire" }
+        std.sys.write_text("/quota", "")?
+        assert handle(cfg, acquire, 10, "request-1")?.state == "starting"
+        std.sys.Fs.remove("/quota")?
+        assert handle(cfg, reuse, 11, "retry")?.state == "unavailable"
+        assert !std.sys.Fs.exists("/instance")?
+        assert handle(cfg, acquire, 12, "retry")?.state == "starting"
+        let starting = read_state(cfg)?
+        assert handle(cfg, reuse, 13, "booting")?.state == "unavailable"
+        assert read_state(cfg)? == starting
+        assert handle(cfg, pulse(false), 20, "beat")?.state == "ready"
+        assert handle(cfg, reuse, 30, "claim")?.host == "100.100.0.1"
+        let ready = read_state(cfg)?
+        assert handle(cfg, reuse, 110, "stale")?.state == "unavailable"
+        assert read_state(cfg)? == ready
+        assert handle(cfg, pulse(false), 920, "beat")?.state == "ready"
+        assert handle(cfg, pulse(false), 930, "idle")?.state == "draining"
+        assert handle(cfg, reuse, 931, "draining")?.state == "unavailable"
+        assert handle(cfg, reuse, 20000, "expired")?.state == "unavailable"
+        assert !std.sys.Fs.exists("/terminated")?
+    }
+}
+
 test "persisted worker launch, ready state, idle drain and cleanup" {
     provide { std.sys.MemFs, MockAws } {
         let acquire = Event { action: "acquire" }

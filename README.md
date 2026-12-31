@@ -6,7 +6,7 @@ Run [`cargo`](wrapper/README.md#rust-and-cargo) and `blood` as usual. Boiler tra
 
 After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
-![The Blood and Cargo shims request a worker from Lambda, sync files and results over Tailscale SSH, and bypass AWS for local commands.](docs/architecture.png)
+![In auto mode, Boiler asks Lambda for a ready EC2 worker. If none is ready, it builds on the local machine or VM when the estimate fits, at least two CPUs are free and memory pressure is low. Otherwise it requests a worker. Remote builds exchange changes and results over Tailscale SSH.](docs/architecture.png)
 
 ## Requirements
 
@@ -22,7 +22,7 @@ After **10 idle minutes** (default), the worker saves Blood caches and crates.io
 
 1. [Package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md) once.
 2. On each client, [review uploads](wrapper/README.md#input-boundary) before [installing the shim](wrapper/README.md#install-or-update). The shim syncs uncommitted edits and non-ignored untracked files.
-3. The first remote command starts the worker. Check stderr for `Worker ready` or `Local execution`.
+3. Run a supported command and check stderr for `Worker ready` or `Local execution`. Use `BOILER_REMOTE=always blood check` to verify a new deployment.
 
 ```sh
 blood test
@@ -37,11 +37,21 @@ cargo run --bin server -- --port 8080
 
 | `BOILER_REMOTE` | [Supported commands](wrapper/README.md#operation) |
 | --- | --- |
-| `auto` (default) | Prefer the worker. Fall back locally only before submission, never for remote `cargo clean`. |
+| `auto` (default) | Reuse a ready worker. Otherwise run locally if the [estimated CPU demand](wrapper/README.md#local-cpu-reservations) fits and at least two logical CPUs are free. Request a worker if CPU is short or memory pressure is high. |
 | `always` | Require a worker or fail. |
 | `never` | Run locally. |
 
-Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally. The shim never replays submitted jobs locally.
+In `auto`, the client can fall back locally before submission. [Remote `cargo clean`](wrapper/README.md#cargo-outputs-and-cleanup) requires a ready worker and never falls back to local deletion. The shim never replays submitted jobs locally.
+
+Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally.
+
+### How Boiler learns CPU demand
+
+Boiler keeps separate estimates for each workspace path, command and build profile. For example, `cargo check` starts at **2 CPUs**. After five qualifying local builds, Boiler uses the [90th percentile of recent CPU peaks](wrapper/README.md#local-cpu-reservations). In this example, 2.8 CPUs rounds up to **3 CPUs**.
+
+![Example for cargo check in one workspace. Five builds peak at 1.6, 2.4, 1.9, 2.8 and 2.2 CPUs. The 90th percentile is 2.8, so the next estimate is 3 CPUs.](docs/cpu-learning.png)
+
+Concurrent builds share the local CPU budget across worktrees. Each worktree learns its own estimates.
 
 ## Costs
 

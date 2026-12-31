@@ -25,7 +25,7 @@ mkdir -p dist &&
 install -Dm755 dist/blood "$HOME/.local/blood-boiler/bin/blood"
 ```
 
-**Updates stop here.** Keep the worker and client on matching versions.
+**Updates stop here.** Deploy the controller with support for `reuse` before updating clients. Keep the worker and client on matching versions.
 
 ## Enable for shells, scripts and agents
 
@@ -62,11 +62,13 @@ The shims use [blood-aws v0.4.0](https://github.com/hsyntax/blood-aws/blob/v0.4.
 
 Blood and Cargo use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
 
+For supported commands, `auto` prefers a ready worker, even when the client is idle. An explicit `BLOOD_BOILER_HOST` always gets the first attempt. With a controller, the client asks Lambda to reuse a ready worker without launching one. If none is ready, Boiler checks [local capacity](#local-cpu-reservations). Only a shortage authorizes a request to launch or wait for a worker. See the [exception for remote cleanup](#cargo-outputs-and-cleanup).
+
 | Example | What happens |
 | --- | --- |
-| `blood test` | Prefer the worker. Local fallback is possible before submission. |
+| `blood test` | Reuse a ready worker or check local CPU and memory pressure. |
 | `blood build --dev myapp.main -o /tmp/myapp` | Download the executable after a successful remote build. |
-| `blood run myapp.main -- arg` | On Linux x86-64, build remotely and run locally with your environment and arguments. |
+| `BOILER_REMOTE=always blood run myapp.main -- arg` | On Linux x86-64, build remotely and run locally with your environment and arguments. |
 | `BOILER_REMOTE=always blood check` | Fail if the worker is unavailable. |
 | `BOILER_REMOTE=never blood test` | Run locally, useful for tests that need local services, credentials or ignored fixtures. |
 
@@ -82,6 +84,32 @@ for dependencies that require local access.
 
 `BLOOD_OFFLINE=1` on the client or worker makes the worker use `pkg fetch --offline`.
 This requires a warm package cache. The client still contacts the worker.
+
+### Local CPU reservations
+
+When no worker is ready, a local build needs **at least two available logical CPUs** and enough room for its estimated demand. The defaults are starting estimates. They do not change local compiler settings or enforce CPU limits.
+
+| Command | Estimated CPUs |
+| --- | ---: |
+| Blood `check` or `lint`, Cargo `check` or `clippy` | 2 |
+| Cargo release `build` or `run` | 6 |
+| Other supported builds, tests, runs, benchmarks and profiles | 4 |
+
+An explicit Cargo `-j` or `--jobs` replaces the estimate, followed by `CARGO_BUILD_JOBS` if the flag is absent. Blood uses `BLOOD_JOBS` when set. A one-job command reserves one CPU but still needs two available to start locally.
+
+The client samples Linux CPU counters for at least 100 ms, accounting for CPU affinity and visible cgroup v2 quotas. Two half-idle CPUs count as one. Blood and Cargo clients sharing `$HOME/.cache/blood-boiler/admission` check and reserve capacity under the same lock across worktrees. Each build holds a separate lock until it finishes. If the wrapper dies, the compiler can keep the lock until it exits. The next admission reclaims unlocked records.
+
+For example, if six CPUs are free and a build reserves four, a simultaneous check can reserve two. A second four-CPU build requests a worker. If the first build is already using its four CPUs, the check can still use the two idle CPUs. Every half second the wrapper samples CPU time across the compiler process tree. It subtracts only the unused part of each reservation from idle capacity. Fresh usage counts toward this overlap only for matching CPU affinity and cgroup quota settings. If readings are missing or older than 1.5 seconds, the client charges the initial estimate in full.
+
+Reservations grow immediately when usage exceeds the current claim by more than 0.05 CPU. Both active claims and learned estimates allow this margin before rounding up to avoid treating clock noise as an extra CPU. They drop by one CPU after four consecutive samples at least 1.25 CPUs below the current reservation, down to a minimum of one. A spike can still saturate the machine after placement. Boiler leaves running jobs in place.
+
+When Linux reports memory stalls for at least 10% of the time on its ten-second average (PSI `some avg10`), the client requests a worker even with idle CPUs. The client checks the host and visible cgroup v2 ancestors. Each high reading starts or renews a shared 20-second cooldown. A missing pressure file alone does not trigger a launch.
+
+For commands without explicit job settings, Boiler learns from successful local admissions with at least two usable CPU samples and a nonzero peak. After five such runs it uses the 90th percentile of the last 20 peaks, weighting the newest five twice. The learned estimate stays within 1–7 CPUs and cannot exceed the usable CPU count on a machine eligible for local builds. Each history file in `$HOME/.cache/blood-boiler/history` contains only CPU peaks. Its name hashes the workspace, tool, command and profile. Cargo also separates Rust compiler versions and checks for an existing target profile directory as a cache hint. Blood uses one history per profile regardless of cache state. `run`, cleanup and preflight fallbacks do not train the predictor. Removing the history directory resets predictions.
+
+For a local `cargo run` or `blood run` in `auto`, Boiler invokes the original command so the compiler controls how it launches the program. The reservation spans both compilation and program execution. The program can inherit the lock descriptor, and even an idle server holds at least one CPU in the budget until the command exits. Use `BOILER_REMOTE=never` to bypass reservations for a long-running local server.
+
+If CPU capacity is unknown and memory pressure is clear, the command stays local. Inaccessible reservation storage also keeps the command local. Pre-submission fallback also favors completing the command and can exceed the budget. Boiler records fallback demand when possible. Explicit `never` and local-only commands bypass reservations.
 
 ### Per-run CPU and job limits
 
@@ -136,6 +164,8 @@ cargo --version
 
 To update, repeat the install command. To uninstall, remove the symlink you created and its target. See [Uninstall](#uninstall) for shared configuration cleanup.
 
+The examples below describe remote execution unless marked local. Use `BOILER_REMOTE=always` to require a worker.
+
 | Command | Behavior |
 | --- | --- |
 | `BOILER_REMOTE=always cargo check --workspace --locked` | Verify the deployment with a locked workspace. |
@@ -161,7 +191,7 @@ After a successful `build`, Boiler downloads only the top-level executables Carg
 
 With `--target-dir` or `CARGO_TARGET_DIR`, `cargo clean` runs locally. Boiler adds `CACHEDIR.TAG` to new target directories. If the target already exists without a tag, Boiler tags only newly created profile directories so later builds can skip them during source sync. Use a dedicated output directory and add it to `.gitignore`, especially if you reuse a pre-existing directory without a cache tag.
 
-With a remote configured and no target override, `cargo clean` clears that workspace's remote target directory. Use `-p NAME`, `--release` or `--profile NAME` to narrow the cleanup. A failed remote clean never triggers local cleanup. Shared caches and downloaded client binaries remain in place. Use `BOILER_REMOTE=never cargo clean` to remove local artifacts.
+With a remote configured and no target override, `cargo clean` clears that workspace's remote target directory. In `auto`, it fails if no worker is ready. It never starts a worker just to clean or falls back to deleting local artifacts. Use `-p NAME`, `--release` or `--profile NAME` to narrow the cleanup. Shared caches and downloaded client binaries remain in place. Use `BOILER_REMOTE=never cargo clean` to remove local artifacts.
 
 Use a relative `--manifest-path` within the workspace. The client forwards only validated values of `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (1–7), `CARGO_INCREMENTAL` and `BOILER_CACHE_STATS` (0 or 1), `RUST_BACKTRACE` (0, 1 or full) and `CARGO_TERM_COLOR` (auto, always or never).
 

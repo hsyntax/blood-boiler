@@ -1,0 +1,111 @@
+namespace wrapper;
+
+priv extern service LinuxClock {
+    priv fn getauxval(kind: u64) -> u64 = "getauxval";
+}
+
+// /proc/<pid>/stat field 2 is parenthesized and may itself contain ')'
+// or spaces. Fields 14-17 count this process plus already waited children.
+priv fn process_ticks(stat: str, parent: u64) -> Option<u64> {
+    let pair = std.text.rsplit_once(stat, ") ") ?? return .None
+    let fields = std.text.split_whitespace(pair.after)
+    if fields.len() < 15 { return .None }
+    if parent != 0 && (std.num.parse_u64(fields[1]) ?? return .None) != parent { return .None }
+    let ticks = 0u64
+    for i in 11..15 {
+        let value = std.num.parse_u64(fields[i]) ?? return .None
+        if value > std.u64.MAX - ticks { return .None }
+        ticks += value
+    }
+    .Some(ticks)
+}
+
+@derive(Copy)
+priv struct ProcessId { priv pid: u64, priv parent: u64 }
+
+// The unreaped compiler pins the root PID. Walk children of every thread,
+// but charge each process only once. Skip partial readings on exit races.
+priv fn tree_ticks(root: u64) -> Option<u64> needs { std.sys.Fs } {
+    let todo: Vec<ProcessId> = [ProcessId { pid: root, parent: 0 }]
+    let seen = Set.new<u64>()
+    let total = 0u64
+    while !todo.is_empty() {
+        let node = todo.pop() ?? return .None
+        if !seen.insert(node.pid) || seen.len() > 4096 { return .None }
+        let dir = "/proc/${node.pid}"
+        let stat = std.sys.Fs.read_text("$dir/stat") ?? return .None
+        let ticks = process_ticks(stat, node.parent) ?? return .None
+        if ticks > std.u64.MAX - total { return .None }
+        total += ticks
+        let threads = std.sys.Fs.list("$dir/task") ?? return .None
+        for t in threads {
+            let children = std.sys.Fs.read_text("$dir/task/${t.name}/children") ?? return .None
+            for word in std.text.split_whitespace(children) {
+                let pid = std.num.parse_u64(word) ?? return .None
+                todo.push(ProcessId { pid, parent: node.pid })
+            }
+        }
+    }
+    .Some(total)
+}
+
+priv fn cpu_rate(previous: u64, ticks: u64, elapsed_ns: u64, hz: u64) -> Option<u64> {
+    if ticks < previous || hz == 0 || elapsed_ns == 0 || elapsed_ns > FRESH_NS { return .None }
+    let rate = std.sys.telemetry_mul_div(ticks - previous, 1_000_000_000 * ONE_CPU, elapsed_ns.saturating_mul(hz))
+    if rate > 1_000_000 * ONE_CPU { return .None }
+    .Some(rate)
+}
+
+@derive(Copy)
+priv struct Peaks { priv samples: u64 = 0, priv milli: u64 = 0 }
+
+@derive(Copy)
+priv struct Baseline { priv ticks: Option<u64> = .None, priv at: u64 = 0 }
+
+// A child can disappear during the walk. Bridge a missed reading with
+// the last complete snapshot, but re-anchor after a long gap or reset.
+priv fn sample_rate(mut base: Baseline, current: Option<u64>, now: u64, hz: u64) -> Option<u64> {
+    let .Some(ticks) = current else { return .None }
+    let previous = base
+    base = Baseline { ticks: current, at: now }
+    let .Some(start) = previous.ticks else { return .None }
+    cpu_rate(start, ticks, now - previous.at, hz)
+}
+
+priv fn observe(mut child: std.sys.IoChild, path: str, demand: u64, scope: u64, hz: u64) -> Peaks
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let pid = child.pid().to_u64()
+    let state = Adaptive { cores: demand }
+    let peak = Peaks {}
+    let first = tree_ticks(pid)
+    let baseline = Baseline { ticks: first, at: std.sys.Clock.now() }
+    while child.wait_within(MONITOR_NS)? is .None {
+        let current = tree_ticks(pid)
+        let now = std.sys.Clock.now()
+        if sample_rate(mut baseline, current, now, hz) is .Some(milli) {
+            state = adjust(state, milli)
+            peak.samples += 1
+            peak.milli = std.num.max(peak.milli, milli)
+            let usage = Usage { stamp: now, scope, cores: state.cores, milli }
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(usage))) ?? ()
+        } else {
+            state = Adaptive { cores: std.num.max(state.cores, demand) }
+        }
+    }
+    peak
+}
+
+priv fn monitored_local(cargo: bool, args: Vec<str>, path: str, demand: u64, scope: u64, mut peak: Peaks) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, LinuxClock } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.command(if cargo { real_cargo()? } else { compiler()? })
+    cmd.args = args.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    // AT_CLKTCK on the supported Linux x86-64 client.
+    peak = observe(mut child, path, demand, scope, LinuxClock.getauxval(17)) catch {
+        e => { std.sys.IoChild.abort(move child); fail e },
+    }
+    status(std.sys.IoChild.close(move child)?.status)
+}
