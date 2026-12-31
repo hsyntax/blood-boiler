@@ -305,6 +305,8 @@ Exclusions cannot catch every secret.
 | Back to your machine | Requested executables and selected Cargo debug files after successful builds |
 
 A tracked file matching the [exclusion patterns](src/transport.blood) or a symlink with a non-UTF-8 name blocks remote execution.
+Each remote job shares one Tailscale SSH connection across worker commands and rsync. The client closes it after release or cancellation. If the private temporary directory cannot hold a safe OpenSSH socket path, the job uses separate connections. The build request travels on stdin with the run command. Translated Cargo settings still use a separate transfer.
+
 Avoid editing during sync. Rsync compares checksums, sends changes and removes stale files from the worker.
 
 ## Uninstall

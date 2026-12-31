@@ -62,6 +62,17 @@ test "transport only accepts shell safe paths and hostnames" {
     assert !safe_path("/tmp/../root") && !safe_path("/x;id") && !safe_path(".")
 }
 
+test "ssh sharing stays within a private job and skips unsuitable socket paths" {
+    let socket = control_path("/tmp/first")
+    assert socket == "/tmp/first/ssh" && socket != control_path("/tmp/second")
+    assert rsync_shell(socket).contains("-oControlPath=$socket")
+    for path in ["relative", "/tmp/path with spaces", "/tmp/%h", "/tmp/$$HOME", "/tmp/dir'quote",
+                 "/tmp/abcdefghijklmnopqrstuvwxyz0123456789/abcdefghijklmnopqrstuvwxyz0123456789/0123456789"] {
+        assert control_path(path).is_empty()
+        assert !rsync_shell(control_path(path)).contains("-oControl")
+    }
+}
+
 test "direct sync mirrors Git inputs and removes deleted and newly ignored files" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("wrapper-snapshot")?

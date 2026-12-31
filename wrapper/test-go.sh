@@ -160,9 +160,34 @@ import "testing"
 func TestRaceEnabled(t *testing.T) {}
 GO
 touch .env
+# Trace one warm job and model the OpenSSH socket. All worker actions and
+# the single source transfer must share it until release, even on cancellation.
+mkdir "$sandbox/trace"
+cat > "$sandbox/trace/tailscale" <<'SH'
+#!/bin/sh
+set -eu
+socket=${3#-oControlPath=}
+case "$socket" in /*/ssh) ;; *) exit 125 ;; esac
+touch "$socket"
+printf '%s %s %s\n' "$socket" "$6" "$7" >> "$TRACE"
+exec "$BLOOD_BOILER_ROOT/../bin/tailscale" "$@"
+SH
+cat > "$sandbox/trace/ssh" <<'SH'
+#!/bin/sh
+set -eu
+test "$3" = -S && test "$5" = -O && test "$6" = exit || exit 125
+printf '%s exit\n' "$4" >> "$TRACE"
+SH
+chmod +x "$sandbox/trace/"*
+export TRACE="$sandbox/transport.log"
 go test ./...
 # A fresh reservation must preserve cache hits for tests reading TMPDIR.
-go test ./... > "$sandbox/repeat.log"
+PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test ./... > "$sandbox/repeat.log"
+test "$(cut -d' ' -f1 "$TRACE" | sort -u | wc -l)" -eq 1
+test "$(grep -c ' rsync --server' "$TRACE")" -eq 1
+grep -q ' reserve$' "$TRACE"
+grep -q ' release$' "$TRACE"
+tail -1 "$TRACE" | grep -q ' exit$'
 grep -E '^ok[[:space:]]+example.org/probe[[:space:]]+\(cached\)$' "$sandbox/repeat.log"
 test -z "$(find "$sandbox/server/workspaces" -mindepth 2 -maxdepth 2 -name tmp)"
 BOILER_CPUS=3 go test -p 2 -run TestWorker -count=1 ./...
@@ -283,7 +308,8 @@ func TestCancel(t *testing.T) {
     time.Sleep(60 * time.Second)
 }
 GO
-go test -run TestCancel -count=1 ./... &
+: > "$TRACE"
+PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test -run TestCancel -count=1 ./... &
 client=$!
 for _ in $(seq 1 300); do
     if [ -f "$mirror/started" ]; then break; fi
@@ -295,6 +321,8 @@ code=0
 wait "$client" || code=$?
 test -f "$mirror/started"
 test "$code" -eq 143
+grep -q ' cancel$' "$TRACE"
+tail -1 "$TRACE" | grep -q ' exit$'
 test -z "$(find "$sandbox/server/workspaces" -name lease)"
 test -z "$(find "$sandbox/server/workspaces" -mindepth 2 -maxdepth 2 -name tmp)"
 test -z "$(ls -A "$sandbox/server/jobs")"

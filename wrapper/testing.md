@@ -14,7 +14,7 @@ Before the first loopback test and whenever the root lockfile changes, fetch the
 
 [`./wrapper/test-go.sh`](test-go.sh) requires Linux x86-64, a stable Go 1.22 or newer with CGO enabled, a C compiler, Python 3, jq, flock and taskset. Set `GO_REAL` to the absolute path of the Go executable if a shim comes first on `PATH`.
 
-The test links the installed SDK into a temporary worker and uses modules with no external dependencies. It checks toolchain mismatch before upload, CPU limits, race detection, tests, vet, builds, executable downloads after edits, private settings, workspace boundaries, ignored vendor trees, concurrent clients and cancellation. A local Lambda fixture checks routing under CPU pressure. A mock download tests release checksums, installer locking, publication and a missing C compiler without contacting go.dev.
+The test links the installed SDK into a temporary worker and uses modules with no external dependencies. It checks toolchain mismatch before upload, CPU limits, race detection, tests, vet, builds, executable downloads after edits, private settings, workspace boundaries, ignored vendor trees, concurrent clients and cancellation. A transport trace verifies that one job uses a single SSH socket and one source transfer, and closes the socket after release or cancellation. A local Lambda fixture checks routing under CPU pressure. A mock download tests release checksums, installer locking, publication and a missing C compiler without contacting go.dev.
 
 ## Go cache benchmark
 

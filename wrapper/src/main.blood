@@ -104,7 +104,7 @@ priv fn connect(root: str, tmp: str, remote: Remote, sync: SyncPolicy) -> Sessio
         .Lambda(config) => acquire(config, false)? ?? fail Problem { message: "builder unavailable" },
     }
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
-    let s = Session { host, worker, manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
+    let s = Session { host, worker, socket: control_path(tmp), manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
         source: "$base/workspaces/$work/src", dir: "$base/jobs/$job" }
     s
 }

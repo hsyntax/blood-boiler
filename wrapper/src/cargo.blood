@@ -475,7 +475,7 @@ priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Puls
     let stage = tmp.path()
     for binary in binaries {
         let name = binary.name
-        let files: Vec<str> = ["rsync", "-e", RSH, "-pt", "--", "${s.host}:$remote/$name"]
+        let files: Vec<str> = ["rsync", "-e", rsync_shell(s.socket), "-pt", "--", "${s.host}:$remote/$name"]
         if binary.symbols { files.push("${s.host}:$remote/$name.dwp") }
         files.push("$stage/")
         upload(s, watch, mut pulse, files) catch {

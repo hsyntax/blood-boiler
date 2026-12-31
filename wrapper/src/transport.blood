@@ -15,12 +15,45 @@ priv fn stream(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.I
     status(std.sys.Process.run_status(cmd)?.status)
 }
 
-// rsync's '-l builder' form is unsupported by tailscale ssh. This fixed
-// adapter prepends the user to argv[1]. It never evaluates input as code.
-priv const RSH: str = "sh -c 'exec tailscale ssh \"builder@$$@\"' rsh"
+// The socket lives only in this job's mode-0700 temp directory. Leave room
+// for OpenSSH's temporary bind suffix. Avoid ssh_config expansion of % and $.
+priv fn control_path(tmp: str) -> str {
+    let path = "$tmp/ssh"
+    if safe_path(path) && path.len() <= 88 { path } else { "" }
+}
+
+priv fn ssh_options(socket: str) -> Vec<str> {
+    if socket.is_empty() { return [] }
+    ["-oControlPath=$socket", "-oControlMaster=auto", "-oControlPersist=20s"]
+}
+
+// Tailscale resolves the node and checks the host key. Its ssh subcommand
+// forwards options after the destination to the system OpenSSH client.
+priv fn ssh_command(s: Session) -> Vec<str> {
+    let cmd: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
+    for opt in ssh_options(s.socket) { cmd.push(opt.clone()) }
+    cmd
+}
+
+// rsync passes host and server arguments separately. Only the validated
+// socket path enters this fixed shell program. Never evaluate rsync's argv.
+priv fn rsync_shell(socket: str) -> str {
+    let options = std.text.join(ssh_options(socket), " ")
+    "sh -c 'dst=builder@$$1; shift; exec tailscale ssh \"$$dst\" $options \"$$@\"' rsh"
+}
+
+priv fn close_master(s: Session) needs { std.sys.Process, std.sys.Fs } {
+    if s.socket.is_empty() || !(std.sys.Fs.exists(s.socket) ?? false) { return }
+    let cmd = std.sys.argv_command(["ssh", "-F", "/dev/null", "-S", s.socket.clone(), "-O", "exit", "builder@${s.host}"])
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    // A dead master may already have removed its socket. ControlPersist also
+    // bounds the lifetime if the exit request cannot be delivered.
+    let _ = std.sys.Process.run_status(cmd) ?? return
+}
 
 priv struct Session {
     priv host: str,
+    priv socket: str,
     priv worker: str,
     priv manifest_ns: u64,
     priv requested: u64,
@@ -32,7 +65,9 @@ priv struct Session {
 }
 
 priv fn action_command(s: Session, action: str) -> std.sys.Command {
-    std.sys.argv_command(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()])
+    let cmd = ssh_command(s)
+    for word in [s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()] { cmd.push(word.clone()) }
+    std.sys.argv_command(cmd)
 }
 
 priv fn call(s: Session, action: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
@@ -267,11 +302,11 @@ priv fn prepare_manifest(root: str, tmp: str, sync: SyncPolicy)
 
 /// --files-from alone leaves stale siblings on the receiver. Walk the
 /// allowlisted tree so --delete-excluded also removes newly ignored files.
-priv fn source_command(root: str, tmp: str, destination: str, sync: SyncPolicy) -> Vec<str> {
+priv fn source_command(root: str, tmp: str, destination: str, sync: SyncPolicy, socket: str = "") -> Vec<str> {
     // Cargo compares source mtimes to local build fingerprints. Stamp changes
     // on arrival, even when an edit predates the previous remote build.
     let flags = if sync.preserve_times { "-rltpc" } else { "-rlpc" }
-    let cmd: Vec<str> = ["rsync", "-e", RSH, flags, "--safe-links", "--delete-excluded", "--from0"]
+    let cmd: Vec<str> = ["rsync", "-e", rsync_shell(socket), flags, "--safe-links", "--delete-excluded", "--from0"]
     for pattern in exclusions(sync) { cmd.push("--exclude=$pattern") }
     cmd.push("--include-from=$tmp/include")
     cmd.push("--exclude=*")
@@ -299,6 +334,7 @@ priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
+    defer close_master(s)
     let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer close_watcher(move watch)
     let pulse = Pulse {}
@@ -307,20 +343,31 @@ priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p
     let remote_hash = prepare(s, watch, mut pulse, request.toolchain)?
     verify_toolchain(s, watch, mut pulse, p, remote_hash, remote.seed)?
     notice("Worker ready · ${elapsed(std.sys.Clock.now() - s.requested)}")
-    let files: Vec<str> = ["rsync", "-e", RSH, "--", "$tmp/request.json"]
-    let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
+    let files: Vec<str> = []
+    let command = ssh_command(s)
+    // Only validated worker paths and generated IDs enter the remote shell.
+    // The JSON travels verbatim on stdin, including arbitrary compiler flags.
+    command.push("set -C; cat > ${s.dir}/request.json && exec")
     stage_toolchain(s, watch, mut pulse, tmp, p, remote.seed, mut request, mut files, mut command)?
-    files.push("${s.host}:${s.dir}/")
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     let started = std.sys.Clock.now()
-    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync))?
+    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync, s.socket))?
     let upload_ns = std.sys.Clock.now() - started
     notice(sync_timing(s.manifest_ns, upload_ns, (std.sys.Env.var("BLOOD_BOILER_TIMING") ?? "") == "1"))
-    upload(s, watch, mut pulse, files)?
+    if !files.is_empty() {
+        let extras: Vec<str> = ["rsync", "-e", rsync_shell(s.socket), "--"]
+        for file in files { extras.push(file.clone()) }
+        extras.push("${s.host}:${s.dir}/")
+        upload(s, watch, mut pulse, extras)?
+    }
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
     let binaries = remote.output is .Binaries
+    // Redirect a private file so a stalled or large upload remains under the
+    // same cancellation and lease-renewal monitor as the build.
+    let run: Vec<str> = ["sh", "-c", r#"input="$1"; shift; exec "$@" < "$input""#, "run", "$tmp/request.json"]
+    for arg in command { run.push(arg.clone()) }
     submitted = true
-    let result = supervised(s, watch, mut pulse, std.sys.argv_command(command), binaries || p.program is .Some)?
+    let result = supervised(s, watch, mut pulse, std.sys.argv_command(run), binaries || p.program is .Some)?
     let code = status(result.status)
     if !binaries && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
     if code == 0 && binaries {
@@ -330,7 +377,7 @@ priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p
             let parent = std.path.parent(output) ?? fail Problem { message: "missing output directory" }
             std.sys.Fs.make_dir_all(parent)?
         }
-        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
+        upload(s, watch, mut pulse, ["rsync", "-e", rsync_shell(s.socket), "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
     interrupted(watch)?
     release(s, "release")
