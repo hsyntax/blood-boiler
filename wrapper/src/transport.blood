@@ -194,8 +194,27 @@ priv fn exclusions(cargo: bool) -> Vec<str> {
     patterns
 }
 
+/// A later build may use a different target directory. Recognize cache
+/// tags in Git's NUL-delimited list without decoding unrelated filenames.
+priv fn cargo_caches(root: str, files: Vec<u8>) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let suffix = "/CACHEDIR.TAG\0"
+    let from = 0u64
+    while from < files.len() {
+        let end = std.bytes.find(files.view_of(), from, files.len(), suffix)
+        if end == files.len() { break }
+        from = end + suffix.len()
+        let start = if std.bytes.rfind_byte(files.view_range(0, end), 0) is .Some(i) { i + 1 } else { 0u64 }
+        let dir = std.text.from_utf8_slice(files.view_range(start, end)) ?? continue
+        let tag = std.sys.Fs.read_regular_bounded_nofollow("$root/$dir/CACHEDIR.TAG", 4096) ?? continue
+        if (tag.to_str() ?? "").starts_with(CACHE_TAG) { dirs.push(dir) }
+    }
+    dirs
+}
+
 /// Refuse tracked exclusions before paying to boot a worker.
-priv fn prepare_manifest(root: str, tmp: str, cargo: bool) needs { std.sys.Process, std.sys.Fs }
+priv fn prepare_manifest(root: str, tmp: str, cargo: bool, cargo_target: str = "")
+    needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, Problem }
 {
     let manifest = "$tmp/files"
@@ -206,12 +225,34 @@ priv fn prepare_manifest(root: str, tmp: str, cargo: bool) needs { std.sys.Proce
         }
     }
     let git = std.sys.argv_command(["git", "-C", root.clone(), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])
-    if cargo { git.args.push(":(exclude,glob)**/target/**") }
+    let tracked: Vec<str> = ["git", "-C", root.clone(), "ls-files", "--cached", "-z", "--"]
+    if cargo {
+        git.args.push(":(exclude,glob)**/target/**")
+        // Never interpret a client path as a glob or a pathspec directive.
+        if std.path.is_under_in(.Posix, cargo_target, root) {
+            let relative = std.path.relative(root, cargo_target)
+            git.args.push(":(exclude,literal)$relative")
+            tracked.push(":(literal)$relative")
+        }
+    }
     git.stdout = .File { path: manifest.clone() }
     if status(std.sys.Process.run_status(git)?.status) != 0 {
         fail Problem { message: "remote builds require a Git working tree" }
     }
-    let tracked: Vec<str> = ["git", "-C", root.clone(), "ls-files", "--cached", "-z", "--"]
+    let files = std.sys.Fs.read(manifest)?
+    if cargo {
+        let caches = cargo_caches(root, files)
+        if !caches.is_empty() {
+            for dir in caches {
+                git.args.push(":(exclude,literal)$dir")
+                tracked.push(":(literal)$dir")
+            }
+            if status(std.sys.Process.run_status(git)?.status) != 0 {
+                fail Problem { message: "cannot exclude cached Cargo outputs" }
+            }
+            files = std.sys.Fs.read(manifest)?
+        }
+    }
     for pattern in exclusions(cargo) {
         tracked.push(":(glob)**/$pattern")
         tracked.push(":(glob)**/$pattern/**")
@@ -223,9 +264,9 @@ priv fn prepare_manifest(root: str, tmp: str, cargo: bool) needs { std.sys.Proce
     let excluded = std.sys.Process.run_status(check)?
     if status(excluded.status) != 0 { fail Problem { message: "cannot check tracked exclusions" } }
     if !excluded.stdout.is_empty() {
-        fail Problem { message: "tracked files match credential or store exclusions, refusing an incomplete remote build" }
+        fail Problem { message: "tracked files match credential, store or output exclusions, refusing an incomplete remote build" }
     }
-    std.sys.Fs.write("$tmp/include", source_rules(root, std.sys.Fs.read(manifest)?)?)?
+    std.sys.Fs.write("$tmp/include", source_rules(root, files)?)?
 }
 
 /// --files-from alone leaves stale siblings on the receiver. Walk the

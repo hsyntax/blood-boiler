@@ -16,6 +16,7 @@ priv struct Request {
 priv struct Plan {
     priv config: CargoConfig = CargoConfig {},
     priv selector: str = "",
+    priv cargo_target: str = "",
     priv cargo_jobs: Option<str> = .None,
     priv profile: str = "dev",
     priv manifest: str = "",
