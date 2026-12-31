@@ -38,7 +38,7 @@ priv fn inspect_dwarf(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse
     // Disable external debug file lookup. Inspect only the two staged files,
     // even if the worker filesystem happens to be mounted on this machine.
     let cmd = std.sys.argv_command(["env", "LC_ALL=C", "readelf", "-wN", "--dwarf-depth=1", mode.clone(), "--", file.clone()])
-    let result = supervised(s, watch, mut pulse, cmd, true)?
+    let result = supervised(s, watch, mut pulse, cmd, .Capture)?
     if status(result.status) != 0 {
         fail Problem { message: "cannot verify debug symbols for $file with GNU readelf (binutils)" }
     }

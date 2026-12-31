@@ -141,7 +141,16 @@ ln -s "$sdk" "$tool"
 
 cat > worker_test.go <<'GO'
 package probe
-import ("os"; "runtime"; "strings"; "testing")
+import ("os"; "runtime"; "strings"; "testing"; "net"; "path/filepath")
+func TestScratch(t *testing.T) {
+    listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "test.sock"))
+    if err != nil { t.Fatal(err) }
+    listener.Close()
+    dir, err := os.MkdirTemp("", "modcache")
+    if err != nil { t.Fatal(err) }
+    if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0444); err != nil { t.Fatal(err) }
+    if err := os.Chmod(dir, 0555); err != nil { t.Fatal(err) }
+}
 func TestWorker(t *testing.T) {
     t.TempDir()
     cwd, err := os.Getwd()
@@ -173,7 +182,13 @@ fi
 socket=${3#-oControlPath=}
 case "$socket" in
     /*/ssh) touch "$socket" ;;
-    /run/user/*/blood-boiler-*) ;;
+    /run/user/*/blood-boiler-*)
+        if [ "$4" = -oControlMaster=auto ]; then
+            test "$7" = -fn && test "$8" = true || exit 125
+            printf '%s master\n' "$socket" >> "$TRACE"
+            exit 0
+        fi
+        test "$4" = -oControlMaster=no || exit 125 ;;
     *) exit 125 ;;
 esac
 case "$6" in
@@ -208,7 +223,7 @@ test "$(wc -l < "$TRACE")" -eq 3
 test -z "$(ls -A "$sandbox/server/jobs")"
 tail -1 "$TRACE" | grep -q ' exit$'
 grep -E '^ok[[:space:]]+example.org/probe[[:space:]]+\(cached\)$' "$sandbox/repeat.log"
-test -z "$(find "$sandbox/server/workspaces" -mindepth 2 -maxdepth 2 -name tmp)"
+test -z "$(ls -A "$sandbox/server/tmp")"
 # A dropped reserve reply may have created a lease. Reconcile it once on
 # a private connection. Never replay a run after losing its reply.
 if [ "$(stat -c '%u:%a' "/run/user/$(id -u)" 2>/dev/null || :)" = "$(id -u):700" ]; then
@@ -225,7 +240,14 @@ if [ "$(stat -c '%u:%a' "/run/user/$(id -u)" 2>/dev/null || :)" = "$(id -u):700"
         DROP_REPLY=run go test ./... || code=$?
         test "$code" -eq 255
         test "$(grep -c ' run$' "$TRACE")" -eq 1
-        test "$(grep -c ' exit$' "$TRACE")" -eq 0
+        grep -q '/ssh cancel$' "$TRACE"
+        : > "$TRACE"
+        code=0
+        DROP_REPLY=run go build -buildvcs=false -o "$sandbox/lost" ./cmd/app || code=$?
+        test "$code" -eq 255
+        test ! -e "$sandbox/lost"
+        grep -q '/ssh cancel$' "$TRACE"
+        test "$(grep -c ' run$' "$TRACE")" -eq 1
         test -z "$(ls -A "$sandbox/server/jobs")"
     )
 fi
@@ -316,6 +338,11 @@ grep -q edited "$mirror/probe.go"
 
 # Unsupported flags, private settings and external members stay local before sync.
 touch local-only
+echo 'CC=cc' > local.env
+if GOENV=local.env go vet ./...; then echo 'relative override accepted' >&2; exit 1; fi
+GOENV=./local.env BOILER_REMOTE=auto go vet ./... 2>"$sandbox/local-env.log"
+grep -q 'Local execution.*client-specific Go setting CC' "$sandbox/local-env.log"
+rm local.env
 go test -coverprofile=coverage.out -run TestProbe .
 test -s coverage.out
 rm coverage.out
@@ -402,5 +429,5 @@ test "$code" -eq 143
 grep -q ' cancel$' "$TRACE"
 tail -1 "$TRACE" | grep -q ' exit$'
 test -z "$(find "$sandbox/server/workspaces" -name lease)"
-test -z "$(find "$sandbox/server/workspaces" -mindepth 2 -maxdepth 2 -name tmp)"
+test -z "$(ls -A "$sandbox/server/tmp")"
 test -z "$(ls -A "$sandbox/server/jobs")"

@@ -31,7 +31,7 @@ The worker uses `/srv/boiler/worker` directly on the NVMe filesystem. The direct
 | `workspaces/<id>/src` | Incremental mirror for one client, user and project path |
 | `workspaces/<id>/store` | Private Blood database for that mirror |
 | `workspaces/<id>/target` | Cargo artifacts and incremental state, isolated from source deletion |
-| `workspaces/<id>/tmp` | Fresh private Go scratch directory for each lease. The path stays stable so tests that read `TMPDIR` can reuse cached results. Release, cancellation and stale lease recovery remove it after the job stops. |
+| `tmp/<workspace-hash>` | Fresh private Go scratch directory for each lease. The path stays stable so tests that read `TMPDIR` can reuse cached results. Release, cancellation and stale lease recovery remove it after the job stops. |
 | `cargo/` and `rustup/` | Shared Cargo home, proxies and Rust toolchains |
 | `go/toolchains/<version>/` | Verified Go SDK shared across jobs |
 | `cache/go-build/` and `cache/go-mod/` | Go build and module caches on NVMe |

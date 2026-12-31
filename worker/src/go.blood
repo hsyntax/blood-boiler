@@ -88,6 +88,13 @@ fi
 exit "$status"
 "#
 
+// Keep the path stable for Go's test cache and short enough for Unix
+// sockets created under t.TempDir(). The workspace lease owns this path.
+priv fn go_tmp(root: str, ws: str) -> str {
+    let digest = std.enc.hex_32(std.hash.blake3(ws))
+    "$root/tmp/${digest[0..24]}"
+}
+
 priv fn go_command(root: str, ws: str, job: str, r: protocol.Request) -> std.sys.Command
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let cgo = if r.go_cgo { "1" } else { "0" }
@@ -98,7 +105,7 @@ priv fn go_command(root: str, ws: str, job: str, r: protocol.Request) -> std.sys
     let cmd = std.sys.command("env")
     cmd.args = ["GOENV=off", "GOTOOLCHAIN=local", "GOROOT=$dest", "GOFLAGS=", "GOWORK=$work",
         "GOOS=linux", "GOARCH=amd64", "GOAMD64=v1", "CGO_ENABLED=$cgo", "GOMAXPROCS=$jobs",
-        "GOCACHE=$root/cache/go-build", "GOMODCACHE=$root/cache/go-mod", "TMPDIR=$ws/tmp",
+        "GOCACHE=$root/cache/go-build", "GOMODCACHE=$root/cache/go-mod", "TMPDIR=${go_tmp(root, ws)}",
         "BOILER_REMOTE=never", "PATH=$dest/bin:/usr/local/bin:/usr/bin:/bin",
         "sh", "-c", GO_RUN, "go-run", "$ws/src", job.clone(), "$dest/bin/go", r.args[0].clone(), "-p", "$jobs"]
     if r.go_output {

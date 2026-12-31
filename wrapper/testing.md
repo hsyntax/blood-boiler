@@ -16,6 +16,12 @@ Before the first loopback test and whenever the root lockfile changes, fetch the
 
 The test links the installed SDK into a temporary worker and uses modules with no external dependencies. It checks toolchain mismatch before upload, CPU limits, race detection, tests, vet, builds, executable downloads after edits, private settings, workspace boundaries, ignored vendor trees, concurrent clients and cancellation. A transport trace checks that unchanged tests use two SSH channels, one for reservation with fingerprint verification and one for execution with release. The test also checks same-size edits with preserved mtimes, repairs a deliberately altered mirror and retries a busy combined reservation without replaying the build. It also checks private socket cleanup on cancellation. On hosts with a private `/run/user/<uid>`, the test drops reservation and run replies to verify that only preflight can retry. A local Lambda fixture checks routing under CPU pressure. A mock download tests release checksums, installer locking, publication and a missing C compiler without contacting go.dev.
 
+## OpenSSH cancellation test
+
+[`./wrapper/test-ssh.sh`](test-ssh.sh) runs two Go shims against an unprivileged OpenSSH server connected over standard input and output. It verifies that both clients use one connection and that interrupting the first reservation leaves the second submitted job running. The test generates disposable keys, starts no network listener and removes its test files on exit.
+
+Use Linux with `setsid`, OpenSSH client tools, `/usr/sbin/sshd` and a private `/run/user/<uid>` directory (mode `0700`). Set `GO_REAL` as for the Go loopback test.
+
 ## Go cache benchmark
 
 Run `./wrapper/test-go.sh --benchmark` with GNU tar and zstd. It builds release binaries and compares the real Go tool with the shim over loopback. Each side uses an empty cache for the first run, repeats the same tests, then runs two checkouts together with `-count=1` to bypass test result caching. Each job gets a two-CPU Go concurrency limit.

@@ -23,9 +23,11 @@
 
 The [Go properties](../wrapper/src/go_tests.blood) generate 512 plans with different commands, package scopes, argument forms, race settings and CPU limits. They compare the serialized and decoded arguments with the expected worker command and check the client's scheduling decision. Another 256 cases exercise rejected paths, duplicate flags and incompatible requests. The [worker tests](../worker/src/go_tests.blood) check the actual command for all 56 combinations of CPU allocation and requested parallelism. The [SSO property](../wrapper/src/sso_tests.blood) checks 256 expiration times around the refresh window and cache lifetime limit.
 
+Another 256 generated sequences check lease renewal across reservation retries. Each attempt starts with a fresh grace period. Two consecutive missed renewals stop the job, and only a failure before submission permits automatic fallback.
+
 The source model calls the [client's decision function](../wrapper/src/sync.blood) across repeated jobs. It tracks two client revisions, a local hint and a worker tree that can drift or be left partially updated. It explores busy reservations, lost replies, cancellation before retry, missing fingerprints and interrupted repairs. Two negative controls must find failures when a local hint alone authorizes a skip or the client ignores a nonzero status.
 
-The model assumes a stable local tree during each invocation, exclusive worker access under the lease, distinct digests for different revisions and a correct mirror after successful rsync. [Filesystem tests](../wrapper/src/plan_tests.blood) exercise the real manifest, hash and rsync commands. The [Go loopback suite](../wrapper/test-go.sh) covers changes with preserved timestamps and repairs after worker drift.
+The model assumes a stable local tree during each invocation, exclusive worker access under the lease, distinct digests for different revisions and a correct mirror after successful rsync. [Filesystem tests](../wrapper/src/plan_tests.blood) exercise the real manifest, hash and rsync commands. The [Go loopback suite](../wrapper/test-go.sh) covers changes with preserved timestamps and repairs after worker drift. The [OpenSSH test](../wrapper/test-ssh.sh) interrupts a reservation while a second client has a job running on the same connection.
 
 ## Concurrent local builds
 

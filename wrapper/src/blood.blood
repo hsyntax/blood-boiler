@@ -168,7 +168,7 @@ priv fn stage_seed(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, s
         let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
         let binary = "$ws/seed"
         if !safe_path(binary) { fail Problem { message: "invalid seed path" } }
-        upload(s, watch, mut pulse, ["rsync", "-e", rsync_shell(s.socket), "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
+        upload(s, watch, mut pulse, ["rsync", "-e", rsync_shell(s.socket, s.shared), "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
         command.push("env")
         command.push("BLOOD_REAL=$binary")
         command.push("BLOOD_STD_STORE=0")

@@ -174,7 +174,8 @@ priv fn go_overrides(path: str) needs { std.sys.Env, std.sys.Fs } fails { std.sy
     for name in settings {
         if std.sys.Env.var(name) is .Some { fail Problem { message: "client-specific Go setting $name" } }
     }
-    if !path.starts_with("/") || !std.sys.Fs.exists(path)? { return }
+    // Go resolves relative GOENV files from the invocation directory too.
+    if path.is_empty() || path == "off" || !std.sys.Fs.exists(path)? { return }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail Problem { message: "cannot inspect GOENV" }
     let config = raw.to_str() ?? fail Problem { message: "invalid GOENV" }
     for line in config.lines() {
@@ -229,10 +230,12 @@ priv fn resolve_go(cwd: str, mut p: Plan, mut result: RemotePlan)
             std.sys.IoError { kind: .Invalid, path } => fail Problem { message: path.clone() },
             e => fail e,
         }
-        let _ = output_file(output)?
+        // Inspect every original parent before collapsing dot components.
+        p.output = std.path.normalize(output)
+        let _ = output_file(p.output)?
         result.create_output_dirs = true
         result.request.go_output = true
         result.output = .Artifact
-        result.sync.exclude = std.path.normalize(output)
+        result.sync.exclude = p.output.clone()
     }
 }

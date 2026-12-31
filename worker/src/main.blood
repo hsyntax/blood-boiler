@@ -164,14 +164,30 @@ priv fn schedule(root: str, ws: str, id: str) -> u8
     }
 }
 
+// Go module caches and interrupted tests can leave read-only directories.
+// Retry only on failure, restoring owner access in preorder without following
+// links. The workspace lock is held and the old scope has already stopped.
+priv fn remove_scratch(path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.remove_tree(path) catch {
+        e => {
+            if !(e.kind is .Denied) { fail e }
+            let repair = std.sys.argv_command(["find", "-P", path.clone(), "-type", "d",
+                "!", "-perm", "-700", "-exec", "chmod", "u+rwx", "--", "{}", ";"])
+            if !(std.sys.Process.run_status(repair)?.status is .Code { code: 0 }) { fail e }
+            std.sys.Fs.remove_tree(path)?
+        },
+    }
+}
+
 /// Only reclaim with the workspace lock held and the old scope stopped.
 priv fn clear(root: str, ws: str, id: str)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if !valid_id(id) { fail std.sys.io(.Invalid, "invalid lease") }
     stop_scope(root, id)?
     let job = "$root/jobs/$id"
-    if std.sys.Fs.exists("$ws/tmp")? { std.sys.Fs.remove_tree("$ws/tmp")? }
-    if std.sys.Fs.exists(job)? { std.sys.Fs.remove_tree(job)? }
+    remove_scratch(go_tmp(root, ws))?
+    remove_scratch(job)?
     std.sys.Fs.remove("$ws/lease")?
 }
 

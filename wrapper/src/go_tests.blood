@@ -18,7 +18,7 @@ test "Go keeps side effects, ambiguous paths and unsupported arguments local" {
             ["test", "-args", "-p", "1"], ["test", "./../outside"], ["test", "/tmp/x"], ["test", "./file.go"],
             ["test", "-count"], ["test", "-coverprofile=out"], ["test", "-c"], ["test", "-p=8"],
             ["test", "-p=0"], ["test", "-p", "1", "-p=2"], ["vet", "-vettool=tool"], ["build", "-toolexec=tool"],
-            ["build", "-o", "out/"], ["build", "-o", "out", "./..."], ["build", ".", "-o", "out"]]
+            ["build", "-o", "."], ["build", "-o=.."], ["build", "-o", "out/"], ["build", "-o", "out", "./..."], ["build", ".", "-o", "out"]]
     for args in cases {
         assert go_plan(args) is .None
     }
@@ -122,6 +122,8 @@ test "generated Go requests reject duplicate controls, escaping packages and inc
             go_plan(["test", "-p", "$jobs", "-p=$jobs", "."]).is_none() &&
             go_plan(["test", "-p=${8 + t.pick(100)}", "."]).is_none() &&
             go_plan(["build", "-o=$name", "-o", "second", "."]).is_none() &&
+            go_plan(["build", "-o=$name/..", "."]).is_none() &&
+            go_plan(["build", "-o", "$name/.", "."]).is_none() &&
             go_plan(["test", "./$name/../other"]).is_none() && go_plan(["test", "./$name.go"]).is_none()
     }
 }

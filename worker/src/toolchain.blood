@@ -23,7 +23,8 @@ priv fn build_command(tool: protocol.Toolchain, root: str, ws: str, job: str, r:
         .Go => {
             // Go hashes TMPDIR when tests call t.TempDir. The exclusive lease
             // lets successive jobs use the same path with fresh contents.
-            std.sys.Fs.create_dir_mode("$ws/tmp", 448)?
+            std.sys.Fs.make_dir_all("$root/tmp")?
+            std.sys.Fs.create_dir_mode(go_tmp(root, ws), 448)?
             go_command(root, ws, job, r)?
         },
     }

@@ -56,6 +56,8 @@ pub fn go_args(args: Vec<str>) -> Option<GoArgs> {
                 if result.jobs < 1 || result.jobs > 7 { return .None }
             } else {
                 if verb != "build" || result.output != "" || value.ends_with("/") || value.ends_with("\\") { return .None }
+                // A missing parent may become a directory during artifact download.
+                if value == "." || value == ".." || value.ends_with("/.") || value.ends_with("/..") { return .None }
                 result.output = value.clone()
             }
             continue

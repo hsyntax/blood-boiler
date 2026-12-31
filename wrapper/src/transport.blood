@@ -49,23 +49,43 @@ priv fn shared_socket(host: str) -> Option<str> needs { std.os.Libc, std.sys.Pro
     peer_socket(dir, host, reply.stdout)
 }
 
-priv fn ssh_options(socket: str) -> Vec<str> {
+// Start the shared master and its ProxyCommand outside every supervised
+// process group. Concurrent starters may reuse the winner or run "true" on
+// a separate connection. Neither leaves an unbounded forwarding process.
+priv fn start_master(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Process } fails { Problem } {
+    if std.sys.Fs.exists(s.socket) ?? false { return true }
+    let cmd = std.sys.argv_command(["setsid", "--fork", "--wait", "tailscale", "ssh", "builder@${s.host}",
+        "-oControlPath=${s.socket}", "-oControlMaster=auto", "-oControlPersist=20s",
+        "-oConnectTimeout=40", "-fn", "true"])
+    std.sys.timeout(mut cmd, 45_000_000_000)
+    let result = supervised(s, watch, mut pulse, cmd, .Null, .Null) catch {
+        std.sys.IoError { .. } => return false,
+        e => fail e,
+    }
+    status(result.status) == 0
+}
+
+priv fn ssh_options(socket: str, shared: bool) -> Vec<str> {
     if socket.is_empty() { return [] }
-    ["-oControlPath=$socket", "-oControlMaster=auto", "-oControlPersist=20s"]
+    // A shared socket can disappear between lookup and use. Only private
+    // sockets may create a new master inside a cancellable process group.
+    let mode = if shared { "no" } else { "auto" }
+    ["-oControlPath=$socket", "-oControlMaster=$mode", "-oControlPersist=20s"]
 }
 
 // Tailscale resolves the node and checks the host key. Its ssh subcommand
 // forwards options after the destination to the system OpenSSH client.
 priv fn ssh_command(s: Session) -> Vec<str> {
     let cmd: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
-    for opt in ssh_options(s.socket) { cmd.push(opt.clone()) }
+    for opt in ssh_options(s.socket, s.shared) { cmd.push(opt.clone()) }
     cmd
 }
 
 // rsync passes host and server arguments separately. Only the validated
 // socket path enters this fixed shell program. Never evaluate rsync's argv.
-priv fn rsync_shell(socket: str, preflight: bool = false) -> str {
-    let options = std.text.join(ssh_options(socket), " ")
+priv fn rsync_shell(socket: str, shared: bool = false, preflight: bool = false) -> str {
+    let options = std.text.join(ssh_options(socket, shared), " ")
     // Rsync can turn an early remote exit into protocol error 12. Keep
     // SSH's actual status in the private job directory before closing stdout.
     if preflight {
@@ -116,6 +136,15 @@ priv fn release(s: Session, action: str) needs { std.sys.Process, std.sys.Stdio 
     }
 }
 
+// A failed shared channel must not be responsible for stopping its job.
+priv fn cancel_job(mut s: Session, tmp: str) needs { std.sys.Process, std.sys.Stdio } {
+    if s.shared {
+        s.shared = false
+        s.socket = control_path(tmp)
+    }
+    release(s, "cancel")
+}
+
 priv fn interrupted(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError, Problem } {
     if std.sys.Signals.try_recv(watch)? is .Some(signal) {
         fail Problem { message: "interrupted", code: (128 + std.sys.Signal.number(signal)).to_u8() }
@@ -125,15 +154,24 @@ priv fn interrupted(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fail
 @derive(Copy)
 priv struct Pulse { priv next: u64 = 0, priv missed: bool = false }
 
+// A new attempt may still be establishing SSH. Allow the initial 40s
+// connection budget before renewal, while staying inside the 90s lease.
+priv fn reservation_pulse(now: u64) -> Pulse { Pulse { next: now + 45_000_000_000 } }
+
+priv fn record_renewal(mut pulse: Pulse, now: u64, renewed: bool) fails { Problem } {
+    if !renewed && pulse.missed { fail Problem { message: "lost remote lease", code: 75 } }
+    pulse.missed = !renewed
+    pulse.next = now + if renewed { 20_000_000_000u64 } else { 2_000_000_000u64 }
+}
+
 /// Watch the entire rsync/SSH process group. A client killed without a chance
 /// to send cancel also stops renewing, so its remote job will be reaped.
 priv fn supervised(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse,
-    cmd: std.sys.Command, capture: bool, capture_errors: bool = false) -> std.sys.Output
+    cmd: std.sys.Command, stdout: std.sys.Stream, stderr: std.sys.Stream = .Inherit) -> std.sys.Output
     needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
     interrupted(watch)?
     let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: if capture { .Capture } else { .Inherit },
-        stderr: if capture_errors { .Capture } else { .Inherit },
+        stdin: .Null, stdout: stdout.clone(), stderr: stderr.clone(),
         own_group: true, reset_sigpipe: true,
     }
     let child = std.sys.spawn_io(cmd, opts)?
@@ -150,9 +188,7 @@ priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut 
         if std.sys.IoChild.wait_within(mut child, 100_000_000)? is .Some { break }
         if pulse.next != 0 && std.sys.Clock.now() >= pulse.next {
             let renewed = (call(s, "renew") ?? 1u8) == 0
-            if !renewed && pulse.missed { fail Problem { message: "lost remote lease" } }
-            pulse.missed = !renewed
-            pulse.next = std.sys.Clock.now() + if renewed { 20_000_000_000u64 } else { 2_000_000_000u64 }
+            record_renewal(mut pulse, std.sys.Clock.now(), renewed)?
         }
     }
 }
@@ -160,7 +196,7 @@ priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut 
 priv fn upload(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, args: Vec<str>)
     needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
     let cmd = std.sys.argv_command(args)
-    let result = status(supervised(s, watch, mut pulse, cmd, false)?.status)
+    let result = status(supervised(s, watch, mut pulse, cmd, .Inherit)?.status)
     if result != 0 { fail Problem { message: "rsync failed ($result)" } }
 }
 
@@ -329,11 +365,11 @@ priv fn prepare_manifest(root: str, tmp: str, sync: SyncPolicy)
 
 /// --files-from alone leaves stale siblings on the receiver. Walk the
 /// allowlisted tree so --delete-excluded also removes newly ignored files.
-priv fn source_command(root: str, tmp: str, destination: str, sync: SyncPolicy, socket: str = "", server: str = "") -> Vec<str> {
+priv fn source_command(root: str, tmp: str, destination: str, sync: SyncPolicy, socket: str = "", shared: bool = false, server: str = "") -> Vec<str> {
     // Cargo compares source mtimes to local build fingerprints. Stamp changes
     // on arrival, even when an edit predates the previous remote build.
     let flags = if sync.preserve_times { "-rltpc" } else { "-rlpc" }
-    let cmd: Vec<str> = ["rsync", "-e", rsync_shell(socket, !server.is_empty()), flags, "--safe-links", "--delete-excluded", "--from0"]
+    let cmd: Vec<str> = ["rsync", "-e", rsync_shell(socket, shared, !server.is_empty()), flags, "--safe-links", "--delete-excluded", "--from0"]
     if !server.is_empty() { cmd.push("--rsync-path=$server") }
     for pattern in exclusions(sync) { cmd.push("--exclude=$pattern") }
     cmd.push("--include-from=$tmp/include")
@@ -358,7 +394,11 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
     let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer close_watcher(move watch)
     let pulse = Pulse {}
-    errdefer release(s, "cancel")
+    if s.shared && !start_master(s, watch, mut pulse)? {
+        s.shared = false
+        s.socket = control_path(tmp)
+    }
+    errdefer cancel_job(mut s, tmp)
     let request = remote.request.clone()
     let probe = toolchain_probe(p)
     if !probe.args.is_empty() { notice("Checking worker ${probe.label}") }
@@ -373,7 +413,7 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
     stage_toolchain(s, watch, mut pulse, tmp, p, remote.seed, mut request, mut files, mut command)?
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     if !files.is_empty() {
-        let extras: Vec<str> = ["rsync", "-e", rsync_shell(s.socket), "--"]
+        let extras: Vec<str> = ["rsync", "-e", rsync_shell(s.socket, s.shared), "--"]
         for file in files { extras.push(file.clone()) }
         extras.push("${s.host}:${s.dir}/")
         upload(s, watch, mut pulse, extras)?
@@ -392,7 +432,7 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
     let run: Vec<str> = ["sh", "-c", r#"input="$1"; shift; exec "$@" < "$input""#, "run", "$tmp/request.json"]
     for arg in command { run.push(arg.clone()) }
     submitted = true
-    let result = supervised(s, watch, mut pulse, std.sys.argv_command(run), binaries || p.program is .Some)?
+    let result = supervised(s, watch, mut pulse, std.sys.argv_command(run), if binaries || p.program is .Some { .Capture } else { .Inherit })?
     let code = status(result.status)
     if !binaries && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
     if code == 0 && binaries {
@@ -402,11 +442,11 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
             let parent = std.path.parent(output) ?? fail Problem { message: "missing output directory" }
             std.sys.Fs.make_dir_all(parent)?
         }
-        upload(s, watch, mut pulse, ["rsync", "-e", rsync_shell(s.socket), "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
+        upload(s, watch, mut pulse, ["rsync", "-e", rsync_shell(s.socket, s.shared), "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
     interrupted(watch)?
-    if !streaming { release(s, "release") }
-    else if code == 255 { release(s, "cancel") }
+    if code == 255 { cancel_job(mut s, tmp) }
+    else if !streaming { release(s, "release") }
     code
 }
 

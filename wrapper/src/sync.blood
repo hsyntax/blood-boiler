@@ -34,7 +34,7 @@ hash_tree() {
 priv const RESERVE_SOURCE: str = r#"
 worker=$1 work=$2 job=$3 tool=$4 action=$5 version=$6 extra=$7 expected=$8 src=$9 times=${10}
 shift 10
-identity=$("$worker" reserve "$work" "$job" "$tool" </dev/null) || {
+identity=$(timeout -k 5s 40s "$worker" reserve "$work" "$job" "$tool" </dev/null) || {
     rc=$?
     if [[ $rc == 75 ]]; then exit 75; fi
     exit 77
@@ -42,7 +42,7 @@ identity=$("$worker" reserve "$work" "$job" "$tool" </dev/null) || {
 if [[ $action != - ]]; then
     args=("$version")
     if [[ $extra != - ]]; then args+=("$extra"); fi
-    identity=$("$worker" "$action" "$work" "$job" "${args[@]}" </dev/null) || exit 76
+    identity=$(timeout -k 5s 420s "$worker" "$action" "$work" "$job" "${args[@]}" </dev/null) || exit 76
 else
     [[ $identity =~ ^[0-9a-f]{64}$ ]] || exit 76
 fi
@@ -116,16 +116,17 @@ priv fn reserve_source(s: Session, tmp: str, watch: std.sys.SignalWatcher, mut p
     } else {
         std.sys.write_text(record, "")?
         let words: Vec<str> = ["env", "BOILER_SSH_STATUS=$record"]
-        for word in source_command(s.root, tmp, "${s.host}:${s.source}", sync, s.socket, server) {
+        for word in source_command(s.root, tmp, "${s.host}:${s.source}", sync, s.socket, s.shared, server) {
             words.push(word.clone())
         }
         move words
     }
     let cmd = std.sys.argv_command(argv)
-    // A first-use toolchain install can outlive the 90-second lease.
-    pulse.next = std.sys.Clock.now() + 20_000_000_000
-    std.sys.timeout(mut cmd, 420_000_000_000)
-    let reply = supervised(s, watch, mut pulse, cmd, true, !compare)?
+    // Limit the remote preflight commands above. The transfer itself may
+    // take arbitrarily long as long as the client can renew the lease.
+    pulse = reservation_pulse(std.sys.Clock.now())
+    let reply = supervised(s, watch, mut pulse, cmd, .Capture, if compare { .Inherit } else { .Capture })?
+    pulse.next = std.num.min(pulse.next, std.sys.Clock.now() + 20_000_000_000)
     let result = status(reply.status)
     if !compare && result != 0 {
         // Only interpret preflight signals. A successful remote command
@@ -174,7 +175,7 @@ priv fn sync_workspace(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, m
         if step is .Matched { route = "fingerprint matched"; break }
         if step is .Repair {
             route = "fingerprint mismatch + rsync"
-            upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync, s.socket))?
+            upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync, s.socket, s.shared))?
             break
         }
         if step is .Reconnect {

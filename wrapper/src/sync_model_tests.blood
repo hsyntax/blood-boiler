@@ -134,3 +134,34 @@ test "only successful reservations accept a matching digest and only shared conn
     assert source_step(0, false, true, "digest", "") is .Repair
     assert source_step(0, false, false, "", "") is .Uploaded
 }
+
+test "only consecutive missed renewals in one attempt lose the lease" {
+    verify.property(seed: 723, trials: 256) { mut t =>
+        let now = t.pick(1_000_000)
+        let pulse = reservation_pulse(now)
+        let missed = false
+        for _ in 0..16 {
+            if t.bool() {
+                pulse = reservation_pulse(now)
+                missed = false
+                if pulse.next <= now + 40_000_000_000 || pulse.next >= now + 90_000_000_000 { return false }
+            }
+            now = pulse.next
+            let renewed = t.bool()
+            let result = try record_renewal(mut pulse, now, renewed)
+            if missed && !renewed {
+                let .Err(problem) = result else { return false }
+                if !may_fallback("auto", false, false, problem.code) ||
+                    may_fallback("auto", false, true, problem.code) { return false }
+                pulse = reservation_pulse(now)
+                missed = false
+            } else {
+                if result.is_err() { return false }
+                let interval = if renewed { 20_000_000_000u64 } else { 2_000_000_000u64 }
+                if pulse.next != now + interval { return false }
+                missed = !renewed
+            }
+        }
+        true
+    }
+}
