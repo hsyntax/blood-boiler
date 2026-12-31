@@ -153,7 +153,7 @@ Check stderr for the routing decision. Diagnostics may show remote paths.
 <details>
 <summary>Timing, concurrency and cancellation</summary>
 
-`BLOOD_BOILER_TIMING=1 blood check` reports controller acquisition separately, including credential resolution and any polling. `Worker ready` includes acquisition, workspace reservation and toolchain checks. The source sync breakdown covers Git file selection and rule preparation, then rsync including SSH and checksums.
+`BLOOD_BOILER_TIMING=1 blood check` reports controller acquisition separately, including credential resolution and any polling. `Worker ready` includes acquisition, workspace reservation and toolchain checks. It also includes source synchronization. The timing detail shows Git manifest generation and which [sync path](#input-boundary) ran. For a comparison with earlier clients, add their separate `Worker ready` and `Source synced` times.
 
 Commands queue through upload, execution and download for the same tool, hostname, user and absolute project path. Different worktrees can [build concurrently](../docs/worker.md#concurrency-and-storage).
 
@@ -311,7 +311,15 @@ Sharing across jobs requires a private, user-owned `/run/user/<uid>` directory (
 
 Go and Rust toolchain checks share the reservation channel. The build request travels on stdin with the run command. Commands without downloads release the workspace on that same channel. Builds that return artifacts keep the lease through the last download. Translated Cargo settings still use a separate transfer.
 
-Avoid editing during sync. Rsync compares checksums, sends changes and removes stale files from the worker.
+### Source synchronization
+
+Boiler stores the last local fingerprint for each workspace under `~/.cache/blood-boiler/sources/`. This is a routing hint. Only a fresh comparison with the actual, reserved worker tree can skip rsync.
+
+- **Reservation + rsync** runs when the hint is missing or the selected inputs changed. The worker reserves the workspace and verifies its compiler before starting the rsync server on the same SSH channel.
+- **Fingerprint matched** skips rsync after both machines independently hash the same tree. The hash covers relative names, file contents, modes, symlink targets and modification times below the root. Cargo stamps changes on arrival, so it ignores modification times.
+- **Fingerprint mismatch + rsync** repairs the mirror under the existing lease. Extra files, deleted files and worker-side edits all count as differences.
+
+The Linux worker uses Bash for preflight. The fingerprint optimization uses Bash, GNU tar, sort and sha256sum to hash a stream in memory. The worker also uses find to enumerate its mirror. If hashing is unavailable, Boiler falls back to checksum-based rsync. No archive is stored. Avoid editing during sync.
 
 ## Uninstall
 

@@ -123,23 +123,20 @@ priv fn toolchain_probe(p: Plan) -> Probe {
     }
 }
 
-priv fn verify_toolchain(probe: Probe, remote_hash: str, seed: str)
+// Compare exact identities before rsync starts. Only a fixed-size digest,
+// never the contents of rustc -vV, is passed to the remote shell.
+priv fn expected_identity(probe: Probe, seed: str) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
     if !probe.args.is_empty() {
-        if remote_hash != probe.expected {
-            fail Problem { message: "worker cannot provide matching ${probe.label}", code: 75 }
-        }
-        return
+        return std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(probe.expected)))
     }
-    if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } }
-    if seed.is_empty() {
-        let hash_cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
-        hash_cmd.stdout = .Capture
-        let hash = std.sys.Process.run_status(hash_cmd) ?? fail Problem { message: "sha256sum unavailable", code: 75 }
-        if !(hash.status is .Code { code: 0 }) || hash.stdout.split(" ")[0] != remote_hash {
-            fail Problem { message: "worker compiler differs from BLOOD_REAL, update the deployed toolchain", code: 75 }
-        }
-    }
+    if !seed.is_empty() { return "-" }
+    let cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
+    cmd.stdout = .Capture
+    let hash = std.sys.Process.run_status(cmd) ?? fail Problem { message: "sha256sum unavailable", code: 75 }
+    let digest = hash.stdout.split(" ")[0]
+    if status(hash.status) != 0 || !valid_digest(digest) { fail Problem { message: "cannot hash local compiler", code: 75 } }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(digest)))
 }
 
 priv fn collect_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, messages: str, p: Plan) -> str

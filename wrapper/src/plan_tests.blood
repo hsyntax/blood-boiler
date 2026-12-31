@@ -23,9 +23,7 @@ test "remote routing requires user config or an explicit override" {
     }
 }
 
-test "source sync reports rounded manifest and rsync times in milliseconds" {
-    assert sync_timing(1_900_000, 12_200_000, true) == "Source synced · 14 ms (manifest 2 ms, rsync 12 ms)"
-    assert sync_timing(300_000_000, 2_260_000_000, false) == "Source synced · 2.56s"
+test "source sync reports rounded elapsed times" {
     assert elapsed(1_050_000_000) == "1.05s"
     assert elapsed(59_999_000_000) == "60.00s"
 }
@@ -160,6 +158,42 @@ test "rsync treats Git names literally and prunes links that become unsafe" {
         prepare_manifest(root, path, SyncPolicy {})?
         assert stream(cmd)? == 0
         assert (try std.sys.Fs.lstat("$path/src/sub/link")).is_err()
+    }
+}
+
+test "source fingerprints follow the Git allowlist, modes, links and timestamp policy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wrapper-fingerprint")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let root = "$path/project"
+        assert stream(["git", "init", "--quiet", root.clone()])? == 0
+        std.sys.write_text("$root/.gitignore", "ignored\n")?
+        std.sys.write_text("$root/file", "first")?
+        std.sys.write_text("$root/.env", "secret")?
+        std.sys.write_text("$root/ignored", "other")?
+        std.sys.Fs.symlink("file", "$root/link")?
+        prepare_manifest(root, path, SyncPolicy {})?
+        let original = tree_digest(root, path, SyncPolicy {})
+        assert valid_digest(original)
+        std.sys.write_text("$root/.env", "changed")?
+        std.sys.write_text("$root/ignored", "also changed")?
+        prepare_manifest(root, path, SyncPolicy {})?
+        assert tree_digest(root, path, SyncPolicy {}) == original
+        let cargo = SyncPolicy { preserve_times: false }
+        let stamped = tree_digest(root, path, cargo)
+        assert valid_digest(stamped)
+        assert stream(["touch", "-t", "200101010101", "$root/file"])? == 0
+        assert tree_digest(root, path, SyncPolicy {}) != original
+        assert tree_digest(root, path, cargo) == stamped
+        assert stream(["chmod", "+x", "$root/file"])? == 0
+        let executable = tree_digest(root, path, cargo)
+        assert executable != stamped
+        std.sys.Fs.remove("$root/link")?
+        std.sys.Fs.symlink("elsewhere", "$root/link")?
+        assert tree_digest(root, path, cargo) != executable
+        std.sys.Fs.remove("$root/file")?
+        assert tree_digest(root, path, cargo).is_empty()
     }
 }
 

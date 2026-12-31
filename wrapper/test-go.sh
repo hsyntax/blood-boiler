@@ -160,8 +160,7 @@ import "testing"
 func TestRaceEnabled(t *testing.T) {}
 GO
 touch .env
-# Trace one warm job and model the OpenSSH socket. All worker actions and
-# the single source transfer must share it until release, even on cancellation.
+# Model the OpenSSH socket and count actual channels for each sync route.
 mkdir "$sandbox/trace"
 cat > "$sandbox/trace/tailscale" <<'SH'
 #!/bin/sh
@@ -177,8 +176,14 @@ case "$socket" in
     /run/user/*/blood-boiler-*) ;;
     *) exit 125 ;;
 esac
-printf '%s %s %s\n' "$socket" "$6" "$7" >> "$TRACE"
-if [ "${DROP_REPLY:-}" = "$7" ] && [ "${socket#/run/user/}" != "$socket" ]; then
+case "$6" in
+    "bash -c "*) op=reserve; if [ "${7:-}" = --server ]; then op=joined; fi ;;
+    "set -C;"*) op=run ;;
+    rsync) op=rsync ;;
+    *) op=$7 ;;
+esac
+printf '%s %s\n' "$socket" "$op" >> "$TRACE"
+if [ "${DROP_REPLY:-}" = "$op" ] && [ "${socket#/run/user/}" != "$socket" ]; then
     "$BLOOD_BOILER_ROOT/../bin/tailscale" "$@"
     exit 255
 fi
@@ -196,10 +201,10 @@ go test ./...
 # A fresh reservation must preserve cache hits for tests reading TMPDIR.
 PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test ./... > "$sandbox/repeat.log"
 test "$(cut -d' ' -f1 "$TRACE" | sort -u | wc -l)" -eq 1
-test "$(grep -c ' rsync --server' "$TRACE")" -eq 1
+test "$(grep -c ' rsync$' "$TRACE")" -eq 0
 grep -q ' reserve$' "$TRACE"
-# One reserve + probe channel, one sync and one run + release channel.
-test "$(wc -l < "$TRACE")" -eq 4
+# One reserve + fingerprint channel, one run + release channel, then exit.
+test "$(wc -l < "$TRACE")" -eq 3
 test -z "$(ls -A "$sandbox/server/jobs")"
 tail -1 "$TRACE" | grep -q ' exit$'
 grep -E '^ok[[:space:]]+example.org/probe[[:space:]]+\(cached\)$' "$sandbox/repeat.log"
@@ -212,19 +217,54 @@ if [ "$(stat -c '%u:%a' "/run/user/$(id -u)" 2>/dev/null || :)" = "$(id -u):700"
         : > "$TRACE"
         DROP_REPLY=reserve go test ./...
         test "$(grep -c ' reserve$' "$TRACE")" -eq 2
-        grep -q '/ssh .* cancel$' "$TRACE"
-        test "$(grep -c ' rsync --server' "$TRACE")" -eq 1
+        grep -q '/ssh cancel$' "$TRACE"
+        test "$(grep -c ' rsync$' "$TRACE")" -eq 0
         tail -1 "$TRACE" | grep -q ' exit$'
         : > "$TRACE"
         code=0
-        DROP_REPLY="$BLOOD_WORKER" go test ./... || code=$?
+        DROP_REPLY=run go test ./... || code=$?
         test "$code" -eq 255
-        test "$(grep -c 'set -C;' "$TRACE")" -eq 1
+        test "$(grep -c ' run$' "$TRACE")" -eq 1
         test "$(grep -c ' exit$' "$TRACE")" -eq 0
         test -z "$(ls -A "$sandbox/server/jobs")"
     )
 fi
 
+# Verify the actual receiver tree, including extra files and permissions.
+# A same-size edit with the old timestamp must defeat both shortcuts.
+(
+    export PATH="$sandbox/trace:$PATH" TMPDIR=/tmp BLOOD_BOILER_TIMING=1
+    set -- "$sandbox"/server/workspaces/*
+    mirror=$1/src
+    echo stale > "$mirror/stale"
+    chmod +x "$mirror/probe.go"
+    sed -i 's/first/wrong/' "$mirror/probe.go"
+    touch -r probe.go "$mirror/probe.go"
+    : > "$TRACE"
+    go test ./... 2>"$sandbox/repair.log"
+    grep -q 'fingerprint mismatch' "$sandbox/repair.log"
+    grep -q ' rsync$' "$TRACE"
+    test ! -e "$mirror/stale" && test ! -x "$mirror/probe.go"
+    cmp probe.go "$mirror/probe.go"
+    # A fresh local edit should go directly to the combined channel.
+    cp -p probe.go "$sandbox/original"
+    sed -i 's/first/other/' probe.go
+    touch -r "$sandbox/original" probe.go
+    cat > "$sandbox/busy" <<'SH'
+#!/bin/sh
+if [ "$1" = reserve ] && mkdir "$BLOOD_BOILER_ROOT/busy-once" 2>/dev/null; then exit 75; fi
+exec "$(dirname "$0")/worker" "$@"
+SH
+    chmod +x "$sandbox/busy"
+    : > "$TRACE"
+    BLOOD_WORKER="$sandbox/busy" go test ./...
+    test "$(grep -c ' joined$' "$TRACE")" -eq 2
+    test "$(grep -c ' run$' "$TRACE")" -eq 1
+    cmp probe.go "$mirror/probe.go"
+    cp -p "$sandbox/original" probe.go
+    go test ./...
+    cmp probe.go "$mirror/probe.go"
+)
 BOILER_CPUS=3 go test -p 2 -run TestWorker -count=1 ./...
 go test -race -count=1 -v ./... > "$sandbox/race.log" || { cat "$sandbox/race.log"; exit 1; }
 grep 'PASS: TestRaceEnabled' "$sandbox/race.log"
