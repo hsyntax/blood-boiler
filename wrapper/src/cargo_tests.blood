@@ -1,9 +1,14 @@
 namespace wrapper;
 
+priv fn cargo_details(p: Plan) -> CargoPlan {
+    let .Cargo(c) = p.details else { assert false; return CargoPlan {} }
+    c.clone()
+}
+
 test "Cargo routes explicit toolchains, workspace packages and features" {
     let .Some(p) = cargo_plan(["+1.95.0", "build", "--workspace", "--exclude", "tools", "--release",
         "--features=foo,bar", "--locked"]) else { assert false; return }
-    assert p.selector == "+1.95.0"
+    assert cargo_details(p).selector == "+1.95.0"
     assert p.args == ["build", "--workspace", "--exclude", "tools", "--release", "--features=foo,bar", "--locked"]
     assert cargo_plan(["test", "-p", "app", "filter", "--", "--nocapture"]) is .Some(t) &&
         t.args == ["test", "-p", "app", "filter", "--", "--nocapture"]
@@ -21,12 +26,12 @@ test "Cargo target directories are local and flags take precedence" {
     let .Some(p) = cargo_plan(["build", "--locked", "--release", "-p", "app", "--target-dir", "target"],
         .Some("ignored")) else { assert false; return }
     assert p.args == ["build", "--locked", "--release", "-p", "app"]
-    assert p.cargo_target == "target" && p.profile == "release"
+    assert cargo_details(p).cargo_target == "target" && cargo_details(p).profile == "release"
     for verb in ["build", "check", "test", "clippy"] {
         assert cargo_plan([verb.clone(), "--target-dir=/tmp/a b=c"], .Some("")) is .Some(q) &&
-            q.args == [verb.clone()] && q.cargo_target == "/tmp/a b=c"
+            q.args == [verb.clone()] && cargo_details(q).cargo_target == "/tmp/a b=c"
         assert cargo_plan([verb.clone()], .Some("../out")) is .Some(q) &&
-            q.args == [verb.clone()] && q.cargo_target == "../out"
+            q.args == [verb.clone()] && cargo_details(q).cargo_target == "../out"
     }
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("CARGO_TARGET_DIR", "client")
@@ -39,11 +44,11 @@ test "Cargo target directories are local and flags take precedence" {
 test "target options end at the program or test arguments" {
     let tail: Vec<str> = ["--target-dir", "program", "--target-dir=flag"]
     assert cargo_plan(["run", "--target-dir=out", "--", "--target-dir", "program", "--target-dir=flag"]) is .Some(p) &&
-        p.args == ["build"] && p.cargo_target == "out" && p.program == .Some(tail)
+        p.args == ["build"] && cargo_details(p).cargo_target == "out" && p.program == .Some(tail)
     assert cargo_plan(["run", "first", "--target-dir=arg"], .Some("env")) is .Some(p) &&
-        p.cargo_target == "env" && p.program == .Some(["first", "--target-dir=arg"])
+        cargo_details(p).cargo_target == "env" && p.program == .Some(["first", "--target-dir=arg"])
     assert cargo_plan(["test", "--target-dir", "out", "--", "--target-dir", "arg"]) is .Some(p) &&
-        p.args == ["test", "--", "--target-dir", "arg"] && p.cargo_target == "out"
+        p.args == ["test", "--", "--target-dir", "arg"] && cargo_details(p).cargo_target == "out"
 }
 
 test "invalid target options and explicit local cleanup stay with Cargo" {
@@ -64,15 +69,15 @@ test "Cargo outputs resolve from the invocation directory and only new targets b
         let root = std.sys.Fs.resolve(tmp.path())?
         let cwd = "$root/member"
         std.sys.Fs.make_dir_all(cwd)?
-        assert local_cargo_target(cwd, "target")? == "$cwd/target"
-        assert local_cargo_target(cwd, "./new/../../out")? == "$root/out"
-        assert local_cargo_target(cwd, "$root/out")? == "$root/out"
+        assert local_output_dir(cwd, "target")? == "$cwd/target"
+        assert local_output_dir(cwd, "./new/../../out")? == "$root/out"
+        assert local_output_dir(cwd, "$root/out")? == "$root/out"
         assert cargo_output_dir(cwd, "debug")? == "$cwd/debug"
         assert !std.sys.Fs.exists("$cwd/CACHEDIR.TAG")?
         assert cargo_output_dir("$root/out", "fast")? == "$root/out/fast"
         assert std.sys.Fs.read_text("$root/out/CACHEDIR.TAG")? == CACHE_TAG
         std.sys.Fs.symlink("$root/out", "$cwd/link")?
-        assert (try local_cargo_target(cwd, "link/sub")).is_err()
+        assert (try local_output_dir(cwd, "link/sub")).is_err()
         assert (try cargo_output_dir("$cwd/link", "debug")).is_err()
         std.sys.Fs.symlink(cwd, "$root/out/release")?
         assert (try cargo_output_dir("$root/out", "release")).is_err()
@@ -124,11 +129,11 @@ test "Clippy accepts lint switches and keeps source edits and arbitrary compiler
 
 test "Cargo profiles and relative manifests stay inside the workspace" {
     assert cargo_plan(["build", "--profile=fast", "--manifest-path", "app/Cargo.toml", "-j", "3"]) is .Some(p) &&
-        p.profile == "fast" && p.manifest == "app/Cargo.toml"
+        cargo_details(p).profile == "fast" && cargo_details(p).manifest == "app/Cargo.toml"
     assert cargo_plan(["check", "--manifest-path=../Cargo.toml"]) is .None
     assert cargo_plan(["build", "--profile=../outside"]) is .None
     assert cargo_plan(["build", "--jobs", "8"]) is .None
-    assert cargo_plan(["test", "--", "--profile", "fast"]) is .Some(t) && t.profile == "dev"
+    assert cargo_plan(["test", "--", "--profile", "fast"]) is .Some(t) && cargo_details(t).profile == "dev"
 }
 
 test "validate rustup channels before SSH and limit forwarded environment" {
@@ -151,12 +156,12 @@ test "Cargo job options override the environment before the test delimiter" {
         for flag in ["-j3", "-j=3", "--jobs=3"] {
             let .Some(p) = cargo_plan(["test", flag.clone(), "--", "-j4"]) else { assert false; return }
             assert p.args == ["test", "--", "-j4"]
-            assert cargo_environment(p.cargo_jobs)? == ["CARGO_BUILD_JOBS=3"]
+            assert cargo_environment(cargo_details(p).cargo_jobs)? == ["CARGO_BUILD_JOBS=3"]
         }
         for flag in ["-j", "--jobs"] {
             let .Some(p) = cargo_plan(["run", flag.clone(), "2", "--", "-j4"]) else { assert false; return }
             assert p.args == ["build"] && p.program == .Some(["-j4"])
-            assert cargo_environment(p.cargo_jobs)? == ["CARGO_BUILD_JOBS=2"]
+            assert cargo_environment(cargo_details(p).cargo_jobs)? == ["CARGO_BUILD_JOBS=2"]
         }
         std.sys.Env.Test.set("CARGO_BUILD_JOBS", "16")
         assert (try cargo_environment()).is_err()
@@ -251,7 +256,7 @@ test "a debug job overrides only its own profile and keeps target CPU settings" 
     provide { std.sys.Env.Test } {
         let original = "profile.dev.debug = 'full'\ntarget.x86_64-unknown-linux-gnu.rustflags = ['-Ctarget-cpu=x86-64']"
         let .Some(config) = cargo_config(original) else { assert false; return }
-        let p = Plan { args: ["build"], output: "", profile: "fast", config }
+        let p = CargoPlan { profile: "fast", config }
         assert job_config(p, "/worker/src") == p.config.text
         p.debug_symbols = .Required
         let doc = toml.parse(job_config(p, "/worker/src"))?
@@ -361,7 +366,7 @@ test "tracked Cargo config overrides split settings without duplicate job keys" 
         let .Some(config) = cargo_config(text) else { assert false; return }
         assert !split_profile(manifest.view_of(), "test", config)?
         assert split_profile(manifest.view_of(), "bench", config)?
-        let p = Plan { args: ["build"], output: "", profile: "release", config }
+        let p = CargoPlan { profile: "release", config }
         let original = toml.parse(job_config(p, "/worker/src"))?
         assert original.get("profile") is .Some(profiles) && profiles.get("release") is .Some(release) &&
             release.get_str("split-debuginfo") == .Some("unpacked")

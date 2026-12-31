@@ -158,3 +158,9 @@ priv fn valid_setting(setting: str) -> bool {
         _ => false,
     }
 }
+
+priv fn valid_cargo_request(r: protocol.Request) -> bool {
+    if !canonical_cargo_args(r.args) { return false }
+    if r.args[0] == "clean" { return clean_args(r.args) }
+    return r.args[0] == "check" || r.args[0] == "test" || r.args[0] == "build" || r.args[0] == "clippy"
+}

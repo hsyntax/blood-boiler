@@ -4,7 +4,7 @@
 2. **Boot.** [Cloud-init](../infra/cloud-init.tftpl) mounts the single instance-store NVMe disk at `/srv/boiler`, creates the worker directory and bind-mounts the cache directories. It upgrades Ubuntu packages and installs the checksum-pinned toolchain. If Ubuntu requests a restart, cloud-init reboots once before joining Tailscale with the EC2 role. The [worker](../worker/src/service.blood) attempts cache restoration before reporting its Tailscale IPv4 address. There is no inbound public SSH rule.
 3. **Sync.** The client uses Git to select files and rsync over Tailscale SSH to update the mirror and delete stale files. [Review the inputs](../wrapper/README.md#input-boundary) for secrets. Source and compiler output bypass Lambda.
 4. **Execute.** For Blood projects with `package.lock` at the synced root, the selected compiler [fetches locked dependencies](../worker/src/packages.blood) into `cache/packages` within the build scope. The command runs from the mirrored working directory. The client streams output and downloads successful executable builds. Supported [`run` commands](../wrapper/README.md#operation) execute the downloaded program locally.
-5. **Drain.** The worker reports every 30 seconds. On failure, retries start at 500–999 ms with exponential backoff and jitter up to 30 seconds. After ten idle minutes by default, the worker closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration covers abrupt host loss.
+5. **Drain.** The worker reports every 30 seconds. On failure, retries start at 500–999 ms with exponential backoff and jitter up to 30 seconds. After five idle minutes by default, the worker closes admission, saves dirty caches and reports completion. Lambda terminates the instance, deleting its root volume. The shutdown service logs out of Tailscale. Ephemeral registration covers abrupt host loss.
 
 The client and worker invoke Lambda through [blood-aws](https://github.com/hsyntax/blood-aws/tree/v0.4.0) and libcurl. The [worker service](../worker/src/service.blood) shares one client across heartbeats and drain reports. It gets temporary instance role credentials through IMDSv2 and refreshes them in memory. Each invocation has a 25-second timeout. The worker tries up to 12 times to confirm the final drain.
 
@@ -31,14 +31,17 @@ The worker uses `/srv/boiler/worker` directly on the NVMe filesystem. The direct
 | `workspaces/<id>/src` | Incremental mirror for one client, user and project path |
 | `workspaces/<id>/store` | Private Blood database for that mirror |
 | `workspaces/<id>/target` | Cargo artifacts and incremental state, isolated from source deletion |
+| `tmp/<workspace-hash>` | Fresh private Go scratch directory for each lease. The path stays stable so tests that read `TMPDIR` can reuse cached results. Release, cancellation and stale lease recovery remove it after the job stops. |
 | `cargo/` and `rustup/` | Shared Cargo home, proxies and Rust toolchains |
+| `go/toolchains/<version>/` | Verified Go SDK shared across jobs |
+| `cache/go-build/` and `cache/go-mod/` | Go build and module caches on NVMe |
 | `jobs/<id>/` | Request, temporary files and requested output, cleaned on release |
 | `tmp/` | Worker service and checkpoint temporary files |
 | `cache/registry` | Cargo registry, linked from `cargo/registry` |
 | `cache/objects` | Shared Blood objects and compiler receipts |
 | `cache/packages` | Shared sealed packages and provenance |
 
-Cargo and Blood have separate workspace IDs even at the same path. The worker serializes first-use toolchain and Clippy installation. For Cargo, rsync stamps changed files on arrival so restored or backdated edits invalidate build fingerprints.
+Each toolchain has separate workspace IDs even at the same path. The worker serializes first-use toolchain and Clippy installation. For Cargo, rsync stamps changed files on arrival so restored or backdated edits invalidate build fingerprints.
 
 Deploy the worker and wrapper together. Each workspace permits one lease covering upload, execution and fetch. The wrapper renews it every 20 seconds over Tailscale. After 90 seconds without renewal the worker can stop the job's systemd scope and reclaim the workspace on a heartbeat or reservation. Interrupting a job requests cancellation immediately.
 
@@ -46,7 +49,7 @@ Different workspaces can build concurrently when slots are free. A slot stays oc
 
 ## Build limits
 
-Each command runs in a systemd scope for at most the remaining worker lifetime. A separate six-hour scope limit still applies on deployments with longer lifetimes. Blood and Cargo default to seven parallel jobs and a seven-vCPU cap. [Per-run limits](../wrapper/README.md#per-run-cpu-and-job-limits) can lower either setting. The worker caps compiler parallelism at the requested CPU limit. All scopes share the `boiler.slice` CPU quota with equal weights. The Blood jobserver uses the shared CPU budget as its slot count.
+Each command runs in a systemd scope for at most the remaining worker lifetime. A separate six-hour scope limit still applies on deployments with longer lifetimes. Blood, Cargo and Go default to seven parallel jobs and a seven-vCPU cap. [Per-run limits](../wrapper/README.md#per-run-cpu-and-job-limits) can lower either setting. The worker caps compiler parallelism at the requested CPU limit. All scopes share the `boiler.slice` CPU quota with equal weights. The Blood jobserver uses the shared CPU budget as its slot count.
 
 | Instance type | Concurrent slots | Shared vCPU limit | Memory limit per slot |
 | --- | ---: | ---: | ---: |
@@ -57,6 +60,12 @@ Each command runs in a systemd scope for at most the remaining worker lifetime. 
 The default worker reserves 1.5 GiB for the host and 1 GiB for sccache. The worker rejects builds if the profile in `/srv/boiler/worker/use-systemd` is missing or inconsistent with the host's online CPUs, memory or `boiler.slice` quota. Replace older workers whose profile contains only the slot count.
 
 On the default worker, two CPU-bound builds can each use seven vCPUs. Four equally busy builds can each use about 3.75 vCPUs. When a build blocks or finishes, the others can use spare CPU time up to their individual limits. Each slot keeps its own hard memory limit.
+
+## Go toolchains and caches
+
+During preflight the worker locks the requested version and checks for an installed Linux amd64 release. On first use it fetches the release index and archive from go.dev, verifies the archive against the published SHA-256 and installs by rename. It checks the exact Go version and, when CGO is enabled, the availability of a C compiler. The job runs with `GOTOOLCHAIN=local` and `GOENV=off`. The worker sets `GOWORK` to the mirrored workspace manifest or `off` for single-module builds.
+
+All Go jobs share the worker's native build and module caches. Go artifacts, SDKs and caches disappear when the worker terminates. Go jobs do not mark the S3 snapshot dirty. The [benchmark](../wrapper/testing.md#go-cache-benchmark) measures the cost of packing and restoring a local build cache separately from running tests.
 
 ## Rust compilation cache
 

@@ -1,0 +1,23 @@
+namespace protocol;
+
+test "Go package operands allow tab completion without admitting traversal or file lists" {
+    for pkg in ["./", "./pkg/", "./cmd/app/", "./..."] {
+        assert go_args(["test", pkg.clone()]) is .Some(p) && p.args == ["test", pkg.clone()]
+    }
+    for pkg in [".//", "./pkg//", "./../", "./path/../other", "./file.go/"] {
+        assert go_args(["test", pkg.clone()]).is_none()
+    }
+}
+
+test "Go wire arguments cannot override concurrency, output or toolchain selection" {
+    let r = Request { toolchain: "go", cwd: ".", args: ["build", "-buildvcs=false", "./cmd/"], go_output: true }
+    assert valid_go_args(r)
+    for flag in ["-o=out", "-p=5", "-buildvcs=true", "-toolexec=custom"] {
+        r.args = ["build", "-buildvcs=false", flag.clone(), "./cmd"]
+        assert !valid_go_args(r)
+    }
+    r.args = ["build", "./cmd"]
+    assert !valid_go_args(r)
+    assert go_version("go1.24.3")
+    for v in ["go1.24", "go1.24.3-foo", "go1.24.3/other", "go1..1"] { assert !go_version(v) }
+}

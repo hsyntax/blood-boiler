@@ -4,6 +4,7 @@ Package {
     entry: "worker.main"
     ffi: Ffi { symbols: ["fcntl"] }
     deps: [
+        Dep { name: "protocol" }
         Dep { name: "aws", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/core" } }
         Dep { name: "lambda", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/lambda" } }
         Dep { name: "aws.runtime", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/runtime" }, caps: [.Env, .Fs, .Clock, .Random, .Scheduler] }

@@ -4,6 +4,7 @@ import json
 import os
 import select
 import subprocess
+import sys
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -44,6 +45,25 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
                BLOOD_BOILER_TIMING="1")
     server.reject_launch = False
     Thread(target=server.serve_forever, daemon=True).start()
+    if sys.argv[1:] == ["go"]:
+        env.pop("BLOOD_BOILER_HOST", None)
+        env.update(BOILER_REMOTE="auto", BLOOD_CONTROLLER="local-test")
+        server.fail = False
+        server.cold = False
+        # Local-first commands spill over without a reuse probe on one CPU.
+        pinned = ["taskset", "-c", str(min(os.sched_getaffinity(0)))]
+        for command, expected in [
+            (pinned + ["go", "test", "-count=1", "."], [acquire]),
+            (pinned + ["go", "test", "-count=1", "./..."], [acquire]),
+            (pinned + ["go", "vet", "./..."], [acquire]),
+            (["go", "test", "-race", "./..."], [reuse]),
+            (["go", "build", "./..."], [reuse]),
+        ]:
+            server.calls = []
+            subprocess.run(command, env=env, check=True, timeout=90)
+            assert server.calls == expected, (command, server.calls)
+        sys.exit(0)
+
     for mode, fail, cold, pin in [
         ("always", False, False, False),
         ("always", True, False, False),

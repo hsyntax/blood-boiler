@@ -2,8 +2,15 @@ Package {
     name: "wrapper"
     src: "src"
     entry: "wrapper.main"
-    ffi: Ffi { symbols: ["fcntl", "getauxval"] }
+    ffi: Ffi {
+        symbols: ["fcntl", "getauxval", "boiler_key_read", "boiler_key_store"]
+        linux: Link {
+            c_sources: ["keyring.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
     deps: [
+        Dep { name: "protocol" }
         Dep { name: "aws", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/core" } }
         Dep { name: "lambda", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/lambda" } }
         Dep { name: "aws.runtime", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/runtime" }, caps: [.Env, .Fs, .Clock, .Random, .Scheduler] }

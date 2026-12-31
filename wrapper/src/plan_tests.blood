@@ -23,36 +23,34 @@ test "remote routing requires user config or an explicit override" {
     }
 }
 
-test "source sync reports rounded manifest and rsync times in milliseconds" {
-    assert sync_timing(1_900_000, 12_200_000, true) == "Source synced · 14 ms (manifest 2 ms, rsync 12 ms)"
-    assert sync_timing(300_000_000, 2_260_000_000, false) == "Source synced · 2.56s"
+test "source sync reports rounded elapsed times" {
     assert elapsed(1_050_000_000) == "1.05s"
     assert elapsed(59_999_000_000) == "60.00s"
 }
 
 test "only a compiler build entry selects a local bootstrap compiler" {
-    assert plan(["build", "--dev", "blood.drive.main", "-o", "/tmp/test"], "x") is .Some(p) && p.compiler_build
-    assert plan(["build", "blood.drive.main", "-o", "blood"], "x") is .Some(q) && q.compiler_build
-    assert plan(["build", "app.main", "-o", "blood.drive.main"], "x") is .Some(r) && !r.compiler_build
-    assert plan(["test", "-k", "blood.drive.main"], "") is .Some(t) && !t.compiler_build
-    assert plan(["build", "--std-store", "std-store"], "x") is .None
+    assert blood_plan(["build", "--dev", "blood.drive.main", "-o", "/tmp/test"], "x") is .Some(p) && (p.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["build", "blood.drive.main", "-o", "blood"], "x") is .Some(q) && (q.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["build", "app.main", "-o", "blood.drive.main"], "x") is .Some(r) && !(r.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["test", "-k", "blood.drive.main"], "") is .Some(t) && !(t.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["build", "--std-store", "std-store"], "x") is .None
 }
 
 test "preserve compiler arguments but isolate the output" {
-    let .Some(p) = plan(["--json", "build", "--dev", "a.main", "-o", "/tmp/x y"], "/artifact") else { assert false; return }
+    let .Some(p) = blood_plan(["--json", "build", "--dev", "a.main", "-o", "/tmp/x y"], "/artifact") else { assert false; return }
     assert p.output == "/tmp/x y"
     assert p.args == ["--json", "build", "--dev", "a.main", "-o", "/artifact"]
-    assert plan(["test", "-k", "name; with spaces"], "") is .Some
-    assert plan(["build", "-o=out"], "/artifact") is .Some
-    assert plan(["lint", "--fix"], "") is .None
-    assert plan(["test", "--update"], "") is .None
-    assert plan(["check", "../outside"], "") is .None
-    assert plan(["bench", "--save=x"], "") is .None
-    assert plan(["build", "a.main"], "") is .None
-    assert plan(["--db", "store", "check"], "") is .None
-    assert plan(["--frozen", "check"], "") is .None
-    assert plan(["--read-only-store", "check"], "") is .None
-    assert plan(["--version"], "") is .None
+    assert blood_plan(["test", "-k", "name; with spaces"], "") is .Some
+    assert blood_plan(["build", "-o=out"], "/artifact") is .Some
+    assert blood_plan(["lint", "--fix"], "") is .None
+    assert blood_plan(["test", "--update"], "") is .None
+    assert blood_plan(["check", "../outside"], "") is .None
+    assert blood_plan(["bench", "--save=x"], "") is .None
+    assert blood_plan(["build", "a.main"], "") is .None
+    assert blood_plan(["--db", "store", "check"], "") is .None
+    assert blood_plan(["--frozen", "check"], "") is .None
+    assert blood_plan(["--read-only-store", "check"], "") is .None
+    assert blood_plan(["--version"], "") is .None
 }
 
 test "transport only accepts shell safe paths and hostnames" {
@@ -60,6 +58,32 @@ test "transport only accepts shell safe paths and hostnames" {
     assert !safe_host("-oProxyCommand") && !safe_host("invalid;date") && !safe_host("a@b")
     assert safe_path("/tmp/test-1/root")
     assert !safe_path("/tmp/../root") && !safe_path("/x;id") && !safe_path(".")
+}
+
+test "ssh reuse follows the Tailscale peer even when an address is recycled" {
+    let dir = "/run/user/1000"
+    let host = "100.64.0.1"
+    let node = r#"{"Node":{"StableID":"one","Key":"first"}}"#
+    let socket = peer_socket(dir, host, node)
+    assert socket is .Some(path) && safe_path(path) && path.starts_with("$dir/blood-boiler-")
+    assert socket == peer_socket(dir, host, node)
+    assert socket != peer_socket(dir, "100.64.0.2", node)
+    assert socket != peer_socket(dir, host, node.replace("one", "two"))
+    assert socket != peer_socket(dir, host, node.replace("first", "second"))
+    for bad in ["", "{}", r#"{"Node":{"StableID":"one"}}"#, node.replace("one", ""), node.replace("first", "")] {
+        assert peer_socket(dir, host, bad) is .None
+    }
+}
+
+test "ssh fallback stays within a private job and skips unsuitable socket paths" {
+    let socket = control_path("/tmp/first")
+    assert socket == "/tmp/first/ssh" && socket != control_path("/tmp/second")
+    assert rsync_shell(socket).contains("-oControlPath=$socket")
+    for path in ["relative", "/tmp/path with spaces", "/tmp/%h", "/tmp/$$HOME", "/tmp/dir'quote",
+                 "/tmp/abcdefghijklmnopqrstuvwxyz0123456789/abcdefghijklmnopqrstuvwxyz0123456789/0123456789"] {
+        assert control_path(path).is_empty()
+        assert !rsync_shell(control_path(path)).contains("-oControl")
+    }
 }
 
 test "direct sync mirrors Git inputs and removes deleted and newly ignored files" {
@@ -82,9 +106,9 @@ test "direct sync mirrors Git inputs and removes deleted and newly ignored files
         assert stream(["git", "-C", root.clone(), "add", "package.blood", "sub/target/main.blood"])? == 0
         std.sys.write_text("$root/package.blood", "edited")?
         std.sys.write_text("$root/sub/include me", "untracked")?
-        prepare_manifest(root, path, false)?
+        prepare_manifest(root, path, SyncPolicy {})?
         assert !std.sys.Fs.exists("$path/src")?
-        let cmd = source_command(root, path, "$path/src", false)
+        let cmd = source_command(root, path, "$path/src", SyncPolicy {})
         assert stream(cmd)? == 0
         assert std.sys.Fs.read_text("$path/src/package.blood")? == "edited"
         assert std.sys.Fs.read_text("$path/src/sub/include me")? == "untracked"
@@ -96,13 +120,13 @@ test "direct sync mirrors Git inputs and removes deleted and newly ignored files
         std.sys.Fs.remove("$root/sub/target/main.blood")?
         std.sys.write_text("$root/.gitignore", "ignore-me\nsub/include me\n")?
         std.sys.write_text("$root/package.blood", "change")?
-        prepare_manifest(root, path, false)?
+        prepare_manifest(root, path, SyncPolicy {})?
         assert stream(cmd)? == 0
         assert !std.sys.Fs.exists("$path/src/sub/target/main.blood")?
         assert !std.sys.Fs.exists("$path/src/sub/include me")?
         assert std.sys.Fs.read_text("$path/src/package.blood")? == "change"
         assert stream(["git", "-C", root.clone(), "add", ".env", ".aws/config"])? == 0
-        let refused = try { prepare_manifest(root, path, false)?; false } catch { Problem { .. } => true, e => fail e }
+        let refused = try { prepare_manifest(root, path, SyncPolicy {})?; false } catch { Problem { .. } => true, e => fail e }
         assert refused
     }
 }
@@ -122,8 +146,8 @@ test "rsync treats Git names literally and prunes links that become unsafe" {
         for name in names { std.sys.write_text("$root/$name", "literal")? }
         assert stream(["git", "-C", root.clone(), "add", "-f", "--", ":(literal)secret?.txt", ":(literal)secret[1].txt"])? == 0
         std.sys.Fs.symlink("../#comment", "$root/sub/link")?
-        prepare_manifest(root, path, false)?
-        let cmd = source_command(root, path, "$path/src", false)
+        prepare_manifest(root, path, SyncPolicy {})?
+        let cmd = source_command(root, path, "$path/src", SyncPolicy {})
         assert stream(cmd)? == 0
         for name in names { assert std.sys.Fs.read_text("$path/src/$name")? == "literal" }
         assert !std.sys.Fs.exists("$path/src/secret.txt")?
@@ -131,9 +155,45 @@ test "rsync treats Git names literally and prunes links that become unsafe" {
         assert std.sys.Fs.read_link("$path/src/sub/link")? == "../#comment"
         std.sys.Fs.remove("$root/sub/link")?
         std.sys.Fs.symlink("../../outside", "$root/sub/link")?
-        prepare_manifest(root, path, false)?
+        prepare_manifest(root, path, SyncPolicy {})?
         assert stream(cmd)? == 0
         assert (try std.sys.Fs.lstat("$path/src/sub/link")).is_err()
+    }
+}
+
+test "source fingerprints follow the Git allowlist, modes, links and timestamp policy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wrapper-fingerprint")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        let root = "$path/project"
+        assert stream(["git", "init", "--quiet", root.clone()])? == 0
+        std.sys.write_text("$root/.gitignore", "ignored\n")?
+        std.sys.write_text("$root/file", "first")?
+        std.sys.write_text("$root/.env", "secret")?
+        std.sys.write_text("$root/ignored", "other")?
+        std.sys.Fs.symlink("file", "$root/link")?
+        prepare_manifest(root, path, SyncPolicy {})?
+        let original = tree_digest(root, path, SyncPolicy {})
+        assert valid_digest(original)
+        std.sys.write_text("$root/.env", "changed")?
+        std.sys.write_text("$root/ignored", "also changed")?
+        prepare_manifest(root, path, SyncPolicy {})?
+        assert tree_digest(root, path, SyncPolicy {}) == original
+        let cargo = SyncPolicy { preserve_times: false }
+        let stamped = tree_digest(root, path, cargo)
+        assert valid_digest(stamped)
+        assert stream(["touch", "-t", "200101010101", "$root/file"])? == 0
+        assert tree_digest(root, path, SyncPolicy {}) != original
+        assert tree_digest(root, path, cargo) == stamped
+        assert stream(["chmod", "+x", "$root/file"])? == 0
+        let executable = tree_digest(root, path, cargo)
+        assert executable != stamped
+        std.sys.Fs.remove("$root/link")?
+        std.sys.Fs.symlink("elsewhere", "$root/link")?
+        assert tree_digest(root, path, cargo) != executable
+        std.sys.Fs.remove("$root/file")?
+        assert tree_digest(root, path, cargo).is_empty()
     }
 }
 

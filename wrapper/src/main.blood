@@ -1,45 +1,14 @@
 namespace wrapper;
 
-priv fn compiler() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails { std.sys.IoError, Problem }
-{
-    let real = std.sys.Env.var("BLOOD_REAL") ?? {
-        let home = std.sys.Env.var("HOME") ?? fail Problem { message: "set BLOOD_REAL to the absolute compiler path" }
-        "$home/.blood/bin/blood"
-    }
-    if !real.starts_with("/") { fail Problem { message: "BLOOD_REAL must be absolute" } }
-    let resolved = std.sys.Fs.resolve(real)?
-    if std.sys.Fs.resolve(std.sys.Process.self_path()?)? == resolved {
-        fail Problem { message: "BLOOD_REAL points back to this wrapper" }
-    }
-    resolved
-}
-
 priv fn notice(message: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("[blood-boiler] $message")
 }
 
-priv fn local(cargo: bool, args: Vec<str>, reason: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+priv fn local(tool: protocol.Toolchain, args: Vec<str>, reason: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
     notice("Local execution · $reason")
-    inherited(if cargo { real_cargo()? } else { compiler()? }, args)?
-}
-
-/// Keep builds with client-specific product settings on the client. Do not
-/// silently inherit unrelated worker defaults or forward the client's environment.
-priv fn local_settings() -> bool needs { std.sys.Env } {
-    for name in ["BLOOD_DB", "BLOOD_CC", "BLOOD_LD", "BLOOD_KEEP_SYMS", "BLOOD_CODESIGN",
-        "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD", "BLOOD_NO_RELR", "BLOOD_NATIVE_TARGET",
-        "BLOOD_LTO", "BLOOD_NO_LTO", "BLOOD_STD_SNAPSHOT", "BLOOD_MUSL_SYSROOT",
-        "BLOOD_WIN_DIRECT_LLD", "BLOOD_DEV_BACKEND", "BLOOD_DEV_JIT", "BLOOD_DEV_STANDALONE",
-        "BLOOD_DEV_PROVISION", "BLOOD_CPU", "BLOOD_DEV_STRICT", "BLOOD_PGO_GENERATE",
-        "BLOOD_PGO_USE", "BLOOD_EMIT_RELOCS", "BLOOD_DEV_CC", "BLOOD_RELEASE_CC",
-        "BLOOD_WASM_LD", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "SOURCE_DATE_EPOCH",
-        "TZ", "COMPILER_PATH", "GCC_EXEC_PREFIX"] {
-        if std.sys.Env.var(name) is .Some { return true }
-    }
-    false
+    inherited(executable(tool)?, args)?
 }
 
 priv fn inherited(real: str, args: Vec<str>, patch: std.sys.EnvPatch = std.sys.EnvPatch.new()) -> u8
@@ -61,11 +30,11 @@ priv fn inherited(real: str, args: Vec<str>, patch: std.sys.EnvPatch = std.sys.E
     status(std.sys.run_raw_inherit(cmd, opts)?)
 }
 
-priv fn workspace_id(root: str, cargo: bool) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Problem } {
+priv fn workspace_id(root: str, tool: protocol.Toolchain) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Problem } {
     let hostname = std.sys.Process.run_status(std.sys.command("hostname"))?
     if status(hostname.status) != 0 { fail Problem { message: "unable to identify this client" } }
     let identity: Vec<str> = [hostname.stdout.trim(), std.sys.Env.var("USER") ?? "", root.clone()]
-    if cargo { identity.push("cargo") }
+    if !(tool is .Blood) { identity.push(protocol.name(tool)) }
     let bytes = std.bytes.of_str(std.json.encode(identity))
     std.enc.hex_32(std.hash.blake3(bytes.view_of()))
 }
@@ -101,14 +70,14 @@ priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std
 }
 
 priv struct Remote {
-    priv cargo: bool,
+    priv tool: protocol.Toolchain,
     priv base: str,
     priv job: str,
     priv target: Target,
 }
 
-priv fn connect(root: str, tmp: str, remote: Remote, cargo_target: str) -> Session
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, aws.runtime.Attempt }
+priv fn connect(root: str, tmp: str, remote: Remote, sync: SyncPolicy) -> Session
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
     let base = remote.base
@@ -121,12 +90,12 @@ priv fn connect(root: str, tmp: str, remote: Remote, cargo_target: str) -> Sessi
         .Lambda(config) => if aws.is_valid_region(config.aws_region) { config.aws_region.clone() } else { "AWS" },
     }
     notice("Remote build · $location · preparing source list")
-    let work = workspace_id(root, remote.cargo)?
+    let work = workspace_id(root, remote.tool)?
     if std.path.is_under_in(std.path.host_flavor(), tmp, root) {
         fail Problem { message: "choose TMPDIR outside the source tree" }
     }
     let started = std.sys.Clock.now()
-    prepare_manifest(root, tmp, remote.cargo, cargo_target)?
+    prepare_manifest(root, tmp, sync)?
     let manifest_ns = std.sys.Clock.now() - started
     let requested = std.sys.Clock.now()
     let host = match remote.target {
@@ -135,15 +104,17 @@ priv fn connect(root: str, tmp: str, remote: Remote, cargo_target: str) -> Sessi
         .Lambda(config) => acquire(config, false)? ?? fail Problem { message: "builder unavailable" },
     }
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
-    let s = Session { host, worker, manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
+    let shared = shared_socket(host)
+    let socket = shared ?? control_path(tmp)
+    let s = Session { host, worker, socket: socket.clone(), shared: shared.is_some(), manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
         source: "$base/workspaces/$work/src", dir: "$base/jobs/$job" }
     s
 }
 
 // Status 75 is retryable only during preflight. Once SSH can have sent
 // "run", even a lost reply or a fetch failure must not replay the build.
-priv fn may_fallback(mode: str, clean: bool, submitted: bool, code: u8) -> bool {
-    mode == "auto" && !clean && !submitted && code == 75
+priv fn may_fallback(mode: str, ready_only: bool, submitted: bool, code: u8) -> bool {
+    mode == "auto" && !ready_only && !submitted && code == 75
 }
 
 priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
@@ -154,7 +125,7 @@ priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
     std.num.parse_u64(value) ?? fail Problem { message: "invalid $name" }
 }
 
-priv fn run(cargo: bool, args: Vec<str>) -> u8
+priv fn run(tool: protocol.Toolchain, args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc, LinuxClock, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
@@ -162,129 +133,106 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     if mode != "always" && mode != "never" && mode != "auto" {
         fail Problem { message: "remote mode must be auto, always or never" }
     }
-    if mode == "never" { return local(cargo, args, "remote mode disabled")? }
+    if mode == "never" { return local(tool, args, "remote mode disabled")? }
 
     let base = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/boiler/worker"
     let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
     let job = std.enc.hex_str(nonce.view_of())
-    let candidate = if cargo { cargo_plan(args, std.sys.Env.var("CARGO_TARGET_DIR")) }
-        else { plan(args, "$base/jobs/$job/out/artifact") }
-    let .Some(p) = candidate else { return local(cargo, args, "local command or flags")? }
-    let clean = cargo && p.args[0] == "clean"
-    let custom = if cargo { cargo_settings() } else { local_settings() }
-    if custom {
-        if cargo && (mode == "always" || clean) { fail Problem { message: "client-specific Cargo settings" } }
-        return local(cargo, args, "client-specific build settings")?
+    let .Some(p) = candidate(tool, args, "$base/jobs/$job/out/artifact") else {
+        return local(tool, args, "local command or flags")?
+    }
+    let ready_only = p.preference is .ReadyOnly
+    if custom_settings(tool, mode == "always" || ready_only)? {
+        return local(tool, args, "client-specific build settings")?
     }
     let .Some(destination) = target()? else {
-        if mode == "auto" { return local(cargo, args, "no remote controller configured")? }
+        if mode == "auto" { return local(tool, args, "no remote controller configured")? }
         fail Problem { message: "set BLOOD_CONTROLLER or configure a remote worker" }
     }
 
     // Invalid resource settings must fail before connecting to the worker.
     let cpus = remote_limit("BOILER_CPUS")?
-    let blood_jobs = if cargo { 7u64 } else { remote_limit("BLOOD_JOBS")? }
-    if cargo && p.cargo_jobs is .None { let _ = remote_limit("CARGO_BUILD_JOBS")? }
-    if cargo && p.args[0] == "build" {
-        p.debug_symbols = match std.sys.Env.var("BOILER_DEBUG_SYMBOLS") {
-            .None => .Auto,
-            .Some("0") => .Off,
-            .Some("1") => .Required,
-            _ => fail Problem { message: "BOILER_DEBUG_SYMBOLS must be 0 or 1" },
-        }
-    }
-
-    let demand = estimated_cpus(cargo, p)
+    configure_plan(mut p)?
+    let demand = estimated_cpus(p)
+    let routing = p.preference
     // A failed remote clean must never delete local artifacts as a fallback.
-    let fallback = may_fallback(mode, clean, false, 75)
+    let fallback = may_fallback(mode, ready_only, false, 75)
     let cwd = std.path.resolve(".")?
-    let root = try { if cargo { cargo_project(cwd, mut p)? } else { project_root(cwd)? } } catch {
+    let decision = resolve_plan(cwd, mut p, cpus) catch {
         Problem { message, .. } => {
-            if fallback { return fallback_local(cargo, args, job, demand, message)? }
+            if fallback { return fallback_local(tool, args, job, demand, message)? }
             fail Problem { message: message.clone() }
         },
         e => fail e,
     }
-    let bootstrap = p.compiler_build &&
-        std.sys.Fs.exists("$root/compiler/package.blood")? && std.sys.Fs.exists("$root/std/package.blood")?
-    if !cargo && std.sys.Env.var("BLOOD_STD_STORE") is .Some(store) {
-        if !bootstrap || !(store.is_empty() || store == "0") { return local(cargo, args, "custom standard library")? }
+    let remote = match move decision {
+        .Local(reason) => return local(tool, args, reason)?,
+        .Remote(plan) => move plan,
     }
-    if bootstrap && (!std.os.linux() || !(std.os.host_arch_raw() is .Some(.X86_64))) { return local(cargo, args, "incompatible compiler seed")? }
-    let seed = if bootstrap { compiler()? } else { "" }
+    let root = remote.root
     let tmp = std.r#test.TempDir.with_prefix("blood-boiler")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let path = tmp.path()
-    let output = if !cargo && p.program is .Some { "$path/program" }
+    let output = if remote.output is .Artifact && p.program is .Some { "$path/program" }
         else if p.output == "" { "" } else { std.path.join(cwd, p.output) }
-    if output != "" && std.sys.Fs.exists(output)? && !(std.sys.Fs.stat(output)?.kind is .File) {
-        fail Problem { message: "output must be a regular file" }
-    }
-    if bootstrap && std.sys.Fs.exists(output)? {
+    let existing = !output.is_empty() && output_file(output)?
+    if !remote.seed.is_empty() && existing {
         let destination = std.sys.Fs.resolve(output)?
-        if destination == seed || destination == std.sys.Fs.resolve(std.sys.Process.self_path()?)? {
+        if destination == remote.seed || destination == std.sys.Fs.resolve(std.sys.Process.self_path()?)? {
             fail Problem { message: "choose a separate output for the new compiler" }
         }
     }
-    // Probe without authorizing a launch. Overlap the CPU sample with the
-    // network call, then serialize only the admission and publication step.
+    // Adaptive commands overlap sampling with a reuse probe. Local-first
+    // commands skip that probe but still need admission. On rejection, acquire
+    // can reuse an existing worker or launch one.
     if mode == "auto" && destination is .Lambda(config) {
-        let first: Option<CpuSample> = if clean { .None } else { cpu_sample() }
-        let ready = acquire(config, true) catch {
-            Problem { message, code } => {
-                if clean { fail Problem { message, code } }
-                return fallback_local(cargo, args, job, demand, message)?
-            },
+        let first: Option<CpuSample> = if ready_only { .None } else { cpu_sample() }
+        let ready: Option<str> = if routing is .Local { .None } else {
+            acquire(config, true) catch {
+                Problem { message, code } => {
+                    if ready_only { fail Problem { message, code } }
+                    return fallback_local(tool, args, job, demand, message)?
+                },
+            }
         }
         if ready is .Some(host) {
             destination = .Ready(host.clone())
         } else {
-            if clean { fail Problem { message: "no remote worker ready" } }
+            if ready_only { fail Problem { message: "no remote worker ready" } }
             let sampled = measure(first)
             let reason = if sampled.is_some() { "local CPU available" } else { "unknown CPU capacity" }
-            let history = history_path(root, cargo, p)
+            let history = history_path(root, p)
             demand = learned_demand(history, demand, sampled)
-            if try_local(cargo, args, job, demand, sampled, reason, .Some(memory_high()), history)? is .Some(code) { return code }
+            if try_local(tool, args, job, demand, sampled, reason, .Some(memory_high()), history)? is .Some(code) { return code }
             notice("Local CPU or memory pressure · requesting a worker")
         }
     }
-    // With --target-dir . the directory also contains the sources.
-    let exclude = if cargo && (cwd == p.cargo_target || std.path.is_under_in(.Posix, cwd, p.cargo_target)) {
-        std.path.join(p.cargo_target, cargo_profile(p.profile))
-    } else { p.cargo_target.clone() }
-    let s = connect(root, path, Remote { cargo, base, job: job.clone(), target: destination }, exclude) catch {
+    let s = connect(root, path, Remote { tool, base, job: job.clone(), target: destination }, remote.sync) catch {
         Problem { message, .. } => {
             if fallback {
-                return fallback_local(cargo, args, job, demand, message)?
+                return fallback_local(tool, args, job, demand, message)?
             }
             fail Problem { message: message.clone() }
         },
         std.sys.IoError { kind, path: problem } => {
             if fallback {
-                return fallback_local(cargo, args, job, demand, "$problem: ${kind.message()}")?
+                return fallback_local(tool, args, job, demand, "$problem: ${kind.message()}")?
             }
             fail std.sys.io(kind, problem)
         },
     }
-    let offline = std.text.lower((std.sys.Env.var("BLOOD_OFFLINE") ?? "").trim())
-    let request = Request {
-        toolchain: if cargo { "cargo" } else { "blood" },
-        cpus, blood_jobs,
-        cargo_env: p.cargo_env.clone(), args: p.args.clone(), cwd: std.path.relative(root, cwd),
-        offline: !cargo && (offline == "1" || offline == "true" || offline == "on" || offline == "yes"),
-    }
     let submitted = false
-    let result = run_session(s, path, move request, mut output, p, seed, mut submitted) catch {
+    let result = run_session(mut s, path, remote, mut output, p, mut submitted) catch {
         Problem { message, code } => {
-            if may_fallback(mode, clean, submitted, code) {
-                return fallback_local(cargo, args, job, demand, message)?
+            if may_fallback(mode, ready_only, submitted, code) {
+                return fallback_local(tool, args, job, demand, message)?
             }
             fail Problem { message, code }
         },
         e => fail e,
     }
     if result == 0 && p.program is .Some(tail) {
-        return inherited(output, tail, p.config.env) catch {
+        return inherited(output, tail, launch_env(p)) catch {
             std.sys.IoError { kind, path: file } => {
                 std.sys.Stdio.eprintln("blood-boiler: $file: ${kind.message()}")
                 if kind is .NotFound { 127u8 } else { 126u8 }
@@ -294,19 +242,22 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     result
 }
 
-/// Install separate copies named blood and cargo. self_path resolves the
+/// Install separate copies named blood, cargo and go. self_path resolves the
 /// user-facing symlink without relying on shell-specific argv[0] behavior.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, LinuxClock, aws.curl.Raw, aws.curl.Signed } {
-        try {
-            let cargo = std.sys.Process.self_path()?.ends_with("/cargo")
-            run(cargo, std.os.args())?
-        } catch {
-            Problem { message, code } => { std.sys.Stdio.eprintln("blood-boiler: $message"); code },
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("blood-boiler: $path: ${kind.message()}")
-                2u8
-            },
+    provide { std.sys.Host, std.os.Libc, LinuxClock, aws.curl.Raw, aws.curl.Signed, Keyring, LinuxRoleCache } {
+        let profile = std.sys.Env.var("AWS_PROFILE") ?? "default"
+        let enabled = std.sys.Env.var("BOILER_SSO_CACHE") != .Some("0")
+        provide { SsoCache(profile, enabled) } {
+            try {
+                run(shim(std.sys.Process.self_path()?), std.os.args())?
+            } catch {
+                Problem { message, code } => { std.sys.Stdio.eprintln("blood-boiler: $message"); code },
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("blood-boiler: $path: ${kind.message()}")
+                    2u8
+                },
+            }
         }
     }
 }

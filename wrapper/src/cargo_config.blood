@@ -56,7 +56,7 @@ priv fn split_profile(manifest: [u8], profile: str, config: CargoConfig) -> bool
 // A separate matching selector lets Cargo combine the debug path mapping
 // with project flags. Remap only debug info, leaving file!() and diagnostics
 // alone. Never send the client's absolute checkout path to the worker.
-priv fn job_config(p: Plan, source: str) -> str {
+priv fn job_config(p: CargoPlan, source: str) -> str {
     let text = p.config.text.clone()
     p.config.split.for_each { name, mode =>
         if name != p.profile || p.debug_symbols is .Off {

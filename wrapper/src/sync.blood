@@ -1,0 +1,212 @@
+namespace wrapper;
+
+// Names are literal and NUL-delimited on both hosts. Do not reuse the
+// escaped rsync filters as an archive file list.
+priv fn fingerprint_name(mut names: std.bytes.Bytes, path: [u8]) {
+    names.push_str("./")
+    names.push_bytes(path)
+    names.push_byte(0)
+}
+
+// Both ends hash the same deterministic archive stream, not a cached remote
+// token. Include modes, symlink targets and subsecond mtimes. Cargo stamps
+// changes on arrival, so its mirror deliberately ignores source mtimes.
+priv const TREE_HASH: str = r#"
+set -o pipefail
+export LC_ALL=C
+unset TAR_OPTIONS POSIXLY_CORRECT
+hash_tree() {
+    local opts=()
+    if [[ $1 == stamp ]]; then opts+=(--mtime=@0); fi
+    # Include the root mode, but not its noisy mtime (e.g. .git changes).
+    {
+        stat -c %a . || return 1
+        sort -zu |
+        tar --no-recursion --null --numeric-owner --owner=0 --group=0 --format=posix \
+            --pax-option=delete=atime,delete=ctime,exthdr.name=%d/PaxHeaders/%f "${opts[@]}" -cf - -T -
+    } | sha256sum
+}
+"#
+
+// The first ten arguments are validated paths, generated IDs, toolchain
+// tokens or hex digests. Rsync supplies its own --server argv after them.
+// Do not consume protocol bytes or emit anything on stdout before exec.
+priv const RESERVE_SOURCE: str = r#"
+worker=$1 work=$2 job=$3 tool=$4 action=$5 version=$6 extra=$7 expected=$8 src=$9 times=${10}
+shift 10
+identity=$(timeout -k 5s 40s "$worker" reserve "$work" "$job" "$tool" </dev/null) || {
+    rc=$?
+    if [[ $rc == 75 ]]; then exit 75; fi
+    exit 77
+}
+if [[ $action != - ]]; then
+    args=("$version")
+    if [[ $extra != - ]]; then args+=("$extra"); fi
+    identity=$(timeout -k 5s 420s "$worker" "$action" "$work" "$job" "${args[@]}" </dev/null) || exit 76
+else
+    [[ $identity =~ ^[0-9a-f]{64}$ ]] || exit 76
+fi
+if [[ $expected != - ]]; then
+    actual=$(printf %s "$identity" | sha256sum) || exit 76
+    [[ ${actual%% *} == "$expected" ]] || exit 76
+fi
+if (( $# )); then
+    [[ $1 == --server ]] || exit 78
+    exec rsync "$@"
+fi
+# Inspect every entry, including generated files absent from the client.
+# Any unreadable or unsupported entry requires the normal checksum sync.
+cd "$src" || exit 0
+special=$(find . -mindepth 1 ! -type f ! -type d ! -type l -print -quit) || exit 0
+[[ -z $special ]] || exit 0
+digest=$(find . -mindepth 1 -print0 | hash_tree "$times") || exit 0
+printf %s "${digest%% *}"
+"#
+
+priv fn time_policy(sync: SyncPolicy) -> str {
+    if sync.preserve_times { "preserve" } else { "stamp" }
+}
+
+priv fn tree_digest(root: str, tmp: str, sync: SyncPolicy) -> str needs { std.sys.Process } {
+    let script = TREE_HASH.clone()
+    script.push(r#"hash_tree "$1" < "$2""#)
+    let cmd = std.sys.argv_command(["bash", "-c", script, "fingerprint", time_policy(sync), "$tmp/names"])
+    std.sys.in_dir(mut cmd, root)
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let result = std.sys.Process.run_status(cmd) ?? return ""
+    if status(result.status) != 0 { return "" }
+    let digest = result.stdout.split(" ")[0]
+    if valid_digest(digest) { digest.clone() } else { "" }
+}
+
+priv fn fingerprint_path(root: str, work: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? return ""
+    let dir = "$home/.cache/blood-boiler/sources"
+    if !home.starts_with("/") || std.path.is_under_in(.Posix, dir, root) { return "" }
+    "$dir/$work"
+}
+
+priv fn remember_tree(path: str, digest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? return
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(digest))?
+}
+
+priv fn reservation(s: Session, remote: RemotePlan, probe: Probe, expected: str) -> str {
+    let action = if probe.action.is_empty() { "-" } else { probe.action.clone() }
+    let version = probe.args.get_cloned(0) ?? "-"
+    let extra = probe.args.get_cloned(1) ?? "-"
+    let times = time_policy(remote.sync)
+    let args = "${s.worker} ${s.work} ${s.job} ${remote.request.toolchain} $action $version $extra $expected ${s.source} $times"
+    "bash -c '$TREE_HASH$RESERVE_SOURCE' boiler-sync $args"
+}
+
+// With no local match, rsync opens the SSH channel and the worker enters
+// server mode only after preflight. On an expected hit we need just stdout.
+priv fn reserve_source(s: Session, tmp: str, watch: std.sys.SignalWatcher, mut pulse: Pulse,
+    sync: SyncPolicy, server: str, compare: bool) -> std.sys.Output
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, Problem } {
+    let record = "$tmp/ssh-status"
+    let argv = if compare {
+        let words = ssh_command(s)
+        words.push(server.clone())
+        move words
+    } else {
+        std.sys.write_text(record, "")?
+        let words: Vec<str> = ["env", "BOILER_SSH_STATUS=$record"]
+        for word in source_command(s.root, tmp, "${s.host}:${s.source}", sync, s.socket, s.shared, server) {
+            words.push(word.clone())
+        }
+        move words
+    }
+    let cmd = std.sys.argv_command(argv)
+    // Limit the remote preflight commands above. The transfer itself may
+    // take arbitrarily long as long as the client can renew the lease.
+    pulse = reservation_pulse(std.sys.Clock.now())
+    let reply = supervised(s, watch, mut pulse, cmd, .Capture, if compare { .Inherit } else { .Capture })?
+    pulse.next = std.num.min(pulse.next, std.sys.Clock.now() + 20_000_000_000)
+    let result = status(reply.status)
+    if !compare && result != 0 {
+        // Only interpret preflight signals. A successful remote command
+        // must never mask a local rsync failure.
+        result = match read_small(record).trim() {
+            "75" => 75u8, "76" => 76u8, "77" => 77u8, "255" => 255u8,
+            _ => result,
+        }
+    }
+    if result != 75 && result != 76 && !reply.stderr.is_empty() { std.sys.Stdio.eprintln(reply.stderr.trim()) }
+    reply.status = .Code { code: result }
+    reply
+}
+
+@derive(Copy, Eq)
+priv enum SourceStep { Uploaded, Matched, Repair, Busy, Reconnect, Failed }
+
+// A successful combined rsync has already installed the tree. A successful
+// probe only holds the lease, and needs independent evidence of equality.
+priv fn source_step(code: u8, shared: bool, compare: bool, digest: str, reply: str) -> SourceStep {
+    if code == 75 { return .Busy }
+    if code == 255 && shared { return .Reconnect }
+    if code != 0 { return .Failed }
+    if !compare { return .Uploaded }
+    if !digest.is_empty() && reply == digest { .Matched } else { .Repair }
+}
+
+priv fn sync_workspace(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, mut pulse: Pulse,
+    remote: RemotePlan, probe: Probe)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, Problem } {
+    let path = fingerprint_path(s.root, s.work)
+    let digest = if path.is_empty() { "" } else { tree_digest(s.root, tmp, remote.sync) }
+    // Local history only selects a transport. It never authorizes a skip.
+    let compare = !digest.is_empty() && read_small(path) == digest
+    let expected = expected_identity(probe, remote.seed)?
+    let server = reservation(s, remote, probe, expected)
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    let retries = 0u64
+    let route = "reservation + rsync"
+    loop {
+        let reply = reserve_source(s, tmp, watch, mut pulse, remote.sync, server, compare)?
+        let result = status(reply.status)
+        let step = source_step(result, s.shared, compare, digest, reply.stdout)
+        if step is .Uploaded { break }
+        if step is .Matched { route = "fingerprint matched"; break }
+        if step is .Repair {
+            route = "fingerprint mismatch + rsync"
+            upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync, s.socket, s.shared))?
+            break
+        }
+        if step is .Reconnect {
+            // A dying master can lose a reservation reply. Reconcile that
+            // job over a fresh connection before retrying preflight once.
+            s.shared = false
+            s.socket = control_path(tmp)
+            let cancelled = call(s, "cancel") ?? 1u8
+            if cancelled == 0 || cancelled == 2 { continue }
+        }
+        if result == 76 {
+            let cause = if probe.label.is_empty() { "worker compiler differs from BLOOD_REAL, update the deployed toolchain" }
+                else { "worker cannot provide matching ${probe.label}" }
+            fail Problem { message: cause, code: 75 }
+        }
+        if result == 77 || result == 255 { fail Problem { message: "cannot prepare remote workspace ($result)", code: 75 } }
+        if !(step is .Busy) { fail Problem { message: "source sync failed ($result)" } }
+        if retries == 2 { notice("Waiting for the remote workspace to become available…") }
+        if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy", code: 75 } }
+        // Concurrent workspaces can briefly contend on the worker admission gate.
+        // Give that lock time to clear before backing off for a busy workspace.
+        std.sys.Clock.sleep(std.time.millis(match retries { 0 => 50, 1 => 200, _ => 2000 }))
+        retries += 1
+    }
+    if !digest.is_empty() && !compare {
+        // A read-only cache only costs another rsync next time.
+        let _ = try { remember_tree(path, digest)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let total = elapsed(std.sys.Clock.now() - s.requested + s.manifest_ns)
+    let detail = if std.sys.Env.var("BLOOD_BOILER_TIMING") == .Some("1") {
+        " (manifest ${elapsed(s.manifest_ns)}, $route)"
+    } else { "" }
+    notice("Worker ready · $total · source synced$detail")
+}

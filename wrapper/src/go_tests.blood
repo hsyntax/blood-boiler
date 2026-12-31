@@ -1,0 +1,129 @@
+namespace wrapper;
+
+test "Go plans isolate client output and normalize job limits" {
+    let .Some(p) = go_plan(["build", "-p", "2", "-buildvcs=false", "-o=out app", "./cmd/app"]) else { assert false; return }
+    assert p.output == "out app"
+    assert p.args == ["build", "-buildvcs=false", "./cmd/app"]
+    assert p.details is .Go(g) && g.jobs == 2
+    assert p.demand == 2
+    assert go_plan(["build", "./..."]) is .Some
+    assert go_plan(["vet", "-p=1", "./..."]) is .Some(v) && v.args == ["vet", "./..."]
+    assert go_plan(["test", "./one", "-count", "1"]) is .Some(t) && (t.details is .Go(q) && q.focused)
+    assert go_plan(["test", "-race", "-run=^TestA$", "-count=1", "./..."]) is .Some(r) &&
+        (r.details is .Go(d) && d.race && !d.focused)
+}
+
+test "Go keeps side effects, ambiguous paths and unsupported arguments local" {
+    let cases: Vec<Vec<str>> = [["mod", "tidy"], ["install", "./..."], ["list"], ["generate"], ["run", "."],
+            ["test", "-args", "-p", "1"], ["test", "./../outside"], ["test", "/tmp/x"], ["test", "./file.go"],
+            ["test", "-count"], ["test", "-coverprofile=out"], ["test", "-c"], ["test", "-p=8"],
+            ["test", "-p=0"], ["test", "-p", "1", "-p=2"], ["vet", "-vettool=tool"], ["build", "-toolexec=tool"],
+            ["build", "-o", "."], ["build", "-o=.."], ["build", "-o", "out/"], ["build", "-o", "out", "./..."], ["build", ".", "-o", "out"]]
+    for args in cases {
+        assert go_plan(args) is .None
+    }
+}
+
+test "Go project settings include values persisted by go env -w" {
+    let raw = r#"{"GOOS":"linux","GOARCH":"amd64","GOAMD64":"v1","GOSUMDB":"sum.golang.org","GOPROXY":"https://proxy.golang.org,direct","GOVERSION":"go1.25.0","GOFLAGS":"","GOPRIVATE":""}"#
+    assert (try go_env(raw)).is_ok()
+    for altered in [raw.replace("amd64", "arm64"), raw.replace("go1.25.0", "go1.25rc1"),
+            raw.replace(r#""GOFLAGS":"""#, r#""GOFLAGS":"-race""#), raw.replace(r#""GOPRIVATE":"""#, r#""GOPRIVATE":"internal""#)] {
+        assert (try go_env(altered)).is_err()
+    }
+}
+
+test "Go relative replacements are resolved against each module inside the workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("go-workspace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/a")?
+        std.sys.Fs.make_dir_all("$root/b")?
+        assert go_member(root, "$root/a", "../b")? == "$root/b"
+        assert go_member(root, root, ".")? == root
+        assert (try go_member(root, "$root/a", "../..")).is_err()
+        assert (try go_member(root, root, "$root/a")).is_err()
+    }
+}
+
+test "Go native overrides from the shell and GOENV stay local" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("go-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/env"
+        provide { std.sys.Env.Test } {
+            std.sys.write_text(file, "CGO_ENABLED=0\nGOPATH=/tmp/go\n")?
+            go_overrides(file)?
+            std.sys.write_text(file, "  CC=clang\n")?
+            let persisted: Option<()> = try go_overrides(file)
+            assert persisted.is_none()
+            std.sys.Env.Test.set("CGO_LDFLAGS", "-L/tmp/example")
+            let direct: Option<()> = try go_overrides("")
+            assert direct.is_none()
+        }
+    }
+}
+
+test "generated Go plans preserve argv and isolate scheduling and artifact controls across JSON" {
+    verify.property(seed: 720, trials: 512) { mut t =>
+        let verb = match t.pick(3) { 0 => "test", 1 => "build", _ => "vet" }
+        let race = t.bool()
+        let jobs = t.pick(8)
+        let shape = t.pick(4)
+        let output = verb == "build" && shape < 2 && t.bool()
+        let path = if output { "out/cli ${t.pick(500)}=app" } else { "" }
+        let args: Vec<str> = [verb.clone()]
+        let expected: Vec<str> = [verb.clone()]
+        if jobs > 0 {
+            if t.bool() { args.push("-p"); args.push("$jobs") } else { args.push("-p=$jobs") }
+        }
+        if output {
+            if t.bool() { args.push("-o"); args.push(path.clone()) } else { args.push("-o=$path") }
+            args.push("-buildvcs=false")
+            expected.push("-buildvcs=false")
+        }
+        if race { args.push("-race"); expected.push("-race") }
+        if verb == "test" {
+            let run = "-run=^${t.utf8(24)}$"
+            args.push(run.clone())
+            expected.push(run.clone())
+        }
+        let packages: Vec<str> = match shape {
+            0 => [], 1 => ["./pkg${t.pick(50)}/"], 2 => ["./..."], _ => ["./a", "./b"],
+        }
+        for pkg in packages { args.push(pkg.clone()); expected.push(pkg.clone()) }
+        let .Some(plan) = go_plan(args) else { return false }
+        let .Go(g) = plan.details else { return false }
+        let r = protocol.Request { toolchain: "go", args: plan.args.clone(), cwd: ".", go_version: "go1.27.5",
+            go_jobs: g.jobs, go_cgo: race, go_output: !plan.output.is_empty() }
+        let wire = std.json.decode<protocol.Request>(std.json.encode(r)) ?? return false
+        let reuse = verb == "build" || (race && shape >= 2)
+        let demand = if jobs > 0 { jobs } else if race { 6u64 } else if verb == "test" && shape < 2 { 2u64 } else { 4u64 }
+        protocol.valid_go_args(wire) && wire.args == expected && wire.go_jobs == jobs && wire.go_output == output &&
+            plan.output == path && g.focused == (shape < 2) && g.race == race && plan.demand == demand &&
+            (plan.preference is .Adaptive) == reuse
+    }
+}
+
+test "generated Go requests reject duplicate controls, escaping packages and incompatible wire options" {
+    verify.property(seed: 721, trials: 256) { mut t =>
+        let jobs = 1 + t.pick(7)
+        let name = "pkg${t.pick(100)}"
+        let r = protocol.Request { toolchain: "go", cwd: ".", args: ["test", "-race", "./$name"] }
+        if protocol.valid_go_args(r) { return false }
+        r.go_cgo = true
+        if !protocol.valid_go_args(r) { return false }
+        r.args.push("-p=$jobs")
+        if protocol.valid_go_args(r) { return false }
+        r.go_output = true
+        r.args = ["build", "-buildvcs=false", "./$name", "./other"]
+        !protocol.valid_go_args(r) &&
+            go_plan(["test", "-p", "$jobs", "-p=$jobs", "."]).is_none() &&
+            go_plan(["test", "-p=${8 + t.pick(100)}", "."]).is_none() &&
+            go_plan(["build", "-o=$name", "-o", "second", "."]).is_none() &&
+            go_plan(["build", "-o=$name/..", "."]).is_none() &&
+            go_plan(["build", "-o", "$name/.", "."]).is_none() &&
+            go_plan(["test", "./$name/../other"]).is_none() && go_plan(["test", "./$name.go"]).is_none()
+    }
+}

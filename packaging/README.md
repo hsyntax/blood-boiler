@@ -17,7 +17,7 @@ Without a remote target, `auto` runs locally.
 
 ```sh
 (
-  for component in controller worker cache wrapper; do
+  for component in controller worker cache wrapper protocol; do
     (cd "$component" && blood pkg fetch && blood test src/ && blood check src/ && blood lint src/) || exit 1
   done
 )
@@ -38,7 +38,7 @@ done
 ```
 
 - [Deploy with Terraform](../infra/README.md#prerequisites) using `dist/worker`, `dist/cache`, `dist/toolchain.tar.zst` and the [controller image](../infra/README.md#provision) built from `controller/bootstrap` with Docker Buildx.
-- [Install the clients](../wrapper/README.md) from `dist/blood` and `dist/cargo`.
+- [Install the clients](../wrapper/README.md) from `dist/blood`, `dist/cargo` and `dist/go`.
 
 For compiler upgrades, repackage and apply Terraform between worker generations. Each toolchain digest gets a separate S3 cache. [Building Blood](../wrapper/README.md#build-blood-from-source) uses the client’s seed and the checkout’s standard library.
 

@@ -5,22 +5,22 @@ test "local CPU estimates use parsed verbs, profiles and explicit job precedence
         for verb in ["check", "clippy", "test", "build", "run"] {
             let .Some(p) = cargo_plan([verb.clone()]) else { assert false; return }
             let expected = if verb == "check" || verb == "clippy" { 2u64 } else { 4u64 }
-            assert estimated_cpus(true, p) == expected
+            assert estimated_cpus(p) == expected
         }
         for flag in ["-r", "--release", "--profile=release"] {
             let .Some(p) = cargo_plan(["+stable", "build", flag.clone()]) else { assert false; return }
-            assert estimated_cpus(true, p) == 6
+            assert estimated_cpus(p) == 6
         }
-        let .Some(check) = plan(["--json", "check"], "/artifact") else { assert false; return }
-        let .Some(build) = plan(["build", "app.main", "-o", "app"], "/artifact") else { assert false; return }
-        let .Some(testing) = plan(["test", "-k", "check"], "/artifact") else { assert false; return }
-        assert estimated_cpus(false, check) == 2 && estimated_cpus(false, build) == 4 && estimated_cpus(false, testing) == 4
+        let .Some(check) = blood_plan(["--json", "check"], "/artifact") else { assert false; return }
+        let .Some(build) = blood_plan(["build", "app.main", "-o", "app"], "/artifact") else { assert false; return }
+        let .Some(testing) = blood_plan(["test", "-k", "check"], "/artifact") else { assert false; return }
+        assert estimated_cpus(check) == 2 && estimated_cpus(build) == 4 && estimated_cpus(testing) == 4
         std.sys.Env.Test.set("BLOOD_JOBS", "1")
-        assert estimated_cpus(false, build) == 1
+        assert estimated_cpus(build) == 1
         std.sys.Env.Test.set("CARGO_BUILD_JOBS", "6")
         let .Some(cli) = cargo_plan(["test", "-j3", "--", "-j7"]) else { assert false; return }
         let .Some(env) = cargo_plan(["check"]) else { assert false; return }
-        assert estimated_cpus(true, cli) == 3 && estimated_cpus(true, env) == 6
+        assert estimated_cpus(cli) == 3 && estimated_cpus(env) == 6
     }
 }
 

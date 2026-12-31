@@ -2,128 +2,17 @@ namespace wrapper;
 
 priv struct Problem { priv message: str, priv code: u8 = 2 }
 
-@derive(std.Json)
-priv struct Request {
-    priv toolchain: str = "blood",
-    priv cpus: u64 = 7,
-    priv blood_jobs: u64 = 7,
-    priv cargo_env: Vec<str> = [],
-    priv args: Vec<str>,
-    priv cwd: str,
-    priv offline: bool = false,
-}
-
 priv struct Plan {
     priv verb: str = "",
     priv demand: u64 = 4,
-    priv config: CargoConfig = CargoConfig {},
-    priv debug_symbols: DebugSymbols = .Off,
-    priv selector: str = "",
-    priv cargo_target: str = "",
-    priv cargo_jobs: Option<str> = .None,
-    priv profile: str = "dev",
-    priv manifest: str = "",
-    priv cargo_env: Vec<str> = [],
-    priv rust: str = "",
-    priv identity: str = "",
+    priv preference: Preference = .Adaptive,
+    priv details: ToolchainPlan,
     priv args: Vec<str>,
     priv output: str,
-    priv compiler_build: bool = false,
     priv program: Option<Vec<str>> = .None,
 }
 
-/// Arguments after "--" stay on the client.
-priv fn run_plan(args: Vec<str>, artifact: str) -> Option<Plan> {
-    let entry: str = ""
-    let mode: str = ""
-    let tail = args.len()
-    for i in 1..args.len() {
-        let a = args[i]
-        if a == "--" { tail = i + 1; break }
-        if a == "--dev" || a == "--release" {
-            if mode != "" { return .None }
-            mode = a.clone()
-            continue
-        }
-        if entry != "" || a.is_empty() || a.starts_with("-") || a.contains("/") ||
-            a.contains("\\") || a.ends_with(".blood") || !a.contains(".") { return .None }
-        entry = a.clone()
-    }
-    if entry == "" { return .None }
-    if mode == "" { mode = "--dev" }
-    .Some(Plan { args: ["build", mode, entry, "-o", artifact.clone()], output: "",
-        program: .Some(args.slice(tail, args.len())) })
-}
-
-/// Commands with side effects outside the result file, local history, named stores,
-/// stdin input or unrecognized flags stay with the original compiler.
-priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
-    if args.len() == 0 { return .None }
-    if args[0] == "run" {
-        if !std.os.linux() || !(std.os.host_arch_raw() is .Some(.X86_64)) { return .None }
-        return run_plan(args, artifact)
-    }
-    let words: Vec<str> = []
-    let verb: str = ""
-    let output: str = ""
-    let compiler_build = false
-    let profile: str = ""
-    let flags: Vec<str> = [
-        "--all-errors", "--json", "--no-color", "--self-profile", "--self-profile-json",
-        "--all-reaching", "--exact", "--list", "--show-output", "--trace", "--guard",
-        "--fail-fast", "-x", "--dead", "--dev", "--release", "--asan", "--tsan", "--ubsan",
-        "--symbols", "--hw", "--alloc", "--heap-live", "--sample", "--lines", "--prove",
-        "--asm", "--mca", "--no-checksum",
-    ]
-    let values: Vec<str> = [
-        "--color", "--format", "--opt", "--lto", "--target", "-k", "--tag", "--skip-tag",
-        "--seed", "--seeds", "--fuzz", "--replay", "--trials", "--shrink-probes", "--engine",
-        "--timeout", "--slowest", "--entry", "--samples", "--warmup-ms", "--min-ms",
-        "--callers", "--sampler", "--threads", "--fn", "--limit", "--runs", "--warmup",
-        "--allow-exit", "--bytes",
-    ]
-    let i = 0u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "-o" || a.starts_with("-o=") {
-            if verb != "build" || output != "" { return .None }
-            if a == "-o" {
-                i += 1
-                if i == args.len() { return .None }
-                output = args[i].clone()
-            } else { output = a[3u64..a.len()].clone() }
-            if output == "" || output.starts_with("-") || output.ends_with("/") { return .None }
-            words.push("-o")
-            words.push(artifact.clone())
-        } else if a.starts_with("-") {
-            words.push(a.clone())
-            if a == "--release" { profile = "release" }
-            if a == "--dev" { profile = "dev" }
-            if values.contains(a) {
-                i += 1
-                if i == args.len() { return .None }
-                words.push(args[i].clone())
-            } else if !flags.contains(a) && a != "--guard=underflow" {
-                let parts = a.split("=")
-                if parts.len() < 2 || !values.contains(parts[0]) { return .None }
-            }
-        } else {
-            if verb == "" {
-                let verbs: Vec<str> = ["test", "check", "lint", "bench", "profile", "build"]
-                if !verbs.contains(a) { return .None }
-                verb = a.clone()
-            }
-            if std.path.is_abs(a) || a.split("/").contains("..") { return .None }
-            if verb == "build" && a == "blood.drive.main" { compiler_build = true }
-            words.push(a.clone())
-        }
-        i += 1
-    }
-    if verb == "" || (verb == "build" && output == "") { return .None }
-    if profile == "" { profile = if verb == "build" { "release" } else { "dev" } }
-    let demand = if verb == "check" || verb == "lint" { 2u64 } else { 4u64 }
-    .Some(Plan { args: words, output, compiler_build, demand, verb, profile })
-}
+priv enum ToolchainPlan { Blood(BloodPlan), Cargo(CargoPlan), Go(GoPlan) }
 
 /// SSH passes these paths to a shell. Keep compiler flags and local output paths out of it.
 priv fn safe_path(s: str) -> bool {
@@ -144,15 +33,49 @@ priv fn safe_host(s: str) -> bool {
     true
 }
 
-priv fn project_root(start: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let dir = start.clone()
-    let package: Option<str> = .None
-    loop {
-        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? { return dir }
-        if package is .None && std.sys.Fs.exists(std.path.join(dir, "package.blood"))? {
-            package = .Some(dir.clone())
+priv struct SyncPolicy {
+    priv exclude: str = "",
+    priv patterns: Vec<str> = [],
+    priv ignored_dir: str = "",
+    priv translated: str = "",
+    priv required: str = "",
+    priv cache_tags: bool = false,
+    priv preserve_times: bool = true,
+}
+
+@derive(Copy)
+priv enum OutputPolicy { Stream, Artifact, Binaries }
+
+priv enum ExecutionPlan { Local(str), Remote(RemotePlan) }
+
+priv struct RemotePlan {
+    priv root: str,
+    priv sync: SyncPolicy = SyncPolicy {},
+    priv output: OutputPolicy = .Stream,
+    priv create_output_dirs: bool = false,
+    priv seed: str = "",
+    priv request: protocol.Request,
+}
+
+/// Fold relative components even for directories that don't exist yet.
+/// Refuse symlink redirects before using the path for source selection.
+priv fn local_output_dir(cwd: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let walk = std.path.resolve_start(cwd, path)
+    while std.path.resolve_next(mut walk) is .Some(dir) {
+        let entry = std.sys.Fs.lstat(dir) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            e => fail e,
         }
-        dir = std.path.parent(dir) ?? break
+        if !(entry.kind is .Dir) { fail std.sys.io(.Invalid, "unsafe output directory: $dir") }
     }
-    package ?? fail Problem { message: "no enclosing Blood project" }
+    std.path.resolve_finish(walk)
+}
+
+priv fn output_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let file = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail e,
+    }
+    if !(file.kind is .File) { fail Problem { message: "unsafe output file: $path" } }
+    true
 }

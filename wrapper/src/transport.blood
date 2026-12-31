@@ -15,12 +15,98 @@ priv fn stream(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.I
     status(std.sys.Process.run_status(cmd)?.status)
 }
 
-// rsync's '-l builder' form is unsupported by tailscale ssh. This fixed
-// adapter prepends the user to argv[1]. It never evaluates input as code.
-priv const RSH: str = "sh -c 'exec tailscale ssh \"builder@$$@\"' rsh"
+// The socket lives only in this job's mode-0700 temp directory. Leave room
+// for OpenSSH's temporary bind suffix. Avoid ssh_config expansion of % and $.
+priv fn control_path(tmp: str) -> str {
+    let path = "$tmp/ssh"
+    if safe_path(path) && path.len() <= 88 { path } else { "" }
+}
+
+// Bind a reusable connection to the current Tailscale peer, including its
+// node key. An address alone can be reassigned to a replacement worker.
+priv fn peer_socket(dir: str, host: str, reply: str) -> Option<str> {
+    let node = std.json.Cursor.new(reply).field("Node") ?? return .None
+    let id = (node.field("StableID") ?? return .None).as_str() ?? return .None
+    let key = (node.field("Key") ?? return .None).as_str() ?? return .None
+    if id.is_empty() || key.is_empty() { return .None }
+    let parts: Vec<str> = [host.clone(), id.clone(), key.clone()]
+    let bytes = std.bytes.of_str(std.json.encode(parts))
+    let digest = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    .Some("$dir/blood-boiler-${digest[0..32]}")
+}
+
+priv fn shared_socket(host: str) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    // Never trust a project directory, TMPDIR or a symlink for shared sockets.
+    let uid = std.os.current_euid() ?? return .None
+    let dir = "/run/user/$uid"
+    let st = std.os.lstat(dir) ?? return .None
+    if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) != 0o40700 { return .None }
+    let cmd = std.sys.argv_command(["tailscale", "whois", "--json", host.clone()])
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let reply = std.sys.Process.run_status(cmd) ?? return .None
+    if status(reply.status) != 0 { return .None }
+    peer_socket(dir, host, reply.stdout)
+}
+
+// Start the shared master and its ProxyCommand outside every supervised
+// process group. Concurrent starters may reuse the winner or run "true" on
+// a separate connection. Neither leaves an unbounded forwarding process.
+priv fn start_master(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Process } fails { Problem } {
+    if std.sys.Fs.exists(s.socket) ?? false { return true }
+    let cmd = std.sys.argv_command(["setsid", "--fork", "--wait", "tailscale", "ssh", "builder@${s.host}",
+        "-oControlPath=${s.socket}", "-oControlMaster=auto", "-oControlPersist=20s",
+        "-oConnectTimeout=40", "-fn", "true"])
+    std.sys.timeout(mut cmd, 45_000_000_000)
+    let result = supervised(s, watch, mut pulse, cmd, .Null, .Null) catch {
+        std.sys.IoError { .. } => return false,
+        e => fail e,
+    }
+    status(result.status) == 0
+}
+
+priv fn ssh_options(socket: str, shared: bool) -> Vec<str> {
+    if socket.is_empty() { return [] }
+    // A shared socket can disappear between lookup and use. Only private
+    // sockets may create a new master inside a cancellable process group.
+    let mode = if shared { "no" } else { "auto" }
+    ["-oControlPath=$socket", "-oControlMaster=$mode", "-oControlPersist=20s"]
+}
+
+// Tailscale resolves the node and checks the host key. Its ssh subcommand
+// forwards options after the destination to the system OpenSSH client.
+priv fn ssh_command(s: Session) -> Vec<str> {
+    let cmd: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
+    for opt in ssh_options(s.socket, s.shared) { cmd.push(opt.clone()) }
+    cmd
+}
+
+// rsync passes host and server arguments separately. Only the validated
+// socket path enters this fixed shell program. Never evaluate rsync's argv.
+priv fn rsync_shell(socket: str, shared: bool = false, preflight: bool = false) -> str {
+    let options = std.text.join(ssh_options(socket, shared), " ")
+    // Rsync can turn an early remote exit into protocol error 12. Keep
+    // SSH's actual status in the private job directory before closing stdout.
+    if preflight {
+        return "sh -c 'dst=builder@$$1; shift; tailscale ssh \"$$dst\" $options \"$$@\"; rc=$$?; echo $$rc > \"$$BOILER_SSH_STATUS\"; exit $$rc' rsh"
+    }
+    "sh -c 'dst=builder@$$1; shift; exec tailscale ssh \"$$dst\" $options \"$$@\"' rsh"
+}
+
+priv fn close_master(s: Session) needs { std.sys.Process, std.sys.Fs } {
+    if s.shared || s.socket.is_empty() || !(std.sys.Fs.exists(s.socket) ?? false) { return }
+    let cmd = std.sys.argv_command(["ssh", "-F", "/dev/null", "-S", s.socket.clone(), "-O", "exit", "builder@${s.host}"])
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    // A dead master may already have removed its socket. ControlPersist also
+    // bounds the lifetime if the exit request cannot be delivered.
+    let _ = std.sys.Process.run_status(cmd) ?? return
+}
 
 priv struct Session {
     priv host: str,
+    priv socket: str,
+    priv shared: bool,
     priv worker: str,
     priv manifest_ns: u64,
     priv requested: u64,
@@ -32,7 +118,9 @@ priv struct Session {
 }
 
 priv fn action_command(s: Session, action: str) -> std.sys.Command {
-    std.sys.argv_command(["tailscale", "ssh", "builder@${s.host}", s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()])
+    let cmd = ssh_command(s)
+    for word in [s.worker.clone(), action.clone(), s.work.clone(), s.job.clone()] { cmd.push(word.clone()) }
+    std.sys.argv_command(cmd)
 }
 
 priv fn call(s: Session, action: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
@@ -48,6 +136,15 @@ priv fn release(s: Session, action: str) needs { std.sys.Process, std.sys.Stdio 
     }
 }
 
+// A failed shared channel must not be responsible for stopping its job.
+priv fn cancel_job(mut s: Session, tmp: str) needs { std.sys.Process, std.sys.Stdio } {
+    if s.shared {
+        s.shared = false
+        s.socket = control_path(tmp)
+    }
+    release(s, "cancel")
+}
+
 priv fn interrupted(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError, Problem } {
     if std.sys.Signals.try_recv(watch)? is .Some(signal) {
         fail Problem { message: "interrupted", code: (128 + std.sys.Signal.number(signal)).to_u8() }
@@ -57,14 +154,24 @@ priv fn interrupted(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fail
 @derive(Copy)
 priv struct Pulse { priv next: u64 = 0, priv missed: bool = false }
 
+// A new attempt may still be establishing SSH. Allow the initial 40s
+// connection budget before renewal, while staying inside the 90s lease.
+priv fn reservation_pulse(now: u64) -> Pulse { Pulse { next: now + 45_000_000_000 } }
+
+priv fn record_renewal(mut pulse: Pulse, now: u64, renewed: bool) fails { Problem } {
+    if !renewed && pulse.missed { fail Problem { message: "lost remote lease", code: 75 } }
+    pulse.missed = !renewed
+    pulse.next = now + if renewed { 20_000_000_000u64 } else { 2_000_000_000u64 }
+}
+
 /// Watch the entire rsync/SSH process group. A client killed without a chance
 /// to send cancel also stops renewing, so its remote job will be reaped.
 priv fn supervised(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse,
-    cmd: std.sys.Command, capture: bool) -> std.sys.Output
+    cmd: std.sys.Command, stdout: std.sys.Stream, stderr: std.sys.Stream = .Inherit) -> std.sys.Output
     needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
     interrupted(watch)?
     let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: if capture { .Capture } else { .Inherit }, stderr: .Inherit,
+        stdin: .Null, stdout: stdout.clone(), stderr: stderr.clone(),
         own_group: true, reset_sigpipe: true,
     }
     let child = std.sys.spawn_io(cmd, opts)?
@@ -81,41 +188,15 @@ priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut 
         if std.sys.IoChild.wait_within(mut child, 100_000_000)? is .Some { break }
         if pulse.next != 0 && std.sys.Clock.now() >= pulse.next {
             let renewed = (call(s, "renew") ?? 1u8) == 0
-            if !renewed && pulse.missed { fail Problem { message: "lost remote lease" } }
-            pulse.missed = !renewed
-            pulse.next = std.sys.Clock.now() + if renewed { 20_000_000_000u64 } else { 2_000_000_000u64 }
+            record_renewal(mut pulse, std.sys.Clock.now(), renewed)?
         }
-    }
-}
-
-priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, cargo: bool) -> str
-    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError, Problem } {
-    let deadline = std.sys.Clock.now() + 600_000_000_000
-    let waiting = false
-    loop {
-        let cmd = action_command(s, "reserve")
-        if cargo { cmd.args.push("cargo") }
-        std.sys.timeout(mut cmd, 40_000_000_000)
-        let reply = supervised(s, watch, mut pulse, cmd, true)?
-        let result = status(reply.status)
-        if result == 0 {
-            pulse.next = std.sys.Clock.now() + 20_000_000_000
-            return reply.stdout.trim()
-        }
-        if result != 75 { fail Problem { message: "cannot prepare remote workspace ($result)", code: 75 } }
-        if !waiting {
-            notice("Waiting for the remote workspace to become available…")
-            waiting = true
-        }
-        if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy", code: 75 } }
-        std.sys.Clock.sleep(std.time.millis(2000))
     }
 }
 
 priv fn upload(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, args: Vec<str>)
     needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
     let cmd = std.sys.argv_command(args)
-    let result = status(supervised(s, watch, mut pulse, cmd, false)?.status)
+    let result = status(supervised(s, watch, mut pulse, cmd, .Inherit)?.status)
     if result != 0 { fail Problem { message: "rsync failed ($result)" } }
 }
 
@@ -160,7 +241,7 @@ priv fn selected_file(root: str, name: [u8]) -> bool
 }
 
 /// Adjacent Git entries often share the whole directory prefix.
-priv fn source_rules(root: str, files: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+priv fn source_rules(root: str, files: Vec<u8>, mut names: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let rules = std.bytes.Bytes.with_capacity(files.len())
     let start: u64 = 0
     let previous: u64 = 0
@@ -171,9 +252,18 @@ priv fn source_rules(root: str, files: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } 
         if end > start && files[end - 1] != '/' && selected_file(root, name)? {
             let shared = std.bytes.common_prefix_len(files.view_range(previous, previous_end), name)
             for i in shared..name.len {
-                if name[i] == '/' { include_path(mut rules, name[0..i + 1]) }
+                if name[i] == '/' {
+                    let parent = name[0..i]
+                    // A tracked directory may have been replaced by a symlink.
+                    // Never let the fingerprint reader traverse it.
+                    let info = std.sys.Fs.stat_os(std.path.OsPath.from_str(root).join(parent))?
+                    if !(info.kind is .Dir) { fail Problem { message: "source path crosses a symlink" } }
+                    include_path(mut rules, name[0..i + 1])
+                    fingerprint_name(mut names, parent)
+                }
             }
             include_path(mut rules, name)
+            fingerprint_name(mut names, name)
             previous = start
             previous_end = end
         }
@@ -182,21 +272,17 @@ priv fn source_rules(root: str, files: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } 
     rules.into_vec()
 }
 
-priv fn exclusions(cargo: bool) -> Vec<str> {
+priv fn exclusions(sync: SyncPolicy) -> Vec<str> {
     let patterns: Vec<str> = [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
         "*.key", "*.p12", "*.pfx", "*.tfstate*", ".netrc", ".npmrc", "id_rsa*", "id_ed25519*",
         "credentials", "credentials.json", "credentials.toml"]
-    if cargo {
-        patterns.push("target")
-        patterns.push(".cargo/config")
-        patterns.push(".cargo/config.toml")
-    }
+    for pattern in sync.patterns { patterns.push(pattern.clone()) }
     patterns
 }
 
 /// A later build may use a different target directory. Recognize cache
 /// tags in Git's NUL-delimited list without decoding unrelated filenames.
-priv fn cargo_caches(root: str, files: Vec<u8>) -> Vec<str> needs { std.sys.Fs } {
+priv fn tagged_caches(root: str, files: Vec<u8>) -> Vec<str> needs { std.sys.Fs } {
     let dirs: Vec<str> = []
     let suffix = "/CACHEDIR.TAG\0"
     let from = 0u64
@@ -213,52 +299,58 @@ priv fn cargo_caches(root: str, files: Vec<u8>) -> Vec<str> needs { std.sys.Fs }
 }
 
 /// Refuse tracked exclusions before paying to boot a worker.
-priv fn prepare_manifest(root: str, tmp: str, cargo: bool, cargo_target: str = "")
+priv fn prepare_manifest(root: str, tmp: str, sync: SyncPolicy)
     needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, Problem }
 {
     let manifest = "$tmp/files"
-    if cargo && std.sys.Fs.exists("$root/Cargo.lock")? {
-        let ignored = std.sys.argv_command(["git", "-C", root.clone(), "check-ignore", "-q", "--", "Cargo.lock"])
+    if !sync.required.is_empty() && std.sys.Fs.exists("$root/${sync.required}")? {
+        let ignored = std.sys.argv_command(["git", "-C", root.clone(), "check-ignore", "-q", "--", sync.required.clone()])
         if status(std.sys.Process.run_status(ignored)?.status) != 1 {
-            fail Problem { message: "Cargo.lock must be included in the Git source selection" }
+            fail Problem { message: "${sync.required} must be included in the Git source selection" }
         }
     }
     let git = std.sys.argv_command(["git", "-C", root.clone(), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])
     let tracked: Vec<str> = ["git", "-C", root.clone(), "ls-files", "--cached", "-z", "--"]
-    if cargo {
-        git.args.push(":(exclude,glob)**/target/**")
-        // Never interpret a client path as a glob or a pathspec directive.
-        if std.path.is_under_in(.Posix, cargo_target, root) {
-            let relative = std.path.relative(root, cargo_target)
-            git.args.push(":(exclude,literal)$relative")
-            tracked.push(":(literal)$relative")
-        }
+    if !sync.ignored_dir.is_empty() {
+        git.args.push(":(exclude,glob)**/${sync.ignored_dir}/**")
+    }
+    // Never interpret a client path as a glob or a pathspec directive.
+    if !sync.exclude.is_empty() && std.path.is_under_in(.Posix, sync.exclude, root) {
+        let relative = std.path.relative(root, sync.exclude)
+        git.args.push(":(exclude,literal)$relative")
+        tracked.push(":(literal)$relative")
+    }
+    // Filter the fingerprint input at selection time too. Keep rsync's
+    // exclusions and the independent tracked-file refusal below.
+    for pattern in exclusions(sync) {
+        git.args.push(":(exclude,glob)**/$pattern")
+        git.args.push(":(exclude,glob)**/$pattern/**")
     }
     git.stdout = .File { path: manifest.clone() }
     if status(std.sys.Process.run_status(git)?.status) != 0 {
         fail Problem { message: "remote builds require a Git working tree" }
     }
     let files = std.sys.Fs.read(manifest)?
-    if cargo {
-        let caches = cargo_caches(root, files)
+    if sync.cache_tags {
+        let caches = tagged_caches(root, files)
         if !caches.is_empty() {
             for dir in caches {
                 git.args.push(":(exclude,literal)$dir")
                 tracked.push(":(literal)$dir")
             }
             if status(std.sys.Process.run_status(git)?.status) != 0 {
-                fail Problem { message: "cannot exclude cached Cargo outputs" }
+                fail Problem { message: "cannot exclude cached outputs" }
             }
             files = std.sys.Fs.read(manifest)?
         }
     }
-    for pattern in exclusions(cargo) {
+    for pattern in exclusions(sync) {
         tracked.push(":(glob)**/$pattern")
         tracked.push(":(glob)**/$pattern/**")
     }
     // The client translates the root config separately. Keep it excluded from rsync.
-    if cargo { tracked.push(":(exclude,literal).cargo/config.toml") }
+    if !sync.translated.is_empty() { tracked.push(":(exclude,literal)${sync.translated}") }
     let check = std.sys.argv_command(tracked)
     check.stdout = .Capture
     let excluded = std.sys.Process.run_status(check)?
@@ -266,17 +358,20 @@ priv fn prepare_manifest(root: str, tmp: str, cargo: bool, cargo_target: str = "
     if !excluded.stdout.is_empty() {
         fail Problem { message: "tracked files match credential, store or output exclusions, refusing an incomplete remote build" }
     }
-    std.sys.Fs.write("$tmp/include", source_rules(root, files)?)?
+    let names = std.bytes.Bytes.with_capacity(files.len())
+    std.sys.Fs.write("$tmp/include", source_rules(root, files, mut names)?)?
+    std.sys.Fs.write("$tmp/names", names.into_vec())?
 }
 
 /// --files-from alone leaves stale siblings on the receiver. Walk the
 /// allowlisted tree so --delete-excluded also removes newly ignored files.
-priv fn source_command(root: str, tmp: str, destination: str, cargo: bool) -> Vec<str> {
+priv fn source_command(root: str, tmp: str, destination: str, sync: SyncPolicy, socket: str = "", shared: bool = false, server: str = "") -> Vec<str> {
     // Cargo compares source mtimes to local build fingerprints. Stamp changes
     // on arrival, even when an edit predates the previous remote build.
-    let flags = if cargo { "-rlpc" } else { "-rltpc" }
-    let cmd: Vec<str> = ["rsync", "-e", RSH, flags, "--safe-links", "--delete-excluded", "--from0"]
-    for pattern in exclusions(cargo) { cmd.push("--exclude=$pattern") }
+    let flags = if sync.preserve_times { "-rltpc" } else { "-rlpc" }
+    let cmd: Vec<str> = ["rsync", "-e", rsync_shell(socket, shared, !server.is_empty()), flags, "--safe-links", "--delete-excluded", "--from0"]
+    if !server.is_empty() { cmd.push("--rsync-path=$server") }
+    for pattern in exclusions(sync) { cmd.push("--exclude=$pattern") }
     cmd.push("--include-from=$tmp/include")
     cmd.push("--exclude=*")
     cmd.push("--")
@@ -291,75 +386,67 @@ priv fn elapsed(ns: u64) -> str {
     "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}s"
 }
 
-priv fn sync_timing(manifest_ns: u64, upload_ns: u64, detailed: bool) -> str {
-    let total = elapsed(manifest_ns + upload_ns)
-    if !detailed { return "Source synced · $total" }
-    let manifest = (manifest_ns + 500_000) / 1_000_000
-    let transfer_ms = (upload_ns + 500_000) / 1_000_000
-    "Source synced · $total (manifest $manifest ms, rsync $transfer_ms ms)"
-}
-
-priv fn run_session(s: Session, tmp: str, move request: Request, mut output: str, p: Plan, seed: str, mut submitted: bool) -> u8
+priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: str, p: Plan, mut submitted: bool) -> u8
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
+    defer close_master(s)
     let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer close_watcher(move watch)
     let pulse = Pulse {}
-    errdefer release(s, "cancel")
-    let cargo = request.toolchain == "cargo"
-    let remote_hash = prepare(s, watch, mut pulse, cargo)?
-    if cargo {
-        verify_rust(s, watch, mut pulse, p)?
-    } else if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } }
-    if !cargo && seed.is_empty() {
-        let hash_cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
-        hash_cmd.stdout = .Capture
-        let hash = std.sys.Process.run_status(hash_cmd) ?? fail Problem { message: "sha256sum unavailable", code: 75 }
-        if !(hash.status is .Code { code: 0 }) || hash.stdout.split(" ")[0] != remote_hash {
-            fail Problem { message: "worker compiler differs from BLOOD_REAL, update the deployed toolchain", code: 75 }
-        }
+    if s.shared && !start_master(s, watch, mut pulse)? {
+        s.shared = false
+        s.socket = control_path(tmp)
     }
-    notice("Worker ready · ${elapsed(std.sys.Clock.now() - s.requested)}")
-    let files: Vec<str> = ["rsync", "-e", RSH, "--", "$tmp/request.json"]
-    // A job-private file avoids stale workspace settings and keeps values out of argv.
-    let config = if cargo && request.args[0] != "clean" { job_config(p, s.source) } else { "" }
-    if !config.is_empty() {
-        std.sys.write_text("$tmp/config.toml", config)?
-        files.push("$tmp/config.toml")
-        request.args.insert(1, "--config=${s.dir}/config.toml") ?? fail Problem { message: "missing Cargo command" }
-    }
-    files.push("${s.host}:${s.dir}/")
+    errdefer cancel_job(mut s, tmp)
+    let request = remote.request.clone()
+    let probe = toolchain_probe(p)
+    if !probe.args.is_empty() { notice("Checking worker ${probe.label}") }
+    sync_workspace(mut s, tmp, watch, mut pulse, remote, probe)?
+    let files: Vec<str> = []
+    let command = ssh_command(s)
+    // Only validated worker paths and generated IDs enter the remote shell.
+    // The JSON travels verbatim on stdin, including arbitrary compiler flags.
+    let streaming = remote.output is .Stream
+    let prefix = "set -C; cat > ${s.dir}/request.json &&"
+    command.push(if streaming { prefix.clone() } else { "$prefix exec" })
+    stage_toolchain(s, watch, mut pulse, tmp, p, remote.seed, mut request, mut files, mut command)?
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
-    let started = std.sys.Clock.now()
-    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", cargo))?
-    let upload_ns = std.sys.Clock.now() - started
-    notice(sync_timing(s.manifest_ns, upload_ns, (std.sys.Env.var("BLOOD_BOILER_TIMING") ?? "") == "1"))
-    upload(s, watch, mut pulse, files)?
-    let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
-    if !seed.is_empty() {
-        let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
-        let binary = "$ws/seed"
-        if !safe_path(binary) { fail Problem { message: "invalid seed path" } }
-        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
-        command.push("env")
-        command.push("BLOOD_REAL=$binary")
-        command.push("BLOOD_STD_STORE=0")
-        command.push("BLOOD_TOOLCHAIN_ACTIVE=1")
+    if !files.is_empty() {
+        let extras: Vec<str> = ["rsync", "-e", rsync_shell(s.socket, s.shared), "--"]
+        for file in files { extras.push(file.clone()) }
+        extras.push("${s.host}:${s.dir}/")
+        upload(s, watch, mut pulse, extras)?
     }
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
-    let binaries = cargo && request.args[0] == "build"
+    if streaming {
+        // Preserve the build exit code even on failure. Downloads still need
+        // the lease and get a separate release after the last transfer.
+        command.push(r#"; rc=$?;"#)
+        for word in [s.worker.clone(), "release", s.work.clone(), s.job.clone()] { command.push(word.clone()) }
+        command.push(r#"|| echo 'blood-boiler: could not release job' >&2; exit "$rc""#)
+    }
+    let binaries = remote.output is .Binaries
+    // Redirect a private file so a stalled or large upload remains under the
+    // same cancellation and lease-renewal monitor as the build.
+    let run: Vec<str> = ["sh", "-c", r#"input="$1"; shift; exec "$@" < "$input""#, "run", "$tmp/request.json"]
+    for arg in command { run.push(arg.clone()) }
     submitted = true
-    let result = supervised(s, watch, mut pulse, std.sys.argv_command(command), binaries || p.program is .Some)?
+    let result = supervised(s, watch, mut pulse, std.sys.argv_command(run), if binaries || p.program is .Some { .Capture } else { .Inherit })?
     let code = status(result.status)
-    if !cargo && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
+    if !binaries && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
     if code == 0 && binaries {
-        output = fetch_binaries(s, watch, mut pulse, result.stdout, p)?
+        output = collect_binaries(s, watch, mut pulse, result.stdout, p)?
     } else if code == 0 && output != "" {
-        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
+        if remote.create_output_dirs {
+            let parent = std.path.parent(output) ?? fail Problem { message: "missing output directory" }
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        upload(s, watch, mut pulse, ["rsync", "-e", rsync_shell(s.socket, s.shared), "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
     interrupted(watch)?
-    release(s, "release")
+    if code == 255 { cancel_job(mut s, tmp) }
+    else if !streaming { release(s, "release") }
     code
 }
 
@@ -370,3 +457,5 @@ priv fn valid_digest(value: str) -> bool {
     }
     true
 }
+
+priv const CACHE_TAG: str = "Signature: 8a477f597d28d172789f06886806bc55\n"

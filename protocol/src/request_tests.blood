@@ -1,0 +1,17 @@
+namespace protocol;
+
+test "supported toolchains round trip and unknown names stay unknown" {
+    for name in ["blood", "cargo", "go"] {
+        let .Some(tool) = toolchain(name) else { assert false; return }
+        assert protocol.name(tool) == name
+    }
+    assert toolchain("shell").is_none()
+}
+
+test "a Go request preserves the toolchain and output contract" {
+    let r = Request { toolchain: "go", args: ["build", "-buildvcs=false", "."], cwd: "cmd", go_version: "go1.27.5",
+        cpus: 4, go_jobs: 2, go_output: true, go_cgo: true, go_work: true }
+    let q = std.json.decode<Request>(std.json.encode(r))?
+    assert q.toolchain == "go" && q.args == r.args && q.cwd == r.cwd
+    assert q.go_version == r.go_version && q.go_work && q.go_cgo && q.go_output && q.go_jobs == 2 && q.cpus == 4
+}

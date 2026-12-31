@@ -1,14 +1,5 @@
 namespace wrapper;
 
-// The user's explicit parallelism replaces the estimate, without changing
-// local compiler options. BOILER_CPUS is a remote-only limit.
-priv fn estimated_cpus(cargo: bool, p: Plan) -> u64 needs { std.sys.Env } {
-    if p.cargo_jobs is .Some(count) { return std.num.parse_u64(count) ?? p.demand }
-    let name = if cargo { "CARGO_BUILD_JOBS" } else { "BLOOD_JOBS" }
-    let .Some(count) = std.sys.Env.var(name) else { return p.demand }
-    std.num.parse_u64(count) ?? p.demand
-}
-
 @derive(Copy, Eq, Hash, std.Json)
 priv struct Reservation { priv demand: u64 }
 
@@ -96,13 +87,13 @@ priv fn release_local(move fd: std.os.Fd) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn try_local(cargo: bool, args: Vec<str>, job: str, demand: u64, sampled: Option<Capacity>, reason: str, high: Option<bool>, history: str = "") -> Option<u8>
+priv fn try_local(tool: protocol.Toolchain, args: Vec<str>, job: str, demand: u64, sampled: Option<Capacity>, reason: str, high: Option<bool>, history: str = "") -> Option<u8>
     needs { LinuxClock, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let home = std.sys.Env.var("HOME") ?? ""
-    if !home.starts_with("/") { return .Some(local(cargo, args, "no local reservation directory")?) }
+    if !home.starts_with("/") { return .Some(local(tool, args, "no local reservation directory")?) }
     let dir = "$home/.cache/blood-boiler/admission"
     let claim = reserve_local(dir, job, sampled, demand, high) catch {
-        std.sys.IoError { kind, .. } => return .Some(local(cargo, args, "CPU reservations unavailable: ${kind.message()}")?),
+        std.sys.IoError { kind, .. } => return .Some(local(tool, args, "CPU reservations unavailable: ${kind.message()}")?),
     }
     let .Some(fd) = move claim else { return .None }
     defer release_local(move fd)
@@ -110,12 +101,12 @@ priv fn try_local(cargo: bool, args: Vec<str>, job: str, demand: u64, sampled: O
     notice("Local execution · $reason · reserved $demand CPU(s)")
     let scope = if sampled is .Some(c) { c.scope } else if cpu_sample() is .Some(s) { cpu_scope(s) } else { 0u64 }
     let peak = Peaks {}
-    let result = monitored_local(cargo, args, "$dir/usage-job-$job", demand, scope, mut peak)?
+    let result = monitored_local(tool, args, "$dir/usage-job-$job", demand, scope, mut peak)?
     if result == 0 && history != "" { record_peak(history, peak) ?? () }
     .Some(result)
 }
 
-priv fn fallback_local(cargo: bool, args: Vec<str>, job: str, demand: u64, reason: str) -> u8
+priv fn fallback_local(tool: protocol.Toolchain, args: Vec<str>, job: str, demand: u64, reason: str) -> u8
     needs { LinuxClock, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
-    try_local(cargo, args, job, demand, .None, reason, .None)? ?? fail Problem { message: "cannot reserve fallback" }
+    try_local(tool, args, job, demand, .None, reason, .None)? ?? fail Problem { message: "cannot reserve fallback" }
 }

@@ -1,0 +1,34 @@
+namespace protocol;
+
+@derive(Copy, Eq)
+pub enum Toolchain { Blood, Cargo, Go }
+
+pub fn toolchain(name: str) -> Option<Toolchain> {
+    match name {
+        "blood" => .Some(.Blood),
+        "cargo" => .Some(.Cargo),
+        "go" => .Some(.Go),
+        _ => .None,
+    }
+}
+
+pub fn name(tool: Toolchain) -> str {
+    match tool { .Blood => "blood", .Cargo => "cargo", .Go => "go" }
+}
+
+/// The worker validates the selected toolchain's options before launching a job.
+@derive(std.Json)
+pub struct Request {
+    pub toolchain: str = "blood",
+    pub cpus: u64 = 7,
+    pub blood_jobs: u64 = 7,
+    pub cargo_env: Vec<str> = [],
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub offline: bool = false,
+    pub go_version: str = "",
+    pub go_work: bool = false,
+    pub go_cgo: bool = false,
+    pub go_jobs: u64 = 0,
+    pub go_output: bool = false,
+}

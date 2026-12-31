@@ -8,6 +8,18 @@ priv fn pulse(busy: bool) -> Event {
     Event { action: "heartbeat", instance: "i-123", host: "100.100.0.1", busy }
 }
 
+test "by default only an idle heartbeat after five quiet minutes starts draining" {
+    let cfg = config()
+    cfg.idle = DEFAULT_IDLE_SECONDS
+    let lease = Lease { token: "launch", born: 1, instance: "i-123" }
+    assert advance(mut lease, pulse(false), 10, "ready", cfg) is .Serve
+    assert advance(mut lease, pulse(false), 309, "early", cfg) is .Serve
+    assert advance(mut lease, pulse(true), 310, "busy", cfg) is .Serve
+    assert advance(mut lease, pulse(false), 609, "early", cfg) is .Serve
+    assert advance(mut lease, Event { action: "tick" }, 610, "tick", cfg) is .Serve
+    assert advance(mut lease, pulse(false), 610, "idle", cfg) is .Drain
+}
+
 test "single worker lifecycle and drain fencing" {
     let lease = Lease {}
     let acquire = Event { action: "acquire" }

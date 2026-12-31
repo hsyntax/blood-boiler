@@ -1,5 +1,18 @@
 namespace wrapper;
 
+priv struct CargoPlan {
+    priv config: CargoConfig = CargoConfig {},
+    priv debug_symbols: DebugSymbols = .Off,
+    priv selector: str = "",
+    priv cargo_target: str = "",
+    priv cargo_jobs: Option<str> = .None,
+    priv profile: str = "dev",
+    priv manifest: str = "",
+    priv cargo_env: Vec<str> = [],
+    priv rust: str = "",
+    priv identity: str = "",
+}
+
 /// Preserve argv[0] for rustup's cargo proxy, even when it is a symlink.
 priv fn real_cargo() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, Problem } {
@@ -88,9 +101,10 @@ priv fn lint_args(args: Vec<str>) -> bool {
 
 priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Plan> {
     let i = 0u64
-    let p = Plan { args: [], output: "" }
+    let c = CargoPlan {}
+    let p = Plan { args: [], output: "", details: .Cargo(CargoPlan {}) }
     if args.len() > 0 && args[0].starts_with("+") {
-        p.selector = args[0].clone()
+        c.selector = args[0].clone()
         i += 1
     }
     if i == args.len() { return .None }
@@ -105,6 +119,8 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Pl
     i += 1
     if verb == "clean" {
         if target_env is .Some || !clean_plan(mut p, args.slice(i, args.len())) { return .None }
+        p.details = .Cargo(move c)
+        p.preference = .ReadyOnly
         return .Some(p)
     }
     let flags: Vec<str> = ["--release", "-r", "--locked", "--all-features", "--no-default-features",
@@ -129,20 +145,20 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Pl
         // A target override selects the client destination only. Keep it out
         // of the request so builds share the worker's incremental cache.
         if key == "--target-dir" {
-            if !p.cargo_target.is_empty() { return .None }
+            if !c.cargo_target.is_empty() { return .None }
             if a == key {
                 i += 1
                 if i == args.len() || args[i].starts_with("-") { return .None }
-                p.cargo_target = args[i].clone()
-            } else { p.cargo_target = a[key.len() + 1..a.len()].clone() }
-            if p.cargo_target.is_empty() { return .None }
+                c.cargo_target = args[i].clone()
+            } else { c.cargo_target = a[key.len() + 1..a.len()].clone() }
+            if c.cargo_target.is_empty() { return .None }
             i += 1
             continue
         }
         // Cargo command-line flags override its environment. Send one job
         // setting so no flag can override the worker's per-run CPU ceiling.
         if key == "--jobs" || a.starts_with("-j") {
-            if p.cargo_jobs is .Some { return .None }
+            if c.cargo_jobs is .Some { return .None }
             let count = if a == "--jobs" || a == "-j" {
                 i += 1
                 if i == args.len() { return .None }
@@ -151,7 +167,7 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Pl
                 a[2..a.len()].clone()
             } else { a[key.len() + 1..a.len()].clone() }
             if !valid_setting("CARGO_BUILD_JOBS=$count") { return .None }
-            p.cargo_jobs = .Some(count)
+            c.cargo_jobs = .Some(count)
             i += 1
             continue
         }
@@ -166,27 +182,28 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Pl
             let value = if key == a { args[i].clone() } else { a[key.len() + 1..a.len()].clone() }
             if key == "--profile" {
                 if !cargo_name(value) { return .None }
-                p.profile = value.clone()
+                c.profile = value.clone()
             } else if key == "--manifest-path" {
-                if !p.manifest.is_empty() || value.starts_with("/") || value.split("/").contains("..") ||
+                if !c.manifest.is_empty() || value.starts_with("/") || value.split("/").contains("..") ||
                         !(value == "Cargo.toml" || value.ends_with("/Cargo.toml")) { return .None }
-                p.manifest = value.clone()
+                c.manifest = value.clone()
             }
         } else if flags.contains(a) || (!run && (a == "--workspace" || a == "--lib" || a == "--bins" || a == "--all")) ||
                 (inspect && targets.contains(a)) || (lint && a == "--no-deps") ||
                 (verb == "test" && (a == "--doc" || a == "--no-fail-fast")) {
-            if a == "--release" || a == "-r" { p.profile = "release" }
+            if a == "--release" || a == "-r" { c.profile = "release" }
         } else if verb == "test" && !filter && !a.starts_with("-") {
             filter = true
         } else { return .None }
         i += 1
     }
     if verb == "check" || lint { p.demand = 2 }
-    else if (verb == "build" || run) && p.profile == "release" { p.demand = 6 }
-    if p.cargo_target.is_empty() && target_env is .Some(dir) {
+    else if (verb == "build" || run) && c.profile == "release" { p.demand = 6 }
+    if c.cargo_target.is_empty() && target_env is .Some(dir) {
         if dir.is_empty() { return .None }
-        p.cargo_target = dir.clone()
+        c.cargo_target = dir.clone()
     }
+    p.details = .Cargo(move c)
     .Some(p)
 }
 
@@ -276,7 +293,7 @@ priv fn rust_channel(sysroot: str) -> Option<str> {
     .Some(channel)
 }
 
-priv fn cargo_project(cwd: str, mut p: Plan) -> str
+priv fn cargo_project(cwd: str, mut p: CargoPlan, mut args: Vec<str>, run: bool) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
     p.cargo_env = cargo_environment(p.cargo_jobs)?
     let cargo = real_cargo()?
@@ -320,7 +337,7 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
         fail Problem { message: "custom Cargo target directory or external workspace" }
     }
     if p.cargo_target.is_empty() { p.cargo_target = m.target_directory.clone() }
-    else { p.cargo_target = local_cargo_target(cwd, p.cargo_target)? }
+    else { p.cargo_target = local_output_dir(cwd, p.cargo_target)? }
     let ancestor = cwd.clone()
     loop {
         if std.sys.Fs.exists("$ancestor/.cargo/config")? || (ancestor != root && std.sys.Fs.exists("$ancestor/.cargo/config.toml")?) {
@@ -339,11 +356,11 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
             }
         }
     }
-    if p.program is .Some {
-        let name = select_bin(m, selected, p.args)?
-        if option_value(p.args, "--bin") is .None {
-            p.args.push("--bin")
-            p.args.push(name)
+    if run {
+        let name = select_bin(m, selected, args)?
+        if option_value(args, "--bin") is .None {
+            args.push("--bin")
+            args.push(name)
         }
     }
     p.config = workspace_config(root)?
@@ -352,19 +369,6 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
         if !split_profile(manifest.view_of(), p.profile, p.config)? { p.debug_symbols = .Off }
     }
     root.clone()
-}
-
-priv fn verify_rust(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, p: Plan)
-    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, Problem } {
-    notice("Checking worker Rust ${p.rust}")
-    let cmd = action_command(s, "rust")
-    cmd.args.push(p.rust.clone())
-    if p.args[0] == "clippy" { cmd.args.push("clippy") }
-    std.sys.timeout(mut cmd, 420_000_000_000)
-    let result = supervised(s, watch, mut pulse, cmd, true)?
-    if status(result.status) != 0 || result.stdout.trim() != p.identity {
-        fail Problem { message: "worker cannot provide matching Rust ${p.rust}", code: 75 }
-    }
 }
 
 @derive(std.Json)
@@ -405,20 +409,6 @@ priv fn cargo_binaries(messages: str, remote_dir: str, mode: DebugSymbols = .Off
     binaries
 }
 
-/// Fold relative components even for directories that don't exist yet.
-/// Refuse symlink redirects before using the path for source selection.
-priv fn local_cargo_target(cwd: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let walk = std.path.resolve_start(cwd, path)
-    while std.path.resolve_next(mut walk) is .Some(dir) {
-        let entry = std.sys.Fs.lstat(dir) catch {
-            std.sys.IoError { kind: .NotFound, .. } => continue,
-            e => fail e,
-        }
-        if !(entry.kind is .Dir) { fail std.sys.io(.Invalid, "unsafe Cargo output directory: $dir") }
-    }
-    std.path.resolve_finish(walk)
-}
-
 priv fn cargo_profile(profile: str) -> str {
     match profile {
         "dev" | "test" => "debug",
@@ -426,8 +416,6 @@ priv fn cargo_profile(profile: str) -> str {
         _ => profile.clone(),
     }
 }
-
-priv const CACHE_TAG: str = "Signature: 8a477f597d28d172789f06886806bc55\n"
 
 /// Cargo clean can delete an entire tagged tree. Tag only a directory we
 /// created exclusively, never a user-provided directory that already exists.
@@ -445,7 +433,7 @@ priv fn cargo_output_dir(target: str, profile: str) -> str
             e => fail e,
         }
         if !(std.sys.Fs.lstat(path)?.kind is .Dir) || std.sys.Fs.resolve(path)? != path {
-            fail std.sys.io(.Invalid, "unsafe Cargo output directory: $path")
+            fail std.sys.io(.Invalid, "unsafe output directory: $path")
         }
         // For an existing untagged target (including --target-dir .), the
         // new profile alone is disposable and must stay out of later syncs.
@@ -458,13 +446,13 @@ priv fn cargo_output_dir(target: str, profile: str) -> str
     dir
 }
 
-priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, messages: str, p: Plan) -> str
+priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, messages: str, p: CargoPlan, args: Vec<str>, run: bool) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Problem } {
     let profile = cargo_profile(p.profile)
     let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
     let remote = "$ws/target/$profile"
     let binaries = cargo_binaries(messages, remote, p.debug_symbols)?
-    if p.program is .Some && (binaries.len() != 1 || option_value(p.args, "--bin") != .Some(binaries[0].name.clone())) {
+    if run && (binaries.len() != 1 || option_value(args, "--bin") != .Some(binaries[0].name.clone())) {
         fail Problem { message: "expected one matching executable for cargo run" }
     }
     if binaries.is_empty() { return "" }
@@ -474,7 +462,7 @@ priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Puls
     let stage = tmp.path()
     for binary in binaries {
         let name = binary.name
-        let files: Vec<str> = ["rsync", "-e", RSH, "-pt", "--", "${s.host}:$remote/$name"]
+        let files: Vec<str> = ["rsync", "-e", rsync_shell(s.socket, s.shared), "-pt", "--", "${s.host}:$remote/$name"]
         if binary.symbols { files.push("${s.host}:$remote/$name.dwp") }
         files.push("$stage/")
         upload(s, watch, mut pulse, files) catch {
@@ -484,9 +472,9 @@ priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Puls
             },
             e => fail e,
         }
-        if !cargo_file("$stage/$name")? { fail Problem { message: "missing executable: $name" } }
+        if !output_file("$stage/$name")? { fail Problem { message: "missing executable: $name" } }
         if binary.symbols {
-            if !cargo_file("$stage/$name.dwp")? { fail Problem { message: "missing debug symbols: $name.dwp" } }
+            if !output_file("$stage/$name.dwp")? { fail Problem { message: "missing debug symbols: $name.dwp" } }
             verify_symbols(s, watch, mut pulse, stage, name)?
         }
     }
@@ -509,15 +497,6 @@ priv fn valid_setting(setting: str) -> bool {
     }
 }
 
-priv fn cargo_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let file = std.sys.Fs.lstat(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return false,
-        e => fail e,
-    }
-    if !(file.kind is .File) { fail Problem { message: "unsafe Cargo output file: $path" } }
-    true
-}
-
 // Finish every transfer and validation before touching existing outputs.
 // Serialize publishers and keep the old sidecar until the executable commits.
 priv fn install_binaries(dir: str, stage: str, binaries: Vec<CargoBinary>)
@@ -528,9 +507,9 @@ priv fn install_binaries(dir: str, stage: str, binaries: Vec<CargoBinary>)
     for binary in binaries {
         let name = binary.name
         let out = "$dir/$name"
-        let _ = cargo_file(out)?
+        let _ = output_file(out)?
         if binary.symbols {
-            let previous = cargo_file("$out.dwp")?
+            let previous = output_file("$out.dwp")?
             let backup = "$stage/.old-$name.dwp"
             if previous { std.sys.Fs.rename("$out.dwp", backup)? }
             errdefer {
@@ -542,5 +521,32 @@ priv fn install_binaries(dir: str, stage: str, binaries: Vec<CargoBinary>)
         } else {
             std.sys.Fs.rename("$stage/$name", out)?
         }
+    }
+}
+
+priv fn resolve_cargo(cwd: str, mut cfg: CargoPlan, mut args: Vec<str>, run: bool, mut result: RemotePlan)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    if args[0] == "build" {
+        result.output = .Binaries
+    }
+    result.root = cargo_project(cwd, mut cfg, mut args, run)?
+    result.request.toolchain = "cargo"
+    result.request.cargo_env = cfg.cargo_env.clone()
+    // With --target-dir . the directory also contains the sources.
+    let exclude = if cwd == cfg.cargo_target || std.path.is_under_in(.Posix, cwd, cfg.cargo_target) {
+        std.path.join(cfg.cargo_target, cargo_profile(cfg.profile))
+    } else { cfg.cargo_target.clone() }
+    result.sync = SyncPolicy { exclude, patterns: ["target", ".cargo/config", ".cargo/config.toml"],
+        translated: ".cargo/config.toml", required: "Cargo.lock", ignored_dir: "target", cache_tags: true, preserve_times: false }
+}
+
+priv fn stage_config(s: Session, tmp: str, c: CargoPlan, mut request: protocol.Request, mut files: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    // A job-private file avoids stale workspace settings and keeps values out of argv.
+    let config = if request.args[0] != "clean" { job_config(c, s.source) } else { "" }
+    if !config.is_empty() {
+        std.sys.write_text("$tmp/config.toml", config)?
+        files.push("$tmp/config.toml")
+        request.args.insert(1, "--config=${s.dir}/config.toml") ?? fail Problem { message: "missing Cargo command" }
     }
 }

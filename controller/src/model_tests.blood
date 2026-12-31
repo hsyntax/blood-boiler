@@ -98,7 +98,7 @@ impl verify.Model<Snapshot, str> for LeaseModel {
 }
 
 test "lease safety across worker failures and delayed events" {
-    for idle in [120u64, 600, 900, 7200] {
+    for idle in [120u64, DEFAULT_IDLE_SECONDS, 600, 900, 7200] {
         let graph = verify.spec<LeaseModel, Snapshot, str>(LeaseModel { idle }).explore(.{ name: "lease-$idle" })
         let reached_drain = false
         for i: u64 in 0..graph.states_len() {

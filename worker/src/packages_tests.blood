@@ -33,7 +33,7 @@ priv fn check_sequence(root: str, locked: bool, client: bool, worker_offline: bo
     std.sys.Fs.make_dir_all("$job/tmp")?
     if locked { std.sys.write_text("$src/package.lock", "locked")? }
     std.sys.write_text("$job/tmp/outcome", outcome)?
-    let req = Request { args: ["test", "-k", "two words; $$HOME"], cwd: "member", offline: client }
+    let req = protocol.Request { args: ["test", "-k", "two words; $$HOME"], cwd: "member", offline: client }
     let cmd = provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("BLOOD_REAL", "$root/our compiler")
         std.sys.Env.Test.set("BLOOD_OFFLINE", if worker_offline { "yes" } else { "0" })

@@ -2,18 +2,10 @@ namespace wrapper;
 
 // Do not mix explicitly constrained jobs or time spent in a user program
 // with the compiler's ordinary parallelism. Store only a hash and CPU peaks.
-priv fn history_path(root: str, cargo: bool, p: Plan) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn history_path(root: str, p: Plan) -> str needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? return ""
-    let jobs = if cargo { "CARGO_BUILD_JOBS" } else { "BLOOD_JOBS" }
-    if !home.starts_with("/") || p.program.is_some() || p.cargo_jobs.is_some() ||
-        std.sys.Env.var(jobs).is_some() || p.verb == "clean" { return "" }
-    let key: Vec<str> = [root.clone(), p.verb.clone(), p.profile.clone()]
-    if cargo {
-        let cached = std.sys.Fs.exists(std.path.join(p.cargo_target, cargo_profile(p.profile))) ?? return ""
-        key.push("cargo")
-        key.push(p.identity.clone())
-        key.push(if cached { "warm" } else { "cold" })
-    } else { key.push("blood") }
+    if !home.starts_with("/") || p.program.is_some() || p.preference is .ReadyOnly { return "" }
+    let .Some(key) = history_key(root, p) else { return "" }
     let bytes = std.bytes.of_str(std.json.encode(key))
     let id = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
     "$home/.cache/blood-boiler/history/$id.json"

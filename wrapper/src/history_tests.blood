@@ -4,26 +4,30 @@ test "training separates workspaces, profiles, tools and Cargo cache state and s
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/home/test")
         let .Some(p) = cargo_plan(["check"]) else { assert false; return }
-        p.cargo_target = "/repo/target"
-        let path = history_path("/repo", true, p)
+        let .Cargo(c) = p.details else { assert false; return }
+        c.cargo_target = "/repo/target"
+        p.details = .Cargo(c.clone())
+        let path = history_path("/repo", p)
         assert !path.is_empty() && !path.contains("/repo")
-        assert path != history_path("/other", true, p)
-        let .Some(q) = plan(["check"], "") else { assert false; return }
-        assert path != history_path("/repo", false, q)
-        let .Some(default_build) = plan(["build", "app.main", "-o", "app"], "") else { assert false; return }
-        let .Some(dev) = plan(["build", "--dev", "app.main", "-o", "app"], "") else { assert false; return }
-        let .Some(release) = plan(["build", "--release", "app.main", "-o", "app"], "") else { assert false; return }
-        let default_path = history_path("/repo", false, default_build)
-        assert default_path == history_path("/repo", false, release)
-        assert default_path != history_path("/repo", false, dev)
+        assert path != history_path("/other", p)
+        let .Some(q) = blood_plan(["check"], "") else { assert false; return }
+        assert path != history_path("/repo", q)
+        let .Some(default_build) = blood_plan(["build", "app.main", "-o", "app"], "") else { assert false; return }
+        let .Some(dev) = blood_plan(["build", "--dev", "app.main", "-o", "app"], "") else { assert false; return }
+        let .Some(release) = blood_plan(["build", "--release", "app.main", "-o", "app"], "") else { assert false; return }
+        let default_path = history_path("/repo", default_build)
+        assert default_path == history_path("/repo", release)
+        assert default_path != history_path("/repo", dev)
         std.sys.Fs.make_dir_all("/repo/target/debug")?
-        assert path != history_path("/repo", true, p)
-        p.profile = "release"
-        assert path != history_path("/repo", true, p)
-        p.cargo_jobs = .Some("3")
-        assert history_path("/repo", true, p) == ""
+        assert path != history_path("/repo", p)
+        c.profile = "release"
+        p.details = .Cargo(c.clone())
+        assert path != history_path("/repo", p)
+        c.cargo_jobs = .Some("3")
+        p.details = .Cargo(move c)
+        assert history_path("/repo", p) == ""
         std.sys.Env.Test.set("BLOOD_JOBS", "2")
-        assert history_path("/repo", false, q) == ""
+        assert history_path("/repo", q) == ""
     }
 }
 
