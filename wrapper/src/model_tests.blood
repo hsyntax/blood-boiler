@@ -103,9 +103,9 @@ test "Cargo artifact paths must match the assigned directory and target" {
         let valid = t.bool()
         let path = if valid { "/target/debug/$name" } else { "/target/debug/../${t.ascii(20)}/$name" }
         let artifact = CargoMessage { reason: "compiler-artifact", target: .Some(CargoTarget { name: name.clone(), kind: ["bin"] }),
-            executable: .Some(path), success: .None }
+            executable: .Some(path), filenames: .None, success: .None }
         let messages = "${std.json.encode(artifact)}\n{\"reason\":\"build-finished\",\"success\":true}\n"
-        let names = binary_names(messages, "/target/debug") ?? []
-        if valid { names == [name] } else { names.is_empty() }
+        let binaries = cargo_binaries(messages, "/target/debug") ?? []
+        if valid { binaries == [CargoBinary { name }] } else { binaries.is_empty() }
     }
 }

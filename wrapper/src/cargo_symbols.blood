@@ -1,0 +1,55 @@
+namespace wrapper;
+
+priv fn dwo_id(text: str) -> Option<u64> {
+    let digits = std.text.strip_prefix(text, "0x") ?? return .None
+    try std.num.parse_u64_radix(digits, 16)
+}
+
+// GNU readelf prints the skeleton IDs as attributes (DWARF 4) or in the
+// unit header (DWARF 5). A package may contain extra units. Every referenced
+// unit must be in its compilation unit index, including on a fresh Cargo hit.
+priv fn matching_symbols(info: str, index: str) -> bool {
+    let ids = std.Set.new<u64>()
+    let in_index = false
+    for line in std.text.lines_views(index) {
+        if line.starts_with("Contents of the ") {
+            in_index = line.contains(".debug_cu_index")
+        } else if in_index && line.contains("]") {
+            let row = std.text.split_once(line, "]") ?? return false
+            let fields = std.text.words_views(row.after)
+            if fields.len() < 2 { return false }
+            let id = dwo_id(fields[0]) ?? return false
+            let _ = ids.insert(id)
+        }
+    }
+    let found = false
+    for line in std.text.lines_views(info) {
+        if !line.contains("DW_AT_GNU_dwo_id") && !line.contains("DWO ID:") { continue }
+        let field = std.text.rsplit_once(line, ":") ?? return false
+        let id = dwo_id(field.after.trim()) ?? return false
+        if !ids.contains(id) { return false }
+        found = true
+    }
+    found
+}
+
+priv fn inspect_dwarf(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, file: str, mode: str) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    // Disable external debug file lookup. Inspect only the two staged files,
+    // even if the worker filesystem happens to be mounted on this machine.
+    let cmd = std.sys.argv_command(["env", "LC_ALL=C", "readelf", "-wN", "--dwarf-depth=1", mode.clone(), "--", file.clone()])
+    let result = supervised(s, watch, mut pulse, cmd, true)?
+    if status(result.status) != 0 {
+        fail Problem { message: "cannot verify debug symbols for $file with GNU readelf (binutils)" }
+    }
+    result.stdout.clone()
+}
+
+priv fn verify_symbols(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, stage: str, name: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    let info = inspect_dwarf(s, watch, mut pulse, "$stage/$name", "--debug-dump=info")?
+    let index = inspect_dwarf(s, watch, mut pulse, "$stage/$name.dwp", "--debug-dump=cu_index")?
+    if !matching_symbols(info, index) {
+        fail Problem { message: "missing or mismatched debug symbols in $name.dwp for $name" }
+    }
+}

@@ -93,6 +93,7 @@ jobs:
       - name: Test Blood and Cargo over loopback
         if: matrix.component == 'wrapper'
         run: |
+          sudo apt-get install -y binutils gdb
           (cd worker && "$BLOOD_REAL" pkg fetch)
           rustup toolchain install 1.95.0 --profile minimal --component clippy --no-self-update
           rustup default 1.95.0
