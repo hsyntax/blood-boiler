@@ -50,13 +50,14 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
         env.update(BOILER_REMOTE="auto", BLOOD_CONTROLLER="local-test")
         server.fail = False
         server.cold = False
-        # One CPU cannot admit a focused test. It must spill over instead of
-        # using the unbounded local fallback. Race runs always prefer a worker.
+        # Local-first commands spill over without a reuse probe on one CPU.
         pinned = ["taskset", "-c", str(min(os.sched_getaffinity(0)))]
         for command, expected in [
             (pinned + ["go", "test", "-count=1", "."], [acquire]),
-            (["go", "test", "-race", "./..."], [acquire]),
-            (["go", "vet", "./..."], [reuse]),
+            (pinned + ["go", "test", "-count=1", "./..."], [acquire]),
+            (pinned + ["go", "vet", "./..."], [acquire]),
+            (["go", "test", "-race", "./..."], [reuse]),
+            (["go", "build", "./..."], [reuse]),
         ]:
             server.calls = []
             subprocess.run(command, env=env, check=True, timeout=90)

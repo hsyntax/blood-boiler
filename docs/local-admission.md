@@ -25,4 +25,4 @@ The [rolling predictor](../wrapper/src/history.blood) starts with command defaul
 
 ## Go routing
 
-The [Go adapter](../wrapper/src/go.blood) gives focused tests a local preference and race detection a remote preference. In automatic mode with a controller, focused tests check the local CPU budget and memory pressure first. They only request a worker when local admission fails. Race detection requests a worker immediately and skips CPU sampling and training. Other Go commands follow the usual admission rules. An explicit `-p` overrides the estimate and disables learning for that invocation.
+The [Go adapter](../wrapper/src/go.blood) checks local CPU and memory before contacting the controller for ordinary tests, single-package race tests and vet. Builds and multi-package race tests first try to reuse a ready worker. If none is ready, the same local capacity check applies. Only a failed admission requests a new worker. Race detection has a separate CPU history. An explicit `-p` overrides the estimate and disables learning for that invocation.

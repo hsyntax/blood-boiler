@@ -4,7 +4,7 @@ namespace wrapper;
 // with the compiler's ordinary parallelism. Store only a hash and CPU peaks.
 priv fn history_path(root: str, p: Plan) -> str needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? return ""
-    if !home.starts_with("/") || p.program.is_some() || p.preference is .ReadyOnly || p.preference is .Remote { return "" }
+    if !home.starts_with("/") || p.program.is_some() || p.preference is .ReadyOnly { return "" }
     let .Some(key) = history_key(root, p) else { return "" }
     let bytes = std.bytes.of_str(std.json.encode(key))
     let id = std.enc.hex_32(std.hash.blake3(bytes.view_of()))

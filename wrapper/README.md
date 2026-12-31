@@ -63,7 +63,7 @@ The shims use [blood-aws v0.4.0](https://github.com/hsyntax/blood-aws/blob/v0.4.
 
 All three clients use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
 
-Except for [Go routing preferences](#go), `auto` prefers a ready worker, even when the client is idle. An explicit `BLOOD_BOILER_HOST` always gets the first attempt. With a controller, the client asks Lambda to reuse a ready worker without launching one. If none is ready, Boiler checks [local capacity](#local-cpu-reservations). A shortage or a Go race detection request can launch a worker. See the [exception for remote cleanup](#cargo-outputs-and-cleanup).
+Except for [Go routing preferences](#go), `auto` prefers a ready worker, even when the client is idle. An explicit `BLOOD_BOILER_HOST` always gets the first attempt. With a controller, the client asks Lambda to reuse a ready worker without launching one. If none is ready, Boiler checks [local capacity](#local-cpu-reservations). Insufficient local capacity can launch a worker. See the [exception for remote cleanup](#cargo-outputs-and-cleanup).
 
 | Example | What happens |
 | --- | --- |
@@ -108,7 +108,7 @@ Reservations grow immediately when usage exceeds the current claim by more than 
 
 When Linux reports memory stalls for at least 10% of the time on its ten-second average (PSI `some avg10`), the client requests a worker even with idle CPUs. The client checks the host and visible cgroup v2 ancestors. Each high reading starts or renews a shared 20-second cooldown. A missing pressure file alone does not trigger a launch.
 
-For commands without explicit job settings, Boiler learns from successful local admissions with at least two usable CPU samples and a nonzero peak. After five such runs it uses the 90th percentile of the last 20 peaks, weighting the newest five twice. The learned estimate stays within 1–7 CPUs and cannot exceed the usable CPU count on a machine eligible for local builds. Each history file in `$HOME/.cache/blood-boiler/history` contains only CPU peaks. Its name hashes the workspace, tool, command and profile. Cargo also separates Rust compiler versions and checks for an existing target profile directory as a cache hint. Blood uses one history per profile regardless of cache state. Go separates toolchain versions and single-package commands from broader invocations. `run`, cleanup and preflight fallbacks do not train the predictor. Removing the history directory resets predictions.
+For commands without explicit job settings, Boiler learns from successful local admissions with at least two usable CPU samples and a nonzero peak. After five such runs it uses the 90th percentile of the last 20 peaks, weighting the newest five twice. The learned estimate stays within 1–7 CPUs and cannot exceed the usable CPU count on a machine eligible for local builds. Each history file in `$HOME/.cache/blood-boiler/history` contains only CPU peaks. Its name hashes the workspace, tool, command and profile. Cargo also separates Rust compiler versions and checks for an existing target profile directory as a cache hint. Blood uses one history per profile regardless of cache state. Go separates toolchain versions, race detection and single-package commands from broader invocations. `run`, cleanup and preflight fallbacks do not train the predictor. Removing the history directory resets predictions.
 
 For a local `cargo run` or `blood run` in `auto`, Boiler invokes the original command so the compiler controls how it launches the program. The reservation spans both compilation and program execution. The program can inherit the lock descriptor, and even an idle server holds at least one CPU in the budget until the command exits. Use `BOILER_REMOTE=never` to bypass reservations for a long-running local server.
 
@@ -167,10 +167,8 @@ In a trusted module, verify the worker with `BOILER_REMOTE=always go test ./...`
 
 | Example | Behavior with a controller in `auto` |
 | --- | --- |
-| `go test ./pkg` | Try local capacity first. Request a worker if the client is busy. |
-| `go test -race ./...` | Prefer a worker even when the client is idle. This can start an instance. |
-| `go test -run TestParse -count=1 ./...` | Use normal adaptive routing for package patterns. |
-| `go vet ./...` or `go build ./...` | Use adaptive routing for checks without an executable output. |
+| `go test ./...`, `go test -race ./pkg`, `go vet ./...` | Try local capacity first. Request a worker only if the client is busy. |
+| `go test -race ./...` or `go build ./...` | Reuse a ready worker. Otherwise check local capacity before launching one. |
 | `go build -buildvcs=false -o app ./cmd/app` | Download one executable to the requested destination on success. |
 
 An explicit `BLOOD_BOILER_HOST` or `BOILER_REMOTE=always` overrides the local preference. The worker sets `-p` and `GOMAXPROCS` to the smaller of the requested `-p` (1–7) and `BOILER_CPUS`. Race detection requires CGO and a C compiler. Projects using native libraries need compatible headers and libraries on the worker.

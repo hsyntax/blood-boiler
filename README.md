@@ -45,7 +45,7 @@ go build -buildvcs=false -o app ./cmd/app
 | `always` | Require a worker or fail. |
 | `never` | Run locally. |
 
-With a controller in `auto`, focused Go tests try local capacity first and race detection prefers a worker. See [Go routing](wrapper/README.md#go). The client can fall back locally before submission. [Remote `cargo clean`](wrapper/README.md#cargo-outputs-and-cleanup) requires a ready worker and never falls back to local deletion. The shim never replays submitted jobs locally.
+With a controller in `auto`, Go tests and vet try local capacity first, except that multi-package race tests reuse a ready worker when available. See [Go routing](wrapper/README.md#go). The client can fall back locally before submission. [Remote `cargo clean`](wrapper/README.md#cargo-outputs-and-cleanup) requires a ready worker and never falls back to local deletion. The shim never replays submitted jobs locally.
 
 Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally.
 

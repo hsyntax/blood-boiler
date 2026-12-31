@@ -182,8 +182,8 @@ priv fn run(tool: protocol.Toolchain, args: Vec<str>) -> u8
     }
     // Adaptive commands overlap sampling with a reuse probe. Local-first
     // commands skip that probe but still need admission. On rejection, acquire
-    // can reuse an existing worker or launch one. Remote-first skips sampling.
-    if mode == "auto" && destination is .Lambda(config) && !(routing is .Remote) {
+    // can reuse an existing worker or launch one.
+    if mode == "auto" && destination is .Lambda(config) {
         let first: Option<CpuSample> = if ready_only { .None } else { cpu_sample() }
         let ready: Option<str> = if routing is .Local { .None } else {
             acquire(config, true) catch {

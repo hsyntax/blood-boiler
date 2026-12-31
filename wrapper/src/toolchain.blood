@@ -38,7 +38,7 @@ priv fn custom_settings(tool: protocol.Toolchain, required: bool) -> bool needs 
 }
 
 @derive(Copy)
-priv enum Preference { Adaptive, Local, Remote, ReadyOnly }
+priv enum Preference { Adaptive, Local, ReadyOnly }
 
 priv fn estimated_cpus(p: Plan) -> u64 needs { std.sys.Env } {
     let count = match p.details {
@@ -157,6 +157,7 @@ priv fn history_key(root: str, p: Plan) -> Option<Vec<str>> needs { std.sys.Env,
             key.push("go")
             key.push(g.version.clone())
             key.push(if g.focused { "focused" } else { "all" })
+            if g.race { key.push("race") }
         },
     }
     .Some(move key)
