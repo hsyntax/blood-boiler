@@ -166,10 +166,22 @@ mkdir "$sandbox/trace"
 cat > "$sandbox/trace/tailscale" <<'SH'
 #!/bin/sh
 set -eu
+if [ "$1" = whois ]; then
+    test -n "${TEST_PEER:-}" || exit 1
+    printf '{"Node":{"StableID":"%s","Key":"fixture"}}\n' "$TEST_PEER"
+    exit 0
+fi
 socket=${3#-oControlPath=}
-case "$socket" in /*/ssh) ;; *) exit 125 ;; esac
-touch "$socket"
+case "$socket" in
+    /*/ssh) touch "$socket" ;;
+    /run/user/*/blood-boiler-*) ;;
+    *) exit 125 ;;
+esac
 printf '%s %s %s\n' "$socket" "$6" "$7" >> "$TRACE"
+if [ "${DROP_REPLY:-}" = "$7" ] && [ "${socket#/run/user/}" != "$socket" ]; then
+    "$BLOOD_BOILER_ROOT/../bin/tailscale" "$@"
+    exit 255
+fi
 exec "$BLOOD_BOILER_ROOT/../bin/tailscale" "$@"
 SH
 cat > "$sandbox/trace/ssh" <<'SH'
@@ -186,10 +198,33 @@ PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test ./... > "$sandbox/repeat.log"
 test "$(cut -d' ' -f1 "$TRACE" | sort -u | wc -l)" -eq 1
 test "$(grep -c ' rsync --server' "$TRACE")" -eq 1
 grep -q ' reserve$' "$TRACE"
-grep -q ' release$' "$TRACE"
+# One reserve + probe channel, one sync and one run + release channel.
+test "$(wc -l < "$TRACE")" -eq 4
+test -z "$(ls -A "$sandbox/server/jobs")"
 tail -1 "$TRACE" | grep -q ' exit$'
 grep -E '^ok[[:space:]]+example.org/probe[[:space:]]+\(cached\)$' "$sandbox/repeat.log"
 test -z "$(find "$sandbox/server/workspaces" -mindepth 2 -maxdepth 2 -name tmp)"
+# A dropped reserve reply may have created a lease. Reconcile it once on
+# a private connection. Never replay a run after losing its reply.
+if [ "$(stat -c '%u:%a' "/run/user/$(id -u)" 2>/dev/null || :)" = "$(id -u):700" ]; then
+    (
+        export TEST_PEER=fixture PATH="$sandbox/trace:$PATH" TMPDIR=/tmp
+        : > "$TRACE"
+        DROP_REPLY=reserve go test ./...
+        test "$(grep -c ' reserve$' "$TRACE")" -eq 2
+        grep -q '/ssh .* cancel$' "$TRACE"
+        test "$(grep -c ' rsync --server' "$TRACE")" -eq 1
+        tail -1 "$TRACE" | grep -q ' exit$'
+        : > "$TRACE"
+        code=0
+        DROP_REPLY="$BLOOD_WORKER" go test ./... || code=$?
+        test "$code" -eq 255
+        test "$(grep -c 'set -C;' "$TRACE")" -eq 1
+        test "$(grep -c ' exit$' "$TRACE")" -eq 0
+        test -z "$(ls -A "$sandbox/server/jobs")"
+    )
+fi
+
 BOILER_CPUS=3 go test -p 2 -run TestWorker -count=1 ./...
 go test -race -count=1 -v ./... > "$sandbox/race.log" || { cat "$sandbox/race.log"; exit 1; }
 grep 'PASS: TestRaceEnabled' "$sandbox/race.log"

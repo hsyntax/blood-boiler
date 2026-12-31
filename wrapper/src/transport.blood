@@ -22,6 +22,33 @@ priv fn control_path(tmp: str) -> str {
     if safe_path(path) && path.len() <= 88 { path } else { "" }
 }
 
+// Bind a reusable connection to the current Tailscale peer, including its
+// node key. An address alone can be reassigned to a replacement worker.
+priv fn peer_socket(dir: str, host: str, reply: str) -> Option<str> {
+    let node = std.json.Cursor.new(reply).field("Node") ?? return .None
+    let id = (node.field("StableID") ?? return .None).as_str() ?? return .None
+    let key = (node.field("Key") ?? return .None).as_str() ?? return .None
+    if id.is_empty() || key.is_empty() { return .None }
+    let parts: Vec<str> = [host.clone(), id.clone(), key.clone()]
+    let bytes = std.bytes.of_str(std.json.encode(parts))
+    let digest = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    .Some("$dir/blood-boiler-${digest[0..32]}")
+}
+
+priv fn shared_socket(host: str) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    // Never trust a project directory, TMPDIR or a symlink for shared sockets.
+    let uid = std.os.current_euid() ?? return .None
+    let dir = "/run/user/$uid"
+    let st = std.os.lstat(dir) ?? return .None
+    if std.sys.stat_uid(st) != uid || std.sys.stat_mode(st) != 0o40700 { return .None }
+    let cmd = std.sys.argv_command(["tailscale", "whois", "--json", host.clone()])
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let reply = std.sys.Process.run_status(cmd) ?? return .None
+    if status(reply.status) != 0 { return .None }
+    peer_socket(dir, host, reply.stdout)
+}
+
 priv fn ssh_options(socket: str) -> Vec<str> {
     if socket.is_empty() { return [] }
     ["-oControlPath=$socket", "-oControlMaster=auto", "-oControlPersist=20s"]
@@ -43,7 +70,7 @@ priv fn rsync_shell(socket: str) -> str {
 }
 
 priv fn close_master(s: Session) needs { std.sys.Process, std.sys.Fs } {
-    if s.socket.is_empty() || !(std.sys.Fs.exists(s.socket) ?? false) { return }
+    if s.shared || s.socket.is_empty() || !(std.sys.Fs.exists(s.socket) ?? false) { return }
     let cmd = std.sys.argv_command(["ssh", "-F", "/dev/null", "-S", s.socket.clone(), "-O", "exit", "builder@${s.host}"])
     std.sys.timeout(mut cmd, 2_000_000_000)
     // A dead master may already have removed its socket. ControlPersist also
@@ -54,6 +81,7 @@ priv fn close_master(s: Session) needs { std.sys.Process, std.sys.Fs } {
 priv struct Session {
     priv host: str,
     priv socket: str,
+    priv shared: bool,
     priv worker: str,
     priv manifest_ns: u64,
     priv requested: u64,
@@ -123,19 +151,43 @@ priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut 
     }
 }
 
-priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, tool: str) -> str
+priv fn prepare(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, mut pulse: Pulse, tool: str, probe: Probe) -> str
     needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError, Problem } {
     let deadline = std.sys.Clock.now() + 600_000_000_000
     let retries = 0u64
     loop {
         let cmd = action_command(s, "reserve")
         cmd.args.push(tool.clone())
-        std.sys.timeout(mut cmd, 40_000_000_000)
+        // Reserve must succeed before the probe starts. Only a busy reserve
+        // may return 75 here, even if a toolchain installer also exits 75.
+        if !probe.args.is_empty() {
+            for arg in ["&& {", s.worker.clone(), probe.action.clone(), s.work.clone(), s.job.clone()] {
+                cmd.args.push(arg.clone())
+            }
+            for arg in probe.args { cmd.args.push(arg.clone()) }
+            cmd.args.push("|| exit 1; }")
+            // A first-use install can outlive the 90-second lease.
+            pulse.next = std.sys.Clock.now() + 20_000_000_000
+            std.sys.timeout(mut cmd, 420_000_000_000)
+        } else {
+            std.sys.timeout(mut cmd, 40_000_000_000)
+        }
         let reply = supervised(s, watch, mut pulse, cmd, true)?
         let result = status(reply.status)
         if result == 0 {
             pulse.next = std.sys.Clock.now() + 20_000_000_000
             return reply.stdout.trim()
+        }
+        if result == 255 && s.shared {
+            // A dying master can lose a reservation reply. Reconcile that
+            // job over a fresh connection before retrying preflight once.
+            s.shared = false
+            s.socket = control_path(tmp)
+            let cancelled = call(s, "cancel") ?? 1u8
+            if cancelled == 0 || cancelled == 2 { continue }
+        }
+        if result == 1 && !probe.args.is_empty() {
+            fail Problem { message: "worker cannot provide matching ${probe.label}", code: 75 }
         }
         if result != 75 { fail Problem { message: "cannot prepare remote workspace ($result)", code: 75 } }
         if retries == 2 { notice("Waiting for the remote workspace to become available…") }
@@ -330,7 +382,7 @@ priv fn sync_timing(manifest_ns: u64, upload_ns: u64, detailed: bool) -> str {
     "Source synced · $total (manifest $manifest ms, rsync $transfer_ms ms)"
 }
 
-priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p: Plan, mut submitted: bool) -> u8
+priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: str, p: Plan, mut submitted: bool) -> u8
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
@@ -340,14 +392,18 @@ priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p
     let pulse = Pulse {}
     errdefer release(s, "cancel")
     let request = remote.request.clone()
-    let remote_hash = prepare(s, watch, mut pulse, request.toolchain)?
-    verify_toolchain(s, watch, mut pulse, p, remote_hash, remote.seed)?
+    let probe = toolchain_probe(p)
+    if !probe.args.is_empty() { notice("Checking worker ${probe.label}") }
+    let identity = prepare(mut s, tmp, watch, mut pulse, request.toolchain, probe)?
+    verify_toolchain(probe, identity, remote.seed)?
     notice("Worker ready · ${elapsed(std.sys.Clock.now() - s.requested)}")
     let files: Vec<str> = []
     let command = ssh_command(s)
     // Only validated worker paths and generated IDs enter the remote shell.
     // The JSON travels verbatim on stdin, including arbitrary compiler flags.
-    command.push("set -C; cat > ${s.dir}/request.json && exec")
+    let streaming = remote.output is .Stream
+    let prefix = "set -C; cat > ${s.dir}/request.json &&"
+    command.push(if streaming { prefix.clone() } else { "$prefix exec" })
     stage_toolchain(s, watch, mut pulse, tmp, p, remote.seed, mut request, mut files, mut command)?
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     let started = std.sys.Clock.now()
@@ -361,6 +417,13 @@ priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p
         upload(s, watch, mut pulse, extras)?
     }
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
+    if streaming {
+        // Preserve the build exit code even on failure. Downloads still need
+        // the lease and get a separate release after the last transfer.
+        command.push(r#"; rc=$?;"#)
+        for word in [s.worker.clone(), "release", s.work.clone(), s.job.clone()] { command.push(word.clone()) }
+        command.push(r#"|| echo 'blood-boiler: could not release job' >&2; exit "$rc""#)
+    }
     let binaries = remote.output is .Binaries
     // Redirect a private file so a stalled or large upload remains under the
     // same cancellation and lease-renewal monitor as the build.
@@ -380,7 +443,8 @@ priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p
         upload(s, watch, mut pulse, ["rsync", "-e", rsync_shell(s.socket), "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
     interrupted(watch)?
-    release(s, "release")
+    if !streaming { release(s, "release") }
+    else if code == 255 { release(s, "cancel") }
     code
 }
 

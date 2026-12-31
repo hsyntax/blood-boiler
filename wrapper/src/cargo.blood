@@ -371,19 +371,6 @@ priv fn cargo_project(cwd: str, mut p: CargoPlan, mut args: Vec<str>, run: bool)
     root.clone()
 }
 
-priv fn verify_rust(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, p: CargoPlan, args: Vec<str>)
-    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, Problem } {
-    notice("Checking worker Rust ${p.rust}")
-    let cmd = action_command(s, "rust")
-    cmd.args.push(p.rust.clone())
-    if args[0] == "clippy" { cmd.args.push("clippy") }
-    std.sys.timeout(mut cmd, 420_000_000_000)
-    let result = supervised(s, watch, mut pulse, cmd, true)?
-    if status(result.status) != 0 || result.stdout.trim() != p.identity {
-        fail Problem { message: "worker cannot provide matching Rust ${p.rust}", code: 75 }
-    }
-}
-
 @derive(std.Json)
 priv struct CargoMessage {
     priv reason: str,

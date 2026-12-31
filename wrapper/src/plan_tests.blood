@@ -62,7 +62,22 @@ test "transport only accepts shell safe paths and hostnames" {
     assert !safe_path("/tmp/../root") && !safe_path("/x;id") && !safe_path(".")
 }
 
-test "ssh sharing stays within a private job and skips unsuitable socket paths" {
+test "ssh reuse follows the Tailscale peer even when an address is recycled" {
+    let dir = "/run/user/1000"
+    let host = "100.64.0.1"
+    let node = r#"{"Node":{"StableID":"one","Key":"first"}}"#
+    let socket = peer_socket(dir, host, node)
+    assert socket is .Some(path) && safe_path(path) && path.starts_with("$dir/blood-boiler-")
+    assert socket == peer_socket(dir, host, node)
+    assert socket != peer_socket(dir, "100.64.0.2", node)
+    assert socket != peer_socket(dir, host, node.replace("one", "two"))
+    assert socket != peer_socket(dir, host, node.replace("first", "second"))
+    for bad in ["", "{}", r#"{"Node":{"StableID":"one"}}"#, node.replace("one", ""), node.replace("first", "")] {
+        assert peer_socket(dir, host, bad) is .None
+    }
+}
+
+test "ssh fallback stays within a private job and skips unsuitable socket paths" {
     let socket = control_path("/tmp/first")
     assert socket == "/tmp/first/ssh" && socket != control_path("/tmp/second")
     assert rsync_shell(socket).contains("-oControlPath=$socket")

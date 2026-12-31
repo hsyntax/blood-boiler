@@ -14,32 +14,49 @@ pub fn main() -> u8 {
             if args.len() < 7 || args[3] != "-oControlMaster=auto" || args[4] != "-oControlPersist=20s" { return 125 }
             start = 5
         }
-        let words: Vec<std.bytes.Bytes> = []
-        // Model the remote shell's stdin redirect without evaluating client text.
-        let streamed = args[start].starts_with("set -C;")
-        if streamed {
-            let root = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? return 125u8
-            let job = args[args.len() - 1]
-            if job.is_empty() || job.contains("/") || job == "." || job == ".." { return 125 }
-            let path = "$root/jobs/$job/request.json"
-            if args[start] != "set -C; cat > $path && exec" { return 125 }
-            for word in ["sh", "-c", r#"set -C; cat > "$1" && shift && exec "$@""#, "run", path] {
-                let b = std.bytes.Bytes.new()
-                b.push_str(word)
-                words.push(move b)
+        let remote: Vec<str> = []
+        if args[start] == "rsync" && args[start + 1] == "--server" {
+            for i in start..args.len() { remote.push(args[i].clone()) }
+        } else {
+            // Apply only the wrapper's fixed shell operators. Quote every
+            // other word so the test fixture cannot evaluate arbitrary argv.
+            let script = ""
+            let streamed = args[start].starts_with("set -C;")
+            if streamed {
+                let root = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? return 125u8
+                let last = args.len() - 1
+                let job = if args[last].starts_with("|| echo") { args[last - 1] } else { args[last] }
+                if job.is_empty() || job.contains("/") || job == "." || job == ".." || root.contains("'") { return 125 }
+                let path = "$root/jobs/$job/request.json"
+                let prefix = "set -C; cat > $path &&"
+                if args[start] != prefix && args[start] != "$prefix exec" { return 125 }
+                script.push("set -C; cat > '$path' &&")
+                if args[start].ends_with(" exec") { script.push(" exec") }
+                start += 1
             }
-            start += 1
+            let bootstrap = args.len() == start + 8 && args[start] == "env" && args[start + 1].starts_with("BLOOD_REAL=/") &&
+                args[start + 1].ends_with("/seed") && args[start + 2] == "BLOOD_STD_STORE=0" &&
+                args[start + 3] == "BLOOD_TOOLCHAIN_ACTIVE=1" && args[start + 4] == worker && args[start + 5] == "run"
+            if args.len() < start + 2 || !(bootstrap || args[start] == worker) ||
+                    streamed != (bootstrap || args[start + 1] == "run") { return 125 }
+            for i in start..args.len() {
+                let word = args[i]
+                if word == "&& {" || word == "|| exit 1; }" || word == r#"; rc=$?;"# ||
+                        word == r#"|| echo 'blood-boiler: could not release job' >&2; exit "$rc""# {
+                    script.push(" $word")
+                } else {
+                    if word.contains("'") { return 125 }
+                    script.push(" '$word'")
+                }
+            }
+            remote.push("sh")
+            remote.push("-c")
+            remote.push(script)
         }
-        let bootstrap = args.len() == start + 8 && args[start] == "env" && args[start + 1].starts_with("BLOOD_REAL=/") &&
-            args[start + 1].ends_with("/seed") && args[start + 2] == "BLOOD_STD_STORE=0" &&
-            args[start + 3] == "BLOOD_TOOLCHAIN_ACTIVE=1" && args[start + 4] == worker && args[start + 5] == "run"
-        if args.len() < start + 2 || !(bootstrap || args[start] == worker || args[start] == "rsync" && args[start + 1] == "--server") ||
-                streamed != (bootstrap || args[start + 1] == "run") {
-            return 125
-        }
-        for i in start..args.len() {
+        let words: Vec<std.bytes.Bytes> = []
+        for word in remote {
             let b = std.bytes.Bytes.new()
-            b.push_str(args[i])
+            b.push_str(word)
             words.push(move b)
         }
         let opts = std.sys.SpawnOptions {

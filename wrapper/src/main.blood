@@ -77,7 +77,7 @@ priv struct Remote {
 }
 
 priv fn connect(root: str, tmp: str, remote: Remote, sync: SyncPolicy) -> Session
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, aws.runtime.Attempt }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
     let base = remote.base
@@ -104,7 +104,9 @@ priv fn connect(root: str, tmp: str, remote: Remote, sync: SyncPolicy) -> Sessio
         .Lambda(config) => acquire(config, false)? ?? fail Problem { message: "builder unavailable" },
     }
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
-    let s = Session { host, worker, socket: control_path(tmp), manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
+    let shared = shared_socket(host)
+    let socket = shared ?? control_path(tmp)
+    let s = Session { host, worker, socket: socket.clone(), shared: shared.is_some(), manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
         source: "$base/workspaces/$work/src", dir: "$base/jobs/$job" }
     s
 }
@@ -220,7 +222,7 @@ priv fn run(tool: protocol.Toolchain, args: Vec<str>) -> u8
         },
     }
     let submitted = false
-    let result = run_session(s, path, remote, mut output, p, mut submitted) catch {
+    let result = run_session(mut s, path, remote, mut output, p, mut submitted) catch {
         Problem { message, code } => {
             if may_fallback(mode, ready_only, submitted, code) {
                 return fallback_local(tool, args, job, demand, message)?

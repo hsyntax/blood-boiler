@@ -101,25 +101,37 @@ priv fn launch_env(p: Plan) -> std.sys.EnvPatch {
     std.sys.EnvPatch.new()
 }
 
-priv fn verify_toolchain(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, p: Plan, remote_hash: str, seed: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
-    fails { std.sys.IoError, Problem } {
+priv struct Probe {
+    priv action: str = "",
+    priv args: Vec<str> = [],
+    priv expected: str = "",
+    priv label: str = "",
+}
+
+// Only validated version strings and fixed flags cross the shell boundary.
+// Keep the full compiler identity on the client for an exact comparison.
+priv fn toolchain_probe(p: Plan) -> Probe {
     match p.details {
-        .Cargo(c) => return verify_rust(s, watch, mut pulse, c, p.args)?,
-        .Go(g) => {
-            notice("Checking worker Go ${g.version}")
-            let cmd = action_command(s, "go")
-            cmd.args.push(g.version.clone())
-            cmd.args.push(if g.cgo { "1" } else { "0" })
-            std.sys.timeout(mut cmd, 420_000_000_000)
-            let result = supervised(s, watch, mut pulse, cmd, true)?
-            if status(result.status) != 0 || result.stdout.trim() != g.version {
-                fail Problem { message: "worker cannot provide matching Go ${g.version}", code: 75 }
-            }
-            return
+        .Blood(_) => Probe {},
+        .Go(g) => Probe { action: "go", args: [g.version.clone(), if g.cgo { "1" } else { "0" }],
+            expected: g.version.clone(), label: "Go ${g.version}" },
+        .Cargo(c) => {
+            let args: Vec<str> = [c.rust.clone()]
+            if p.args[0] == "clippy" { args.push("clippy") }
+            Probe { action: "rust", args, expected: c.identity.clone(), label: "Rust ${c.rust}" }
         },
-        .Blood(_) => if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } },
     }
+}
+
+priv fn verify_toolchain(probe: Probe, remote_hash: str, seed: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    if !probe.args.is_empty() {
+        if remote_hash != probe.expected {
+            fail Problem { message: "worker cannot provide matching ${probe.label}", code: 75 }
+        }
+        return
+    }
+    if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } }
     if seed.is_empty() {
         let hash_cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
         hash_cmd.stdout = .Capture

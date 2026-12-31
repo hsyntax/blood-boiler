@@ -305,7 +305,11 @@ Exclusions cannot catch every secret.
 | Back to your machine | Requested executables and selected Cargo debug files after successful builds |
 
 A tracked file matching the [exclusion patterns](src/transport.blood) or a symlink with a non-UTF-8 name blocks remote execution.
-Each remote job shares one Tailscale SSH connection across worker commands and rsync. The client closes it after release or cancellation. If the private temporary directory cannot hold a safe OpenSSH socket path, the job uses separate connections. The build request travels on stdin with the run command. Translated Cargo settings still use a separate transfer.
+Worker commands and rsync share a Tailscale SSH connection. OpenSSH keeps it for 20 seconds after the last channel closes. Each job still checks the destination with Tailscale. The socket name depends on the worker address, Tailscale node ID and node key. A replacement worker or rotated key gets a new connection.
+
+Sharing across jobs requires a private, user-owned `/run/user/<uid>` directory (mode `0700`) and a successful `tailscale whois` lookup. Otherwise the client uses a temporary socket for this job, or separate connections if the temporary path is unsuitable. If the connection drops during reservation, the client cancels the matching job over a fresh connection before retrying once. It never retries a submitted build.
+
+Go and Rust toolchain checks share the reservation channel. The build request travels on stdin with the run command. Commands without downloads release the workspace on that same channel. Builds that return artifacts keep the lease through the last download. Translated Cargo settings still use a separate transfer.
 
 Avoid editing during sync. Rsync compares checksums, sends changes and removes stale files from the worker.
 
