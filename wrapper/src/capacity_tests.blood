@@ -10,10 +10,10 @@ test "auto uses recent idle capacity on allowed CPUs and keeps exactly two free 
         assert first is .Some(s) && s.cpus == 3 && s.idle == 300 && s.total == 300
         let next = "cpu  10 0 0 430 0 0 0 0 0 0\ncpu0 10 0 0 100 0 0 0 0 10 0\ncpu1 0 0 0 110 0 0 0 0 0 0\ncpu2 0 0 0 110 0 0 0 0 0 0\n"
         std.sys.write_text("/proc/stat", "${next}cpu3 0 0 0 109 1 0 0 0 0 0\n")?
-        assert measure(first) is .Some(c) && c.free == 2
+        assert measure(first) is .Some(c) && c.idle_milli / ONE_CPU == 2
         assert std.sys.Clock.Test.reading() == CPU_SAMPLE_NS
         std.sys.write_text("/proc/stat", "${next}cpu3 1 0 0 109 0 0 0 0 0 0\n")?
-        assert measure(first) is .Some(c) && c.free == 1
+        assert measure(first) is .Some(c) && c.idle_milli / ONE_CPU == 1
         assert std.sys.Clock.Test.reading() == CPU_SAMPLE_NS
         std.sys.Clock.sleep(std.time.millis(1500))
         // An unchanged fixture after re-sampling has no usable tick delta.
@@ -36,15 +36,15 @@ test "auto respects CPU affinity and fractional cgroup limits" {
         let last = CpuSample { allowed: "0-7", cpus: 8, total: 80, idle: 65, at: CPU_SAMPLE_NS }
         std.sys.write_text("/sys/fs/cgroup/shared/cpu.stat", "usage_usec 151000\n")?
         last.limits = cpu_quotas()
-        assert capacity(first, last) is .Some(c) && c.free == 2
+        assert capacity(first, last) is .Some(c) && c.idle_milli / ONE_CPU == 2
         std.sys.write_text("/sys/fs/cgroup/shared/cpu.stat", "usage_usec 151001\n")?
         last.limits = cpu_quotas()
-        assert capacity(first, last) is .Some(c) && c.free == 1
+        assert capacity(first, last) is .Some(c) && c.idle_milli / ONE_CPU == 1
         std.sys.write_text("/sys/fs/cgroup/shared/cpu.max", "150000 100000\n")?
         first.limits = cpu_quotas()
-        assert capacity(first, last) is .Some(c) && c.free == 3
+        assert capacity(first, last) is .Some(c) && c.idle_milli / ONE_CPU == 3
         last.limits = cpu_quotas()
-        assert capacity(first, last) is .Some(c) && c.free == 1
+        assert capacity(first, last) is .Some(c) && c.idle_milli / ONE_CPU == 1
     }
 }
 

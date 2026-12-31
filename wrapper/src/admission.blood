@@ -10,38 +10,36 @@ priv fn estimated_cpus(cargo: bool, p: Plan) -> u64 needs { std.sys.Env } {
 }
 
 @derive(Copy, Eq, Hash, std.Json)
-priv struct Reservation {
-    priv demand: u64,
-    priv ceiling: u64,
-}
+priv struct Reservation { priv demand: u64 }
 
 @derive(Copy, Eq, Hash)
 priv struct Budget {
     priv reserved: u64 = 0,
-    priv ceiling: u64 = std.u64.MAX,
+    priv observed_milli: u64 = 0,
 }
 
-priv fn account(mut budget: Budget, r: Reservation) {
-    budget.reserved = std.u64.saturating_add(budget.reserved, r.demand)
-    budget.ceiling = std.num.min(budget.ceiling, r.ceiling)
+priv fn account(mut budget: Budget, r: Reservation, used_milli: u64 = 0) {
+    budget.reserved = budget.reserved.saturating_add(r.demand)
+    let credit = std.num.min(r.demand.saturating_mul(ONE_CPU), used_milli)
+    budget.observed_milli = budget.observed_milli.saturating_add(credit)
 }
 
-// A missing reading or an explicit pre-submission fallback never authorizes
-// a paid launch. Still record that work so subsequent callers can see it.
-priv fn admit(budget: Budget, sampled: Option<Capacity>, demand: u64) -> Option<Reservation> {
-    let .Some(cpu) = sampled else { return .Some(Reservation { demand, ceiling: std.u64.MAX }) }
-    // A reservation may already be part of measured load. Bound available
-    // CPUs by both current idle time and the unclaimed budget. Remember the
-    // lowest observed budget until the overlapping builds have finished.
-    let ceiling = std.num.min(budget.ceiling, std.num.min(cpu.total, std.u64.saturating_add(cpu.free, budget.reserved)))
-    let available = std.sys.telemetry_sub_sat(ceiling, budget.reserved)
-    if available < std.num.max(MIN_FREE_CPUS, demand) { return .None }
-    .Some(Reservation { demand, ceiling })
+// Subtract only the unobserved part of each reservation from measured
+// idle CPU. Even if usage lags, never exceed the physical/quota budget.
+priv fn admit(budget: Budget, sampled: Option<Capacity>, demand: u64, pressure: bool = false) -> Option<Reservation> {
+    if pressure { return .None }
+    if sampled is .Some(cpu) {
+        let required = std.num.max(MIN_FREE_CPUS, demand)
+        if budget.reserved.saturating_add(required) > cpu.total { return .None }
+        let pending = std.sys.telemetry_sub_sat(budget.reserved.saturating_mul(ONE_CPU), budget.observed_milli)
+        if pending.saturating_add(required.saturating_mul(ONE_CPU)) > cpu.idle_milli { return .None }
+    }
+    .Some(Reservation { demand })
 }
 
 // Run under the shared gate. A lock, rather than a PID or timeout, identifies
 // a live build. Unlocked files (even partial writes) are safe to reclaim.
-priv fn active_budget(dir: str) -> Budget needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn active_budget(dir: str, scope: u64 = 0, now: u64 = 0) -> Budget needs { std.sys.Fs } fails { std.sys.IoError } {
     let budget = Budget {}
     for entry in std.sys.Fs.list(dir)? {
         if !entry.name.starts_with("job-") { continue }
@@ -55,20 +53,29 @@ priv fn active_budget(dir: str) -> Budget needs { std.sys.Fs } fails { std.sys.I
             std.sys.IoError { kind: .WouldBlock, .. } => false,
             e => fail e,
         }
-        if stale { std.sys.Fs.remove(path)?; continue }
+        let usage = "$dir/usage-${entry.name}"
+        if stale {
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.remove(usage) ?? ()
+            continue
+        }
         let data = std.sys.Fs.read_regular_bounded_fd(fd, 256)?.to_str() ?? fail std.sys.io(.Invalid, path)
         let r = std.json.decode<Reservation>(data) ?? fail std.sys.io(.Invalid, path)
-        account(mut budget, r)
+        let observed = try std.json.decode<Usage>(read_small(usage))
+        account_usage(mut budget, r, observed.ok(), scope, now)
     }
     budget
 }
 
-priv fn reserve_local(dir: str, job: str, sampled: Option<Capacity>, demand: u64) -> Option<std.os.Fd>
+priv fn reserve_local(dir: str, job: str, sampled: Option<Capacity>, demand: u64, high: Option<bool> = .Some(false)) -> Option<std.os.Fd>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let gate = std.sys.Fs.lock_path_within("$dir/admission", std.time.millis(2000))?
     defer std.sys.Fs.Lock.release(move gate)
-    let .Some(r) = admit(active_budget(dir)?, sampled, demand) else { return .None }
+    let now = std.sys.Clock.now()
+    let scope = if sampled is .Some(c) { c.scope } else { 0u64 }
+    let pressure = high is .Some(signal) && cooling_down(dir, now, signal)
+    let .Some(r) = admit(active_budget(dir, scope, now)?, sampled, demand, pressure) else { return .None }
     let fd = std.sys.Fs.open("$dir/job-$job", .ReadWriteCreateNew)?
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .Exclusive)?
@@ -89,21 +96,26 @@ priv fn release_local(move fd: std.os.Fd) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn try_local(cargo: bool, args: Vec<str>, job: str, demand: u64, sampled: Option<Capacity>, reason: str) -> Option<u8>
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+priv fn try_local(cargo: bool, args: Vec<str>, job: str, demand: u64, sampled: Option<Capacity>, reason: str, high: Option<bool>, history: str = "") -> Option<u8>
+    needs { LinuxClock, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.starts_with("/") { return .Some(local(cargo, args, "no local reservation directory")?) }
     let dir = "$home/.cache/blood-boiler/admission"
-    let claim = reserve_local(dir, job, sampled, demand) catch {
+    let claim = reserve_local(dir, job, sampled, demand, high) catch {
         std.sys.IoError { kind, .. } => return .Some(local(cargo, args, "CPU reservations unavailable: ${kind.message()}")?),
     }
     let .Some(fd) = move claim else { return .None }
     defer release_local(move fd)
     inherit_reservation(fd)?
-    .Some(local(cargo, args, "$reason · reserved $demand CPU(s)")?)
+    notice("Local execution · $reason · reserved $demand CPU(s)")
+    let scope = if sampled is .Some(c) { c.scope } else if cpu_sample() is .Some(s) { cpu_scope(s) } else { 0u64 }
+    let peak = Peaks {}
+    let result = monitored_local(cargo, args, "$dir/usage-job-$job", demand, scope, mut peak)?
+    if result == 0 && history != "" { record_peak(history, peak) ?? () }
+    .Some(result)
 }
 
 priv fn fallback_local(cargo: bool, args: Vec<str>, job: str, demand: u64, reason: str) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
-    try_local(cargo, args, job, demand, .None, reason)? ?? fail Problem { message: "cannot reserve fallback" }
+    needs { LinuxClock, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    try_local(cargo, args, job, demand, .None, reason, .None)? ?? fail Problem { message: "cannot reserve fallback" }
 }

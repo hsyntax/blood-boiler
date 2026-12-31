@@ -95,6 +95,7 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Pl
     }
     if i == args.len() { return .None }
     let verb = args[i]
+    p.verb = verb.clone()
     let run = verb == "run"
     let lint = verb == "clippy"
     let inspect = lint || verb == "check" || verb == "test"

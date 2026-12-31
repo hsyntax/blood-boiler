@@ -66,7 +66,7 @@ For supported commands, `auto` prefers a ready worker, even when the client is i
 
 | Example | What happens |
 | --- | --- |
-| `blood test` | Reuse a ready worker or choose based on local CPU availability. |
+| `blood test` | Reuse a ready worker or check local CPU and memory pressure. |
 | `blood build --dev myapp.main -o /tmp/myapp` | Download the executable after a successful remote build. |
 | `BOILER_REMOTE=always blood run myapp.main -- arg` | On Linux x86-64, build remotely and run locally with your environment and arguments. |
 | `BOILER_REMOTE=always blood check` | Fail if the worker is unavailable. |
@@ -99,9 +99,15 @@ An explicit Cargo `-j` or `--jobs` replaces the estimate, followed by `CARGO_BUI
 
 The client samples Linux CPU counters for at least 100 ms, accounting for CPU affinity and visible cgroup v2 quotas. Two half-idle CPUs count as one. Blood and Cargo clients sharing `$HOME/.cache/blood-boiler/admission` check and reserve capacity under the same lock across worktrees. Each build holds a separate lock until it finishes. If the wrapper dies, the compiler can keep the lock until it exits. The next admission reclaims unlocked records.
 
-For example, if six CPUs are free and a build reserves four, a simultaneous check can reserve two. A second four-CPU build requests a worker. If the first build is already using its four CPUs, the check can still use the two idle CPUs. Overlapping builds carry forward the lower budget they observed, so capacity freed by unrelated programs may take time to become available.
+For example, if six CPUs are free and a build reserves four, a simultaneous check can reserve two. A second four-CPU build requests a worker. If the first build is already using its four CPUs, the check can still use the two idle CPUs. Every half second the wrapper samples CPU time across the compiler process tree. It subtracts only the unused part of each reservation from idle capacity. Fresh usage counts toward this overlap only for matching CPU affinity and cgroup quota settings. If readings are missing or older than 1.5 seconds, the client charges the initial estimate in full.
 
-Missing telemetry or inaccessible reservation storage keeps the command local after a failed reuse attempt. Pre-submission fallback also favors completing the command and can exceed the budget. Boiler records fallback demand when possible. Explicit `never` and local-only commands bypass reservations.
+Reservations grow immediately to cover observed usage rounded up to whole CPUs. They drop by one CPU after four consecutive samples at least 1.25 CPUs below the current reservation, down to a minimum of one. A spike can still saturate the machine after placement. Boiler leaves running jobs in place.
+
+When Linux reports memory stalls for at least 10% of the time on its ten-second average (PSI `some avg10`), the client requests a worker even with idle CPUs. The client checks the host and visible cgroup v2 ancestors. Each high reading starts or renews a shared 20-second cooldown. A missing pressure file alone does not trigger a launch.
+
+For commands without explicit job settings, Boiler learns from successful local admissions with at least two usable CPU samples and a nonzero peak. After five such runs it uses the 90th percentile of the last 20 peaks, weighting the newest five twice and rounding up to 1–7 CPUs. Each history file in `$HOME/.cache/blood-boiler/history` contains only CPU peaks. Its name hashes the workspace, tool, command and profile. Cargo also separates Rust compiler versions and checks for an existing target profile directory as a cache hint. Blood uses one history per profile regardless of cache state. `run`, cleanup and preflight fallbacks do not train the predictor. Removing the history directory resets predictions.
+
+If CPU capacity is unknown and memory pressure is clear, the command stays local. Inaccessible reservation storage also keeps the command local. Pre-submission fallback also favors completing the command and can exceed the budget. Boiler records fallback demand when possible. Explicit `never` and local-only commands bypass reservations.
 
 ### Per-run CPU and job limits
 

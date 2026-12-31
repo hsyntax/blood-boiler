@@ -1,0 +1,92 @@
+namespace wrapper;
+
+test "process CPU counts live children of nonleader threads and already reaped children once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/10/task/10")?
+        std.sys.Fs.make_dir_all("/proc/10/task/12")?
+        std.sys.Fs.make_dir_all("/proc/20/task/20")?
+        let parent = "10 (a ) b) S 1 0 0 0 0 0 0 0 0 0 5 3 7 1 0 0"
+        let child = "20 (rustc) R 10 0 0 0 0 0 0 0 0 0 20 10 0 0"
+        std.sys.write_text("/proc/10/stat", parent)?
+        std.sys.write_text("/proc/10/task/10/children", "")?
+        std.sys.write_text("/proc/10/task/12/children", "20 ")?
+        std.sys.write_text("/proc/20/stat", child)?
+        std.sys.write_text("/proc/20/task/20/children", "")?
+        assert tree_ticks(10) == .Some(46)
+        assert process_ticks(child, 11) is .None
+        std.sys.Fs.remove("/proc/20/stat")?
+        assert tree_ticks(10) is .None
+        assert process_ticks("unfinished", 0) is .None
+    }
+    assert cpu_rate(15, 115, MONITOR_NS, 100) == .Some(2000)
+    assert cpu_rate(15, 14, MONITOR_NS, 100) is .None
+    assert cpu_rate(15, 20, FRESH_NS + 1, 100) is .None
+}
+
+test "adaptive claims grow immediately and require four low samples with margin to shrink" {
+    let a = adjust(Adaptive { cores: 4 }, 6001)
+    assert a.cores == 7
+    for _ in 0..3 { a = adjust(a, 5750) }
+    assert a.cores == 7 && a.low == 3
+    a = adjust(a, 5751)
+    assert a.low == 0
+    for _ in 0..4 { a = adjust(a, 5750) }
+    assert a.cores == 6 && a.low == 0
+    for _ in 0..40 { a = adjust(a, 0) }
+    assert a.cores == 1
+}
+
+test "only fresh readings in the same CPU scope offset reservations" {
+    let budget = Budget {}
+    let r = Reservation { demand: 4 }
+    let sample = Usage { stamp: 10, scope: 123, cores: 6, milli: 5250 }
+    account_usage(mut budget, r, .Some(sample), 123, 11)
+    assert budget.reserved == 6 && budget.observed_milli == 5250
+    account_usage(mut budget, r, .Some(sample), 124, 11)
+    assert budget.reserved == 12 && budget.observed_milli == 5250
+    account_usage(mut budget, r, .Some(sample), 123, 11 + FRESH_NS)
+    account_usage(mut budget, r, .Some(sample), 123, 9)
+    assert budget.reserved == 20 && budget.observed_milli == 5250
+}
+
+test "memory PSI is optional and includes ancestor cgroups with a shared expiring cooldown" {
+    provide { std.sys.MemFs } {
+        assert !memory_high()
+        std.sys.Fs.make_dir_all("/proc/pressure")?
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/pressure/memory", "some avg10=10.00 avg60=0.01 avg300=0.00 total=0\n")?
+        assert memory_high()
+        std.sys.write_text("/proc/pressure/memory", "some avg10=9.99 avg60=20.00 avg300=0.00 total=0\n")?
+        assert !memory_high()
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup/group")?
+        std.sys.write_text("/proc/self/cgroup", "0::/group/job\n")?
+        std.sys.write_text("/sys/fs/cgroup/group/memory.pressure", "some avg10=12.34 avg60=0.00 avg300=0.00 total=0\n")?
+        assert memory_high()
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("boiler-pressure")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        assert cooling_down(dir, 100, true)
+        assert cooling_down(dir, 120, false)
+        assert cooling_down(dir, 200, true)
+        assert cooling_down(dir, COOLDOWN_NS + 100, false)
+        assert !cooling_down(dir, COOLDOWN_NS + 200, false)
+        assert !cooling_down(dir, 1, false)
+    }
+}
+
+test "known pressure blocks admission even when CPU is unknown and never blocks fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("boiler-cooldown")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let first = reserve_local(dir, "first", .None, 2, .Some(true))?
+        if move first is .Some(fd) { release_local(move fd); assert false }
+        let next = reserve_local(dir, "next", .Some(Capacity { total: 8, idle_milli: 8000 }), 2)?
+        if move next is .Some(fd) { release_local(move fd); assert false }
+        let fallback = reserve_local(dir, "fallback", .None, 2, .None)?
+        let .Some(fd) = move fallback else { assert false; return }
+        release_local(move fd)
+    }
+}

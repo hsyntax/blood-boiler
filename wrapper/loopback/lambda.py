@@ -1,9 +1,11 @@
 """Exercise the wrapper's libcurl path with synthetic credentials and a local Lambda."""
 import fcntl
+import json
 import os
 import select
 import subprocess
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -87,6 +89,13 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
         assert job.stdout.readline() == b"ready\n"
         directory = Path(home) / ".cache/blood-boiler/admission"
         claim, = directory.glob("job-*")
+        # The idle compiler starts at four CPUs. Four low samples must
+        # eventually release a core without dropping the inherited lock.
+        usage = directory / f"usage-{claim.name}"
+        until = time.monotonic() + 10
+        while not usage.exists() or json.loads(usage.read_text())["cores"] > 3:
+            assert time.monotonic() < until, "idle compiler reservation did not decay"
+            time.sleep(0.05)
         job.kill()
         job.wait(timeout=5)
         with claim.open() as fd:
@@ -99,7 +108,7 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
             server.calls = []
             server.fail = False
             server.cold = True
-            cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))[:4]))
+            cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))[:3]))
             subprocess.run(["taskset", "-c", cpus, "wrapper", "check"],
                            env=dict(env, BOILER_REMOTE="auto"), check=True, timeout=90)
             assert server.calls == [reuse, acquire]
@@ -111,6 +120,15 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
         job.stdin.close()
         job.kill()
         job.wait(timeout=5)
+
+    # A second client observes the shared cooldown even on a quiet host.
+    server.calls = []
+    until = directory / "memory-until"
+    until.write_text(str(time.monotonic_ns() + 15_000_000_000))
+    subprocess.run(["wrapper", "check"], env=dict(env, BOILER_REMOTE="auto"),
+                   check=True, timeout=90)
+    assert server.calls == [reuse, acquire]
+    until.unlink()
 
     # Start four independent clients together, and hold every compiler until
     # all admission decisions are visible. Simulate a failed cold launch so

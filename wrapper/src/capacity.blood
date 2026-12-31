@@ -11,13 +11,23 @@ priv struct CpuQuota {
 }
 
 // A parent cgroup can share its CPU budget across several busy children.
-priv fn cpu_quotas() -> Vec<CpuQuota> needs { std.sys.Fs } {
+priv fn cgroup_dirs() -> Vec<str> needs { std.sys.Fs } {
     let groups = std.sys.Fs.read_text("/proc/self/cgroup") ?? return []
     let dir = for line in groups.lines() {
         if line.starts_with("0::/") && !line.contains("/..") { break line[3..line.len()].clone() }
     } else { return [] }
-    let out: Vec<CpuQuota> = []
+    let out: Vec<str> = []
     loop {
+        out.push(dir.clone())
+        if dir == "/" { break }
+        dir = std.path.parent(dir) ?? break
+    }
+    out
+}
+
+priv fn cpu_quotas() -> Vec<CpuQuota> needs { std.sys.Fs } {
+    let out: Vec<CpuQuota> = []
+    for dir in cgroup_dirs() {
         let path = "/sys/fs/cgroup$dir"
         let (quota, period) = std.sys.parse_cgroup_cpu_max(std.sys.Fs.read_text("$path/cpu.max") ?? "")
         if quota > 0 {
@@ -25,8 +35,6 @@ priv fn cpu_quotas() -> Vec<CpuQuota> needs { std.sys.Fs } {
             let usage = std.sys.parse_cgroup_stat_field(stat, "usage_usec")
             out.push(CpuQuota { dir: dir.clone(), quota, period, usage })
         }
-        if dir == "/" { break }
-        dir = std.path.parent(dir) ?? break
     }
     out
 }
@@ -80,10 +88,17 @@ priv fn cpu_sample() -> Option<CpuSample> needs { std.sys.Fs, std.sys.Clock } {
     .Some(sample)
 }
 
-// Whole logical CPUs usable by this process, and how many were idle during
-// the sample. Keep both bounds so busy reserved jobs aren't charged twice.
+// Keep fractional idle time until after accounting for measured builds.
+priv const ONE_CPU: u64 = 1000
 @derive(Copy, Eq, Hash)
-priv struct Capacity { priv total: u64, priv free: u64 }
+priv struct Capacity { priv total: u64, priv idle_milli: u64, priv scope: u64 = 0 }
+
+// Only credit CPU time that falls inside the caller's measurement domain.
+priv fn cpu_scope(sample: CpuSample) -> u64 {
+    let key = sample.allowed.clone()
+    for limit in sample.limits { key.push("\n${limit.dir} ${limit.quota} ${limit.period}") }
+    std.hash.fnv1a(std.bytes.of_str(key))
+}
 
 priv fn capacity(before: CpuSample, after: CpuSample) -> Option<Capacity> {
     if before.allowed != after.allowed || before.cpus != after.cpus ||
@@ -91,22 +106,21 @@ priv fn capacity(before: CpuSample, after: CpuSample) -> Option<Capacity> {
     let elapsed = after.total - before.total
     let idle = after.idle - before.idle
     if idle > elapsed { return .None }
-    let result = Capacity { total: after.cpus, free: std.sys.telemetry_mul_div(after.cpus, idle, elapsed) }
+    let result = Capacity { total: after.cpus, scope: cpu_scope(after),
+        idle_milli: std.sys.telemetry_mul_div(after.cpus * ONE_CPU, idle, elapsed) }
     for limit in after.limits {
-        let quota = limit.quota / limit.period
-        result.total = std.num.min(result.total, quota)
-        result.free = std.num.min(result.free, quota)
+        let quota = std.sys.telemetry_mul_div(limit.quota, ONE_CPU, limit.period)
+        result.total = std.num.min(result.total, quota / ONE_CPU)
+        result.idle_milli = std.num.min(result.idle_milli, quota)
         for prev in before.limits {
             if prev.dir != limit.dir || prev.quota != limit.quota || prev.period != limit.period ||
                 prev.usage == 0 || limit.usage <= prev.usage || after.at <= before.at { continue }
             let wall_us = (after.at - before.at) / 1000
-            // Count only whole CPUs the quota can still sustain. Round
-            // against the exact usage rate rather than rounding usage first.
+            if wall_us == 0 { continue }
             let used = limit.usage - prev.usage
-            while result.free > 0 && wall_us > 0 &&
-                std.sys.telemetry_ratio_lt(limit.quota - result.free * limit.period, limit.period, used, wall_us) {
-                result.free -= 1
-            }
+            let busy = std.sys.telemetry_mul_div(used, ONE_CPU, wall_us)
+            if std.sys.telemetry_ratio_lt(busy, ONE_CPU, used, wall_us) { busy = busy.saturating_add(1) }
+            result.idle_milli = std.num.min(result.idle_milli, std.sys.telemetry_sub_sat(quota, busy))
         }
     }
     .Some(result)
@@ -114,7 +128,7 @@ priv fn capacity(before: CpuSample, after: CpuSample) -> Option<Capacity> {
 
 priv fn measure(first: Option<CpuSample>) -> Option<Capacity> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(before) = first else { return .None }
-    if before.cpus < MIN_FREE_CPUS { return .Some(Capacity { total: before.cpus, free: before.cpus }) }
+    if before.cpus < MIN_FREE_CPUS { return .Some(Capacity { total: before.cpus, idle_milli: before.cpus * ONE_CPU, scope: cpu_scope(before) }) }
     // A slow Lambda probe can span multiple builds. Discard the old
     // baseline so a recent change in CPU demand isn't averaged away.
     if std.sys.Clock.now() - before.at > 1_000_000_000 {

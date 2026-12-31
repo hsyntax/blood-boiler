@@ -155,7 +155,7 @@ priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn run(cargo: bool, args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc, aws.runtime.Attempt }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc, LinuxClock, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
     let mode = std.sys.Env.var("BOILER_REMOTE") ?? "auto"
@@ -234,8 +234,10 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
             if clean { fail Problem { message: "no remote worker ready" } }
             let sampled = measure(first)
             let reason = if sampled.is_some() { "local CPU available" } else { "unknown CPU capacity" }
-            if try_local(cargo, args, job, demand, sampled, reason)? is .Some(code) { return code }
-            notice("Insufficient local CPU · requesting a worker")
+            let history = history_path(root, cargo, p)
+            demand = learned_demand(history, demand)
+            if try_local(cargo, args, job, demand, sampled, reason, .Some(memory_high()), history)? is .Some(code) { return code }
+            notice("Local CPU or memory pressure · requesting a worker")
         }
     }
     // With --target-dir . the directory also contains the sources.
@@ -287,7 +289,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
 /// Install separate copies named blood and cargo. self_path resolves the
 /// user-facing symlink without relying on shell-specific argv[0] behavior.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, aws.curl.Raw, aws.curl.Signed } {
+    provide { std.sys.Host, std.os.Libc, LinuxClock, aws.curl.Raw, aws.curl.Signed } {
         try {
             let cargo = std.sys.Process.self_path()?.ends_with("/cargo")
             run(cargo, std.os.args())?

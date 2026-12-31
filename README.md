@@ -37,7 +37,7 @@ cargo run --bin server -- --port 8080
 
 | `BOILER_REMOTE` | [Supported commands](wrapper/README.md#operation) |
 | --- | --- |
-| `auto` (default) | Reuse a ready worker. Otherwise run locally if the [estimated CPU demand](wrapper/README.md#local-cpu-reservations) fits and at least two logical CPUs are free. Request a worker if capacity is short. |
+| `auto` (default) | Reuse a ready worker. Otherwise run locally if the [estimated CPU demand](wrapper/README.md#local-cpu-reservations) fits and at least two logical CPUs are free. Request a worker if CPU is short or memory pressure is high. |
 | `always` | Require a worker or fail. |
 | `never` | Run locally. |
 

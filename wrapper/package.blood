@@ -2,7 +2,7 @@ Package {
     name: "wrapper"
     src: "src"
     entry: "wrapper.main"
-    ffi: Ffi { symbols: ["fcntl"] }
+    ffi: Ffi { symbols: ["fcntl", "getauxval"] }
     deps: [
         Dep { name: "aws", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/core" } }
         Dep { name: "lambda", source: .Git { url: "https://github.com/hsyntax/blood-aws.git", tag: "v0.4.0", path: "aws/lambda" } }

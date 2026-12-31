@@ -1,0 +1,56 @@
+namespace wrapper;
+
+// Do not mix explicitly constrained jobs or time spent in a user program
+// with the compiler's ordinary parallelism. Store only a hash and CPU peaks.
+priv fn history_path(root: str, cargo: bool, p: Plan) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? return ""
+    let jobs = if cargo { "CARGO_BUILD_JOBS" } else { "BLOOD_JOBS" }
+    if !home.starts_with("/") || p.program.is_some() || p.cargo_jobs.is_some() ||
+        std.sys.Env.var(jobs).is_some() || p.verb == "clean" { return "" }
+    let key: Vec<str> = [root.clone(), p.verb.clone(), p.profile.clone()]
+    if cargo {
+        let cached = std.sys.Fs.exists(std.path.join(p.cargo_target, cargo_profile(p.profile))) ?? return ""
+        key.push("cargo")
+        key.push(p.identity.clone())
+        key.push(if cached { "warm" } else { "cold" })
+    } else { key.push("blood") }
+    let bytes = std.bytes.of_str(std.json.encode(key))
+    let id = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    "$home/.cache/blood-boiler/history/$id.json"
+}
+
+priv const HISTORY_SIZE: u64 = 20
+
+priv fn read_peaks(path: str) -> Vec<u64> needs { std.sys.Fs } {
+    let peaks = std.json.decode<Vec<u64>>(read_small(path)) ?? return []
+    if peaks.len() > HISTORY_SIZE { return [] }
+    for peak in peaks {
+        if peak == 0 || peak > 1_000_000 * ONE_CPU { return [] }
+    }
+    peaks
+}
+
+// Nearest-rank p90, with double weight for the last five observations.
+// Bound the learned estimate to the range supported by explicit job counts.
+priv fn learned_demand(path: str, default_cpus: u64) -> u64 needs { std.sys.Fs } {
+    if path == "" { return default_cpus }
+    let peaks = read_peaks(path)
+    if peaks.len() < 5 { return default_cpus }
+    let n = peaks.len()
+    for i in (n - 5)..n { peaks.push(peaks[i]) }
+    peaks.sort()
+    let milli = peaks[(peaks.len() * 9 + 9) / 10 - 1]
+    std.num.min(7u64, (milli + ONE_CPU - 1) / ONE_CPU)
+}
+
+priv fn record_peak(path: str, peak: Peaks) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if peak.samples < 2 || peak.milli == 0 { return }
+    let dir = std.path.parent(path) ?? return
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.lock_path_within("$dir/update", std.time.millis(100))?
+    defer std.sys.Fs.Lock.release(move lock)
+    let peaks = read_peaks(path)
+    if peaks.len() == HISTORY_SIZE { peaks = peaks.slice(1, peaks.len()) }
+    peaks.push(peak.milli)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(peaks)))?
+}

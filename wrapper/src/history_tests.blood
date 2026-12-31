@@ -1,0 +1,43 @@
+namespace wrapper;
+
+test "training separates workspaces, profiles, tools and Cargo cache state and skips overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        let .Some(p) = cargo_plan(["check"]) else { assert false; return }
+        p.cargo_target = "/repo/target"
+        let path = history_path("/repo", true, p)
+        assert !path.is_empty() && !path.contains("/repo")
+        assert path != history_path("/other", true, p)
+        let .Some(q) = plan(["check"], "") else { assert false; return }
+        assert path != history_path("/repo", false, q)
+        std.sys.Fs.make_dir_all("/repo/target/debug")?
+        assert path != history_path("/repo", true, p)
+        p.profile = "release"
+        assert path != history_path("/repo", true, p)
+        p.cargo_jobs = .Some("3")
+        assert history_path("/repo", true, p) == ""
+        std.sys.Env.Test.set("BLOOD_JOBS", "2")
+        assert history_path("/repo", false, q) == ""
+    }
+}
+
+test "rolling peak prediction waits for useful samples, weights recent runs and bounds the window" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("boiler-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/history/cache.json"
+        record_peak(path, Peaks { samples: 1, milli: 7000 })?
+        for _ in 0..4 { record_peak(path, Peaks { samples: 2, milli: 2200 })? }
+        assert learned_demand(path, 4) == 4
+        record_peak(path, Peaks { samples: 2, milli: 2200 })?
+        assert learned_demand(path, 4) == 3
+        for _ in 0..12 { record_peak(path, Peaks { samples: 3, milli: 1500 })? }
+        for _ in 0..2 { record_peak(path, Peaks { samples: 3, milli: 8300 })? }
+        assert learned_demand(path, 4) == 7
+        for _ in 0..5 { record_peak(path, Peaks { samples: 3, milli: 1500 })? }
+        assert read_peaks(path).len() == HISTORY_SIZE
+        assert learned_demand(path, 4) == 3
+        std.sys.write_text(path, "[0,0,0,0,0]")?
+        assert learned_demand(path, 4) == 4
+    }
+}
