@@ -83,6 +83,12 @@ if cargo check --locked; then exit 1; fi
 if BOILER_REMOTE=auto cargo clean; then exit 1; fi
 test -f target/private
 BOILER_REMOTE=auto cargo check --locked
+# Preflight fallback must pass the original flags and environment to Cargo.
+CARGO_TARGET_DIR="$sandbox/env" BOILER_REMOTE=auto cargo build --target-dir "$sandbox/cli" --locked
+test -d "$sandbox/cli/debug/deps"
+test ! -e "$sandbox/env"
+CARGO_TARGET_DIR="$sandbox/env" BOILER_REMOTE=auto cargo build --locked
+test -d "$sandbox/env/debug/deps"
 test -z "$(find "$sandbox/server/workspaces" -name Cargo.toml)"
 rm "$sandbox/server/cargo/bin/rustup"
 mv "$sandbox/server/cargo/bin/real" "$sandbox/server/cargo/bin/rustup"
@@ -174,22 +180,68 @@ test -x "$1/target/quick/probe"
 cargo clean --profile quick
 test ! -e "$1/target/quick"
 test -x target/quick/probe
+# The worker always writes to its workspace cache. Local target overrides
+# change only where the client installs validated, top-level binaries.
+cargo build --locked --release -p probe --target-dir target
+test -x target/release/probe
+test ! -e target/release/deps
+test -d "$1/target/release/deps"
+cmp target/release/probe "$1/target/release/probe"
+CARGO_TARGET_DIR="$sandbox/unused" cargo build --locked --release -p probe --target-dir="$sandbox/absolute dir"
+test ! -e "$sandbox/unused"
+cmp "$sandbox/absolute dir/release/probe" "$1/target/release/probe"
+test ! -e "$sandbox/absolute dir/release/probe.d"
+cargo clean --target-dir="$sandbox/absolute dir"
+test ! -e "$sandbox/absolute dir/release/probe"
+test -x "$1/target/release/probe"
 cargo build --workspace --release --features extra
 test "$(target/release/other)" = true
 test -x target/release/probe
 test "$(cargo run -p probe --bin other --release)" = false
 cd app
+out='local [ab]=output'
+mkdir -p 'local a=output'
+touch 'local a=output/source'
+CARGO_TARGET_DIR="./$out" cargo build --profile quick --locked
+test -x "$out/quick/probe"
+test ! -e "$1/src/app/$out"
+test -f "$1/src/app/local a=output/source"
+cmp "$out/quick/probe" "$1/target/quick/probe"
+touch "$out/private"
+test "$(cargo run --target-dir="$out" -- --target-dir=program)" = "first --target-dir=program $PWD"
+test -x "$out/debug/probe"
+test ! -e "$1/src/app/$out"
+# Changing destinations must not turn the previous download into source.
+cargo check --locked
+test ! -e "$1/src/app/$out"
+CARGO_TARGET_DIR="$out" cargo clean
+test ! -e "$out/debug/probe"
+test -x "$1/target/debug/probe"
+# A member's explicit target is distinct from the workspace default.
+cargo build --target-dir target --bin probe
+test -x target/debug/probe
+mv target/debug/probe "$sandbox/original-probe"
+ln -s "$sandbox/original-probe" target/debug/probe
+if cargo build --target-dir target --bin probe; then exit 1; fi
+test -L target/debug/probe
+test -x "$sandbox/original-probe"
+cargo build --target-dir ../target --bin probe
+test -x ../target/debug/probe
 test "$(cargo run -- 'two words')" = "first two words $PWD"
 sed -i 's/first/after/' src/main.rs
 touch -d '2 days ago' src/main.rs
 test "$(cargo run --bin probe -- 'two words')" = "after two words $PWD"
 version=$("$(dirname "$CARGO_REAL")/rustc" --version | cut -d' ' -f2)
 cargo "+$version" build --bin probe
+cargo build --target-dir=. --bin probe
+test -x debug/probe
+test ! -e CACHEDIR.TAG
 echo 'compile_error!("failure probe");' >> src/main.rs
 code=0
 cargo build --bin probe 2>"$sandbox/errors" || code=$?
 test "$code" = 101
 grep -q 'failure probe' "$sandbox/errors"
+test ! -e "$1/src/app/debug/probe"
 test "$(../target/debug/probe ok)" = "after ok $PWD"
 test -z "$(ls -A "$sandbox/server/jobs")"
 test -f "$sandbox/server/dirty"

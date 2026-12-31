@@ -15,7 +15,7 @@ Before the first loopback test and whenever either lockfile changes, fetch the l
 
 [`./wrapper/test-cargo.sh`](test-cargo.sh) requires a numbered stable Rust toolchain and Clippy via rustup, `flock` and readable `/proc/locks`.
 
-The test covers artifact downloads, rebuilds after backdated edits, rustup locking on failed installs, [checkpoint ordering](../docs/verification.md#the-checkpoint-race) and remote exit code 75 without local replay.
+The test covers binary downloads to default and custom target directories, CLI and environment precedence, local cleanup, source exclusions, preflight fallback, rebuilds after backdated edits, rustup locking on failed installs, [checkpoint ordering](../docs/verification.md#the-checkpoint-race) and remote exit code 75 without local replay.
 
 ## Rust cache benchmark
 

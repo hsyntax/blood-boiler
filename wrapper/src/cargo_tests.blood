@@ -17,6 +17,68 @@ test "Cargo routes explicit toolchains, workspace packages and features" {
     assert cargo_plan(["run", "--bin"]) is .None
 }
 
+test "Cargo target directories are local and flags take precedence" {
+    let .Some(p) = cargo_plan(["build", "--locked", "--release", "-p", "app", "--target-dir", "target"],
+        .Some("ignored")) else { assert false; return }
+    assert p.args == ["build", "--locked", "--release", "-p", "app"]
+    assert p.cargo_target == "target" && p.profile == "release"
+    for verb in ["build", "check", "test", "clippy"] {
+        assert cargo_plan([verb.clone(), "--target-dir=/tmp/a b=c"], .Some("")) is .Some(q) &&
+            q.args == [verb.clone()] && q.cargo_target == "/tmp/a b=c"
+        assert cargo_plan([verb.clone()], .Some("../out")) is .Some(q) &&
+            q.args == [verb.clone()] && q.cargo_target == "../out"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CARGO_TARGET_DIR", "client")
+        assert !cargo_settings() && cargo_environment()?.is_empty()
+        std.sys.Env.Test.set("CARGO_BUILD_TARGET_DIR", "unsupported")
+        assert cargo_settings()
+    }
+}
+
+test "target options end at the program or test arguments" {
+    let tail: Vec<str> = ["--target-dir", "program", "--target-dir=flag"]
+    assert cargo_plan(["run", "--target-dir=out", "--", "--target-dir", "program", "--target-dir=flag"]) is .Some(p) &&
+        p.args == ["build"] && p.cargo_target == "out" && p.program == .Some(tail)
+    assert cargo_plan(["run", "first", "--target-dir=arg"], .Some("env")) is .Some(p) &&
+        p.cargo_target == "env" && p.program == .Some(["first", "--target-dir=arg"])
+    assert cargo_plan(["test", "--target-dir", "out", "--", "--target-dir", "arg"]) is .Some(p) &&
+        p.args == ["test", "--", "--target-dir", "arg"] && p.cargo_target == "out"
+}
+
+test "invalid target options and explicit local cleanup stay with Cargo" {
+    let invalid: Vec<Vec<str>> = [["build", "--target-dir="], ["build", "--target-dir", ""],
+            ["build", "--target-dir", "--release"], ["build", "--target-dir=a", "--target-dir", "b"],
+            ["clean", "--target-dir=out"], ["clean", "--target-dir", "out"]]
+    for args in invalid {
+        assert cargo_plan(args) is .None
+    }
+    assert cargo_plan(["build"], .Some("")) is .None
+    assert cargo_plan(["clean", "-p", "app"], .Some("out")) is .None
+}
+
+test "Cargo outputs resolve from the invocation directory and only new targets become caches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cargo-output")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let cwd = "$root/member"
+        std.sys.Fs.make_dir_all(cwd)?
+        assert local_cargo_target(cwd, "target")? == "$cwd/target"
+        assert local_cargo_target(cwd, "./new/../../out")? == "$root/out"
+        assert local_cargo_target(cwd, "$root/out")? == "$root/out"
+        assert cargo_output_dir(cwd, "debug")? == "$cwd/debug"
+        assert !std.sys.Fs.exists("$cwd/CACHEDIR.TAG")?
+        assert cargo_output_dir("$root/out", "fast")? == "$root/out/fast"
+        assert std.sys.Fs.read_text("$root/out/CACHEDIR.TAG")? == CACHE_TAG
+        std.sys.Fs.symlink("$root/out", "$cwd/link")?
+        assert (try local_cargo_target(cwd, "link/sub")).is_err()
+        assert (try cargo_output_dir("$cwd/link", "debug")).is_err()
+        std.sys.Fs.symlink(cwd, "$root/out/release")?
+        assert (try cargo_output_dir("$root/out", "release")).is_err()
+    }
+}
+
 test "Cargo run arguments never cross the transport" {
     let .Some(p) = cargo_plan(["run", "-p", "app", "--bin=cli", "-F", "fast", "--", "x y", "--release"]) else {
         assert false

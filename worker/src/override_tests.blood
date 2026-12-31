@@ -12,6 +12,14 @@ test "remote CPU budgets and compiler widths are bounded" {
     }
 }
 
+test "only the worker chooses the Cargo target directory" {
+    for flag in ["--target-dir", "--target-dir=/client/path"] {
+        assert !valid_request(Request { toolchain: "cargo", args: ["build", flag.clone()], cwd: "." })
+        assert valid_request(Request { toolchain: "cargo", args: ["test", "--", flag.clone()], cwd: "." })
+    }
+    assert !valid_setting("CARGO_TARGET_DIR=/client/path")
+}
+
 test "both compilers respect lower explicit widths and the per-run CPU cap" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/root")?

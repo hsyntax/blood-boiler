@@ -27,7 +27,7 @@ priv fn valid_request(r: Request) -> bool {
     if r.cpus < 1 || r.cpus > 7 || r.blood_jobs < 1 || r.blood_jobs > 7 { return false }
     if r.args.is_empty() || r.cwd.is_empty() || r.cwd.starts_with("/") || r.cwd.split("/").contains("..") { return false }
     if r.toolchain == "cargo" {
-        if !canonical_cargo_jobs(r.args) { return false }
+        if !canonical_cargo_args(r.args) { return false }
         if r.args[0] == "clean" { return clean_args(r.args) }
         return r.args[0] == "check" || r.args[0] == "test" || r.args[0] == "build" || r.args[0] == "clippy"
     }

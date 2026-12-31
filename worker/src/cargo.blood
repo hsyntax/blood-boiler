@@ -103,11 +103,12 @@ priv fn prepare_rust(root: str, job: str, version: str, clippy: bool) -> u8
     }
 }
 
-// Clients send job counts through CARGO_BUILD_JOBS only. A raw option before
-// the delimiter would take precedence over the worker's effective job count.
-priv fn canonical_cargo_jobs(args: Vec<str>) -> bool {
+// Raw flags before the delimiter would override the worker's job limit or
+// redirect builds away from the workspace target directory.
+priv fn canonical_cargo_args(args: Vec<str>) -> bool {
     for a in args {
         if a == "--" { break }
+        if a == "--target-dir" || a.starts_with("--target-dir=") { return false }
         if a == "--jobs" || a.starts_with("--jobs=") { return false }
         if a.starts_with("-") && !a.starts_with("--") && a.split("=")[0].contains("j") { return false }
     }

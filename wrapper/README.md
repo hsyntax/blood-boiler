@@ -141,6 +141,7 @@ To update, repeat the install command. To uninstall, remove the symlink you crea
 | `BOILER_REMOTE=always cargo check --workspace --locked` | Verify the deployment with a locked workspace. |
 | `cargo test -p app -- --nocapture` | Run tests on the worker and stream output. Test arguments go to the worker. |
 | `cargo build --release --features extra` | Download executable binaries into the workspace's `target/release`. Debug builds use `target/debug`. |
+| `cargo build --locked --release -p app --target-dir out` | Build in the worker's usual cache and install executables in `./out/release` on the client. |
 | `cargo +1.95.0 run -p app --bin server -- --port 8080` | Build one binary, then run it locally with the original arguments, working directory and environment. |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Install Clippy if needed and run it remotely. `--fix` stays local. |
 | `cargo +nightly-2026-04-15 build --profile fast -j 4` | Use a dated nightly, a named Cargo profile and four build jobs. |
@@ -152,11 +153,19 @@ The client uses local `cargo metadata --no-deps` to locate the workspace and sel
 
 Use a committed, current `Cargo.lock` and `--locked` for reproducible builds. Changes the worker makes to a lockfile stay remote. Workers share [cached Rust compilations and registry downloads](../docs/worker.md#rust-compilation-cache) through S3. Each workspace has its own target directory on NVMe.
 
-With a remote configured, `cargo clean` clears that workspace's remote target directory. Use `-p NAME`, `--release` or `--profile NAME` to narrow the cleanup. A failed remote clean never triggers local cleanup. Shared caches and downloaded client binaries remain in place. Use `BOILER_REMOTE=never cargo clean` to remove local artifacts.
+### Cargo outputs and cleanup
+
+For `build`, `run`, `check`, `test` and `clippy`, the client accepts `--target-dir PATH` and `--target-dir=PATH`. Either flag overrides `CARGO_TARGET_DIR`. Relative paths start in the directory where you invoked Cargo, even inside a workspace member. Without an override, the destination is the workspace's `target` directory. Changing the destination preserves the worker's incremental cache.
+
+After a successful `build`, Boiler downloads only the top-level executables Cargo reports for binary targets. It installs each file atomically under `debug` (dev or test), `release` (release or bench) or the custom profile name. `run` downloads and launches the selected binary locally. Libraries, dependency files, examples, test executables, build-script outputs and incremental state stay on the worker. `check`, `test` and `clippy` download no artifacts. Use `BOILER_REMOTE=never` when you need the full target tree.
+
+With `--target-dir` or `CARGO_TARGET_DIR`, `cargo clean` runs locally. Boiler adds `CACHEDIR.TAG` to new target directories. If the target already exists without a tag, Boiler tags only newly created profile directories so later builds can skip them during source sync. Use a dedicated output directory and add it to `.gitignore`, especially if you reuse a pre-existing directory without a cache tag.
+
+With a remote configured and no target override, `cargo clean` clears that workspace's remote target directory. Use `-p NAME`, `--release` or `--profile NAME` to narrow the cleanup. A failed remote clean never triggers local cleanup. Shared caches and downloaded client binaries remain in place. Use `BOILER_REMOTE=never cargo clean` to remove local artifacts.
 
 Use a relative `--manifest-path` within the workspace. The client forwards only validated values of `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (1–7), `CARGO_INCREMENTAL` and `BOILER_CACHE_STATS` (0 or 1), `RUST_BACKTRACE` (0, 1 or full) and `CARGO_TERM_COLOR` (auto, always or never).
 
-Unsupported commands and flags stay local, including `fmt`, `publish`, cross targets, clean with `--target-dir` and custom message formats. Ignored lockfiles, external path dependencies, custom target directories and detected client-specific compiler settings cause local fallback in `auto` for non-clean jobs and fail in `always`. Use `BOILER_REMOTE=never` for private registries, local configuration, custom linkers, unsupported native libraries or builds requiring Git metadata.
+Unsupported commands and flags stay local, including `fmt`, `publish`, cross targets and custom message formats. Ignored lockfiles, external path dependencies, target directories set through Cargo configuration or `CARGO_BUILD_TARGET_DIR`, and detected client-specific compiler settings cause local fallback in `auto` for non-clean jobs and fail in `always`. Use `BOILER_REMOTE=never` for private registries, local configuration, custom linkers, unsupported native libraries or builds requiring Git metadata.
 
 ### Workspace Cargo configuration
 
@@ -190,7 +199,7 @@ Exclusions cannot catch every secret.
 | Direction | Files |
 | --- | --- |
 | To the worker | Tracked files with local edits, untracked files allowed by Git ignore rules and supported [workspace Cargo settings](#workspace-cargo-configuration) |
-| Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout. Cargo also excludes `target` directories, `.cargo/config` and `.cargo/config.toml`. |
+| Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout. Cargo also excludes `target` directories, the active output directory, tagged cache directories, `.cargo/config` and `.cargo/config.toml`. |
 | Back to your machine | The requested Blood executable or selected Cargo binaries after successful builds |
 
 A tracked file matching the [exclusion patterns](src/transport.blood) or a symlink with a non-UTF-8 name blocks remote execution.

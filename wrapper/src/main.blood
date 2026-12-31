@@ -102,7 +102,7 @@ priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std
 
 priv struct Remote { priv cargo: bool, priv base: str, priv job: str, priv target: Target }
 
-priv fn connect(root: str, tmp: str, remote: Remote) -> Session
+priv fn connect(root: str, tmp: str, remote: Remote, cargo_target: str) -> Session
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
@@ -120,7 +120,7 @@ priv fn connect(root: str, tmp: str, remote: Remote) -> Session
         fail Problem { message: "choose TMPDIR outside the source tree" }
     }
     let started = std.sys.Clock.now()
-    prepare_manifest(root, tmp, remote.cargo)?
+    prepare_manifest(root, tmp, remote.cargo, cargo_target)?
     let manifest_ns = std.sys.Clock.now() - started
     let requested = std.sys.Clock.now()
     let host = match remote.target {
@@ -166,7 +166,8 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     let base = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/boiler/worker"
     let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
     let job = std.enc.hex_str(nonce.view_of())
-    let candidate = if cargo { cargo_plan(args) } else { plan(args, "$base/jobs/$job/out/artifact") }
+    let candidate = if cargo { cargo_plan(args, std.sys.Env.var("CARGO_TARGET_DIR")) }
+        else { plan(args, "$base/jobs/$job/out/artifact") }
     let .Some(p) = candidate else { return local(cargo, args, "local command or flags")? }
     let clean = cargo && p.args[0] == "clean"
     let custom = if cargo { cargo_settings() } else { local_settings() }
@@ -215,7 +216,11 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
             fail Problem { message: "choose a separate output for the new compiler" }
         }
     }
-    let s = connect(root, path, Remote { cargo, base, job, target: destination }) catch {
+    // With --target-dir . the directory also contains the sources.
+    let exclude = if cargo && (cwd == p.cargo_target || std.path.is_under_in(.Posix, cwd, p.cargo_target)) {
+        std.path.join(p.cargo_target, cargo_profile(p.profile))
+    } else { p.cargo_target.clone() }
+    let s = connect(root, path, Remote { cargo, base, job, target: destination }, exclude) catch {
         Problem { message, .. } => {
             if fallback {
                 return local(cargo, args, message)?

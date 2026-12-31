@@ -17,7 +17,7 @@ priv fn real_cargo() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 priv fn cargo_settings() -> bool needs { std.sys.Env } {
     for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
         "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC",
-        "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_BUILD_TARGET_DIR",
         "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
         "CARGO_NET_OFFLINE", "CARGO_REGISTRY_TOKEN",
@@ -86,7 +86,7 @@ priv fn lint_args(args: Vec<str>) -> bool {
     !value
 }
 
-priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
+priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Plan> {
     let i = 0u64
     let p = Plan { args: [], output: "" }
     if args.len() > 0 && args[0].starts_with("+") {
@@ -103,7 +103,7 @@ priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
     p.args.push(if run { "build" } else { verb.clone() })
     i += 1
     if verb == "clean" {
-        if !clean_plan(mut p, args.slice(i, args.len())) { return .None }
+        if target_env is .Some || !clean_plan(mut p, args.slice(i, args.len())) { return .None }
         return .Some(p)
     }
     let flags: Vec<str> = ["--release", "-r", "--locked", "--all-features", "--no-default-features",
@@ -125,6 +125,19 @@ priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
             break
         }
         let key = a.split("=")[0].clone()
+        // A target override selects the client destination only. Keep it out
+        // of the request so builds share the worker's incremental cache.
+        if key == "--target-dir" {
+            if !p.cargo_target.is_empty() { return .None }
+            if a == key {
+                i += 1
+                if i == args.len() || args[i].starts_with("-") { return .None }
+                p.cargo_target = args[i].clone()
+            } else { p.cargo_target = a[key.len() + 1..a.len()].clone() }
+            if p.cargo_target.is_empty() { return .None }
+            i += 1
+            continue
+        }
         // Cargo command-line flags override its environment. Send one job
         // setting so no flag can override the worker's per-run CPU ceiling.
         if key == "--jobs" || a.starts_with("-j") {
@@ -166,6 +179,10 @@ priv fn cargo_plan(args: Vec<str>) -> Option<Plan> {
             filter = true
         } else { return .None }
         i += 1
+    }
+    if p.cargo_target.is_empty() && target_env is .Some(dir) {
+        if dir.is_empty() { return .None }
+        p.cargo_target = dir.clone()
     }
     .Some(p)
 }
@@ -262,7 +279,10 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
     let cargo = real_cargo()?
     let dir = std.path.parent(cargo) ?? fail Problem { message: "missing cargo directory" }
     let compiler = std.sys.command("$dir/rustc")
-    let metadata = std.sys.command(cargo)
+    // Inspect the underlying configuration even when a CLI flag supersedes
+    // an invalid CARGO_TARGET_DIR. Leave the parent environment untouched.
+    let metadata = std.sys.argv_command(["env", "-u", "CARGO_TARGET_DIR", cargo.clone()])
+    metadata.stdout = .Capture
     if p.selector != "" {
         compiler.args.push(p.selector.clone())
         metadata.args.push(p.selector.clone())
@@ -296,6 +316,8 @@ priv fn cargo_project(cwd: str, mut p: Plan) -> str
     if m.target_directory != "$root/target" || !(cwd == root || cwd.starts_with("$root/")) {
         fail Problem { message: "custom Cargo target directory or external workspace" }
     }
+    if p.cargo_target.is_empty() { p.cargo_target = m.target_directory.clone() }
+    else { p.cargo_target = local_cargo_target(cwd, p.cargo_target)? }
     let ancestor = cwd.clone()
     loop {
         if std.sys.Fs.exists("$ancestor/.cargo/config")? || (ancestor != root && std.sys.Fs.exists("$ancestor/.cargo/config.toml")?) {
@@ -368,13 +390,62 @@ priv fn binary_names(messages: str, remote_dir: str) -> Vec<str> fails { Problem
     names
 }
 
-priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, messages: str, p: Plan) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Problem } {
-    let profile = match p.profile {
+/// Fold relative components even for directories that don't exist yet.
+/// Refuse symlink redirects before using the path for source selection.
+priv fn local_cargo_target(cwd: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let walk = std.path.resolve_start(cwd, path)
+    while std.path.resolve_next(mut walk) is .Some(dir) {
+        let entry = std.sys.Fs.lstat(dir) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            e => fail e,
+        }
+        if !(entry.kind is .Dir) { fail std.sys.io(.Invalid, "unsafe Cargo output directory: $dir") }
+    }
+    std.path.resolve_finish(walk)
+}
+
+priv fn cargo_profile(profile: str) -> str {
+    match profile {
         "dev" | "test" => "debug",
         "release" | "bench" => "release",
-        _ => p.profile.clone(),
+        _ => profile.clone(),
     }
+}
+
+priv const CACHE_TAG: str = "Signature: 8a477f597d28d172789f06886806bc55\n"
+
+/// Cargo clean can delete an entire tagged tree. Tag only a directory we
+/// created exclusively, never a user-provided directory that already exists.
+priv fn cargo_output_dir(target: str, profile: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(target) ?? fail std.sys.io(.Invalid, target)
+    std.sys.Fs.make_dir_all(parent)?
+    let dir = std.path.join(target, profile)
+    for path in [target.clone(), dir.clone()] {
+        let created = try {
+            std.sys.Fs.create_dir(path)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            e => fail e,
+        }
+        if !(std.sys.Fs.lstat(path)?.kind is .Dir) || std.sys.Fs.resolve(path)? != path {
+            fail std.sys.io(.Invalid, "unsafe Cargo output directory: $path")
+        }
+        // For an existing untagged target (including --target-dir .), the
+        // new profile alone is disposable and must stay out of later syncs.
+        if created && (path == target || !std.sys.Fs.exists("$target/CACHEDIR.TAG")?) {
+            let fd = std.sys.Fs.open("$path/CACHEDIR.TAG", .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, CACHE_TAG)?
+        }
+    }
+    dir
+}
+
+priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, messages: str, p: Plan) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    let profile = cargo_profile(p.profile)
     let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
     let remote = "$ws/target/$profile"
     let names = binary_names(messages, remote)?
@@ -382,12 +453,7 @@ priv fn fetch_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Puls
         fail Problem { message: "expected one matching executable for cargo run" }
     }
     if names.is_empty() { return "" }
-    let target_dir = "${s.root}/target"
-    let dir = "$target_dir/$profile"
-    for path in [target_dir.clone(), dir.clone()] {
-        std.sys.Fs.make_dir_all(path)?
-        if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail Problem { message: "unsafe Cargo output directory: $path" } }
-    }
+    let dir = cargo_output_dir(p.cargo_target, profile)?
     for name in names {
         let out = "$dir/$name"
         if std.sys.Fs.exists(out)? && !(std.sys.Fs.lstat(out)?.kind is .File) {
