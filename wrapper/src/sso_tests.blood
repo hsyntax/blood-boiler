@@ -97,3 +97,14 @@ test "a new invocation can reuse an SSO role only while the same CLI login exist
         }
     }
 }
+
+test "role cache lifetime stays within both the refresh margin and the five minute cap" {
+    verify.property(seed: 722, trials: 256) { mut t =>
+        let expiry = 8_000_000_000_000u64
+        let now = expiry - 900_000 + t.pick(1_000_000)
+        let ttl = sso_ttl(TEST_ROLE, now)
+        let end = now + ttl * 1000
+        ttl <= 300 && (ttl == 0 || end + 300_000 <= expiry) &&
+            (ttl == 300 || end + 301_000 > expiry)
+    }
+}

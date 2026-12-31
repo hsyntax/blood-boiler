@@ -140,6 +140,19 @@ priv fn reserve_source(s: Session, tmp: str, watch: std.sys.SignalWatcher, mut p
     reply
 }
 
+@derive(Copy, Eq)
+priv enum SourceStep { Uploaded, Matched, Repair, Busy, Reconnect, Failed }
+
+// A successful combined rsync has already installed the tree. A successful
+// probe only holds the lease, and needs independent evidence of equality.
+priv fn source_step(code: u8, shared: bool, compare: bool, digest: str, reply: str) -> SourceStep {
+    if code == 75 { return .Busy }
+    if code == 255 && shared { return .Reconnect }
+    if code != 0 { return .Failed }
+    if !compare { return .Uploaded }
+    if !digest.is_empty() && reply == digest { .Matched } else { .Repair }
+}
+
 priv fn sync_workspace(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, mut pulse: Pulse,
     remote: RemotePlan, probe: Probe)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals }
@@ -156,18 +169,15 @@ priv fn sync_workspace(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, m
     loop {
         let reply = reserve_source(s, tmp, watch, mut pulse, remote.sync, server, compare)?
         let result = status(reply.status)
-        if result == 0 {
-            if compare {
-                if reply.stdout == digest {
-                    route = "fingerprint matched"
-                } else {
-                    route = "fingerprint mismatch + rsync"
-                    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync, s.socket))?
-                }
-            }
+        let step = source_step(result, s.shared, compare, digest, reply.stdout)
+        if step is .Uploaded { break }
+        if step is .Matched { route = "fingerprint matched"; break }
+        if step is .Repair {
+            route = "fingerprint mismatch + rsync"
+            upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync, s.socket))?
             break
         }
-        if result == 255 && s.shared {
+        if step is .Reconnect {
             // A dying master can lose a reservation reply. Reconcile that
             // job over a fresh connection before retrying preflight once.
             s.shared = false
@@ -181,7 +191,7 @@ priv fn sync_workspace(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, m
             fail Problem { message: cause, code: 75 }
         }
         if result == 77 || result == 255 { fail Problem { message: "cannot prepare remote workspace ($result)", code: 75 } }
-        if result != 75 { fail Problem { message: "source sync failed ($result)" } }
+        if !(step is .Busy) { fail Problem { message: "source sync failed ($result)" } }
         if retries == 2 { notice("Waiting for the remote workspace to become available…") }
         if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy", code: 75 } }
         // Concurrent workspaces can briefly contend on the worker admission gate.

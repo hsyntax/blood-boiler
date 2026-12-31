@@ -1,6 +1,6 @@
 # Build protocol verification
 
-[Run the Blood suites](../packaging/README.md#run-the-tests). Graph tests explore all reachable states. Cargo tests sample arguments, environments and artifacts with fixed seeds.
+[Run the Blood suites](../packaging/README.md#run-the-tests). Graph tests explore all reachable states of each finite model. Property tests use fixed seeds so failures are reproducible.
 
 ## What the models check
 
@@ -14,9 +14,18 @@
 | [Local admission](../wrapper/src/admission_tests.blood) | Three concurrent clients cannot reserve the same idle CPU capacity. A compiler surviving wrapper death retains its reservation. |
 | [Adaptive reservations](../wrapper/src/feedback_model_tests.blood) | With changing demand, stale samples and pressure, new admissions respect both CPU budgets and the cooldown. |
 | [Wrapper routing](../wrapper/src/model_tests.blood) | After target selection, only `auto` permits local fallback before submission. Remote `cargo clean` never deletes local files. |
+| [Source sync](../wrapper/src/sync_model_tests.blood) | A job needs a lease and the requested source revision. Skipping rsync also requires a successful comparison against the worker tree. |
 | [Checkpoint ordering](../worker/src/checkpoint_tests.blood) | Each completed write reaches the snapshot or leaves a retry marker, even on upload failure. |
 | [Snapshot publication](../cache/src/model_tests.blood) | Interruptions cannot leave dangling blob references or discard the verified fallback. After a lost manifest reply, the same worker can publish identical or changed bytes. |
 | [Rust toolchains](../worker/src/rust_tests.blood) | The compiler probe must pass. Clippy also requires a successful component check or install. |
+
+## Go requests and source sync
+
+The [Go properties](../wrapper/src/go_tests.blood) generate 512 plans with different commands, package scopes, argument forms, race settings and CPU limits. They compare the serialized and decoded arguments with the expected worker command and check the client's scheduling decision. Another 256 cases exercise rejected paths, duplicate flags and incompatible requests. The [worker tests](../worker/src/go_tests.blood) check the actual command for all 56 combinations of CPU allocation and requested parallelism. The [SSO property](../wrapper/src/sso_tests.blood) checks 256 expiration times around the refresh window and cache lifetime limit.
+
+The source model calls the [client's decision function](../wrapper/src/sync.blood) across repeated jobs. It tracks two client revisions, a local hint and a worker tree that can drift or be left partially updated. It explores busy reservations, lost replies, cancellation before retry, missing fingerprints and interrupted repairs. Two negative controls must find failures when a local hint alone authorizes a skip or the client ignores a nonzero status.
+
+The model assumes a stable local tree during each invocation, exclusive worker access under the lease, distinct digests for different revisions and a correct mirror after successful rsync. [Filesystem tests](../wrapper/src/plan_tests.blood) exercise the real manifest, hash and rsync commands. The [Go loopback suite](../wrapper/test-go.sh) covers changes with preserved timestamps and repairs after worker drift.
 
 ## Concurrent local builds
 

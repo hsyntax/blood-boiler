@@ -1,0 +1,136 @@
+namespace wrapper;
+
+// Two distinct client revisions and a third worker tree left by another
+// job or an interrupted transfer. Edits occur between invocations.
+@derive(Copy, Eq, Hash)
+priv enum SyncPhase { Idle, Reserve, Reconcile, Repair, Run }
+
+@derive(Copy, Eq, Hash)
+priv struct Mirror {
+    priv phase: SyncPhase = .Idle,
+    priv local: u8 = 1,
+    priv remote: u8 = 0,
+    priv hint: u8 = 0,
+    priv shared: bool = true,
+    priv leased: bool = false,
+    priv skipped: bool = false,
+    priv verified: bool = false,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SyncEvent { Edit, Drift, Start, Busy, Lost, Cancelled, Error, Success, Unreadable, Interrupt, Finish }
+
+@derive(Copy)
+priv struct SyncModel {
+    priv trust_hint: bool = false,
+    priv ignore_error: bool = false,
+}
+
+impl verify.Named<SyncEvent> for SyncModel {
+    fn action_name(_m: Self, action: SyncEvent) -> str { std.text.show(action) }
+}
+
+impl verify.Model<Mirror, SyncEvent> for SyncModel {
+    fn init(_m: Self, mut out: Vec<Mirror>) { out.push(Mirror {}) }
+
+    fn actions(_m: Self, s: Mirror, mut out: Vec<SyncEvent>) {
+        match s.phase {
+            .Idle => { out.push(.Edit); out.push(.Drift); out.push(.Start) },
+            .Reserve => {
+                out.push(.Busy)
+                out.push(.Lost)
+                out.push(.Error)
+                out.push(.Success)
+                if s.hint == s.local { out.push(.Unreadable) }
+            },
+            .Reconcile => { out.push(.Cancelled); out.push(.Error) },
+            .Repair => { out.push(.Success); out.push(.Interrupt) },
+            .Run => out.push(.Finish),
+        }
+    }
+
+    fn step(m: Self, s: Mirror, event: SyncEvent) -> Option<Mirror> {
+        let n = s
+        match s.phase {
+            .Idle => {
+                if event is .Edit { n.local = 3 - s.local }
+                else if event is .Drift { n.remote = 0 }
+                else { n.phase = .Reserve }
+            },
+            .Reserve => {
+                let compare = s.hint == s.local
+                let code = match event { .Busy => 75u8, .Lost => 255u8, .Error => 23u8, _ => 0u8 }
+                let reply = if event is .Unreadable { "" } else { "${s.remote}" }
+                n.leased = code == 0
+                n.verified = compare && event is .Success && s.local == s.remote
+                if !compare && code == 0 { n.remote = s.local }
+                if event is .Busy || event is .Lost || event is .Error { n.remote = 0 }
+                let step = source_step(if m.ignore_error { 0u8 } else { code }, s.shared, compare, "${s.local}", reply)
+                if m.trust_hint && compare && code == 0 { step = .Matched }
+                match step {
+                    .Uploaded => { n.hint = s.local; n.phase = .Run },
+                    .Matched => { n.skipped = true; n.phase = .Run },
+                    .Repair => n.phase = .Repair,
+                    .Busy => {},
+                    .Reconnect => { n.shared = false; n.phase = .Reconcile },
+                    .Failed => n.phase = .Idle,
+                }
+            },
+            .Reconcile => n.phase = if event is .Cancelled { .Reserve } else { .Idle },
+            .Repair => {
+                if event is .Interrupt { n.remote = 0; n.leased = false; n.phase = .Idle }
+                else { n.remote = s.local; n.phase = .Run }
+            },
+            .Run => n = Mirror { local: s.local, remote: s.remote, hint: s.hint },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: Mirror, mut broken: Vec<verify.FailureId>) {
+        if ((s.phase is .Run || s.phase is .Repair) && !s.leased) ||
+            (s.phase is .Run && (s.local != s.remote || (s.skipped && !s.verified))) {
+            broken.push(verify.FailureId.invariant("sync", .Custom("unverified source or missing lease")))
+        }
+    }
+}
+
+test "a local fingerprint never authorizes running a stale or unleased mirror" {
+    let spec = verify.spec<SyncModel, Mirror, SyncEvent>(SyncModel {})
+    let graph = spec.explore(.{ name: "source sync", deadlock: false })
+    let skipped = false
+    let repaired = false
+    let reconnected = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) {
+            if s.phase is .Run && s.skipped { skipped = true }
+            if s.phase is .Repair && s.remote != s.local { repaired = true }
+            if s.phase is .Run && !s.shared { reconnected = true }
+        }
+    }
+    assert skipped && repaired && reconnected
+    for mutation in [SyncModel { trust_hint: true }, SyncModel { ignore_error: true }] {
+        let bad = verify.spec<SyncModel, Mirror, SyncEvent>(mutation)
+        verify.assert_all_break([
+            verify.breaks("unsafe sync", bad.try_explore(.{ name: "broken sync", deadlock: false }).verdict,
+                op: .Some("sync"), kind: .Some(.Custom("unverified source or missing lease"))),
+        ])
+    }
+}
+
+test "only successful reservations accept a matching digest and only shared connections reconnect" {
+    for i in 1..256 {
+        let code = i.to_u8()
+        for shared in [false, true] {
+            for compare in [false, true] {
+                let step = source_step(code, shared, compare, "same", "same")
+                if i == 75 { assert step is .Busy }
+                else if i == 255 && shared { assert step is .Reconnect }
+                else { assert step is .Failed }
+            }
+        }
+    }
+    assert source_step(0, true, true, "", "") is .Repair
+    assert source_step(0, true, true, "digest", "digest\n") is .Repair
+    assert source_step(0, false, true, "digest", "") is .Repair
+    assert source_step(0, false, false, "", "") is .Uploaded
+}
