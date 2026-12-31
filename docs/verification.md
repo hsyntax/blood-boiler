@@ -19,6 +19,8 @@
 
 ## Concurrent local builds
 
+See the [scheduling research and follow-up experiments](local-admission.md) for the rationale behind whole-command reservations.
+
 The [admission model](../wrapper/src/admission_tests.blood) explores two four-CPU builds and a two-CPU check that all observe six idle CPUs on an eight-CPU machine. It calls the same accounting and admission functions as the client. A claim holds the gate from its budget check through publication. The model explores cancellation, completion, wrapper death with a surviving compiler, and remote placement. Two negative controls must find overcommitment when the gate is released before publication or the launcher alone owns the reservation.
 
 The client limits admissions by both measured idle CPUs and the unreserved portion of the shared budget. The budget starts at the observed idle capacity. Later reservations carry forward the lowest ceiling from live reservations, the current CPU limit and the sum of idle and reserved CPUs. This lets a busy reserved build contribute to measured load without charging its full reservation a second time.

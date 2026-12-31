@@ -9,6 +9,10 @@ from pathlib import Path
 from threading import Thread
 
 
+reuse = b'{"action":"reuse"}'
+acquire = b'{"action":"acquire"}'
+
+
 class Invoke(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.path == "/2015-03-31/functions/local-test/invocations"
@@ -18,13 +22,13 @@ class Invoke(BaseHTTPRequestHandler):
         assert auth.startswith("AWS4-HMAC-SHA256 Credential=test/")
         assert "/us-west-2/lambda/aws4_request" in auth
         request = self.rfile.read(int(self.headers["Content-Length"]))
-        assert request in (b'{"action":"acquire"}', b'{"action":"reuse"}')
+        assert request in (acquire, reuse)
         self.server.calls.append(request)
         self.send_response(200)
-        if self.server.fail:
+        if self.server.fail or (self.server.reject_launch and request == acquire):
             self.send_header("X-Amz-Function-Error", "Unhandled")
         self.end_headers()
-        if self.server.cold and request == b'{"action":"reuse"}':
+        if self.server.cold and request == reuse:
             self.wfile.write(b'{"state":"unavailable","host":""}')
         else:
             self.wfile.write(b'{"state":"ready","host":"loopback"}')
@@ -36,6 +40,7 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
                AWS_ENDPOINT_URL_LAMBDA=f"http://127.0.0.1:{server.server_port}",
                AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="false", NO_PROXY="*", no_proxy="*",
                BLOOD_BOILER_TIMING="1")
+    server.reject_launch = False
     Thread(target=server.serve_forever, daemon=True).start()
     for mode, fail, cold, pin in [
         ("always", False, False, False),
@@ -55,8 +60,6 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
         result = subprocess.run(command, env=dict(env, BOILER_REMOTE=mode),
                                 stderr=subprocess.PIPE, text=True, timeout=90)
         print(result.stderr, end="")
-        reuse = b'{"action":"reuse"}'
-        acquire = b'{"action":"acquire"}'
         if mode == "always":
             assert server.calls == [acquire]
         elif pin:
@@ -108,4 +111,31 @@ with HTTPServer(("127.0.0.1", 0), Invoke) as server, tempfile.TemporaryDirectory
         job.stdin.close()
         job.kill()
         job.wait(timeout=5)
+
+    # Start four independent clients together, and hold every compiler until
+    # all admission decisions are visible. Simulate a failed cold launch so
+    # the same probe runs on fallback. Host load can only reduce admissions.
+    server.calls = []
+    server.reject_launch = True
+    cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))[:5]))
+    jobs = []
+    try:
+        for _ in range(4):
+            jobs.append(subprocess.Popen(["taskset", "-c", cpus, "wrapper", "check"],
+                        env=dict(env, BOILER_REMOTE="auto", BLOOD_REAL=str(probe), BLOOD_JOBS="2"),
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        for proc in jobs:
+            assert select.select([proc.stdout], [], [], 15)[0]
+            assert proc.stdout.readline() == b"ready\n"
+        assert server.calls.count(reuse) == 4
+        assert server.calls.count(acquire) >= 2
+        assert len(list(directory.glob("job-*"))) == 4
+        for proc in jobs:
+            _, err = proc.communicate(b"finish\n", timeout=10)
+            assert proc.returncode == 0 and b"reserved 2 CPU" in err, err
+    finally:
+        for proc in jobs:
+            proc.stdin.close()
+            proc.kill()
+            proc.wait(timeout=5)
     server.shutdown()

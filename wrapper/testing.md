@@ -29,7 +29,7 @@ Build times include sync and artifact transfer. The benchmark times snapshots se
 
 ## Offline integration test
 
-[`./wrapper/test-blood.sh`](test-blood.sh) requires Python 3 and `taskset`. It checks signed Lambda requests against a loopback server with synthetic credentials, exercises ready and absent workers, pins the client to one CPU to force acquisition and tests fallback on a function error. It kills a wrapper while a local compiler is still alive, checks that a second client sees the reservation, and verifies release on compiler exit. It also exercises direct-host source selection, compilation, download and local execution. [CPU tests](src/capacity_tests.blood) use synthetic Linux counters to check the two-core threshold independently of host load.
+[`./wrapper/test-blood.sh`](test-blood.sh) requires Python 3 and `taskset`. It checks signed Lambda requests against a loopback server with synthetic credentials, exercises ready and absent workers, pins the client to one CPU to force acquisition and tests fallback on a function error. It kills a wrapper while a local compiler is still alive, checks that a second client sees the reservation, and verifies release on compiler exit. It also starts four clients together on at most five CPUs, checks that at least two of the four two-CPU requests spill over, and exercises direct-host source selection, compilation, download and local execution. [CPU tests](src/capacity_tests.blood) use synthetic Linux counters to check the two-core threshold independently of host load.
 
 For a full compiler build, run `./wrapper/test-blood.sh /absolute/path/to/blood`. It builds the checkout’s committed `HEAD` over loopback and compares the remote seed with the local compiler.
 
