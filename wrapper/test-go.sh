@@ -303,6 +303,9 @@ for path in nested/dangling redirect/app; do
     if go build -buildvcs=false -o "$path" ./cmd/app/; then echo 'unsafe output accepted' >&2; exit 1; fi
 done
 test -L nested/dangling
+BOILER_REMOTE=auto go build -buildvcs=false -o redirect/local-app ./cmd/app/ 2>"$sandbox/redirect.log"
+grep -q 'Local execution.*unsafe output directory' "$sandbox/redirect.log"
+test "$(nested/local-app)" = first
 rm -rf nested redirect
 if go build -o "$sandbox/stamped" ./cmd/app; then echo 'VCS metadata lost' >&2; exit 1; fi
 test ! -e "$sandbox/stamped"

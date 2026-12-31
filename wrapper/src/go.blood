@@ -225,7 +225,10 @@ priv fn resolve_go(cwd: str, mut p: Plan, mut result: RemotePlan)
     if !p.output.is_empty() {
         let output = std.path.join(cwd, p.output)
         let parent = std.path.parent(output) ?? fail Problem { message: "missing Go output directory" }
-        let _ = local_output_dir(cwd, parent)?
+        let _ = local_output_dir(cwd, parent) catch {
+            std.sys.IoError { kind: .Invalid, path } => fail Problem { message: path.clone() },
+            e => fail e,
+        }
         let _ = output_file(output)?
         result.create_output_dirs = true
         result.request.go_output = true
