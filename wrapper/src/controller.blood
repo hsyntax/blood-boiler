@@ -14,29 +14,37 @@ priv fn controller_config(config: Controller) -> aws.Config needs { std.sys.Env 
     cfg
 }
 
-priv fn acquire(config: Controller) -> str
+priv fn acquire(config: Controller, reuse_only: bool) -> Option<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, aws.runtime.Attempt } fails { Problem } {
     let cfg = controller_config(config)?
     let env = aws.runtime.capture_credential_env()
     provide { aws.runtime.Settings.Fixed(cfg, env), aws.runtime.DefaultCredentials, aws.runtime.Configured, lambda.Live() } {
-        poll_controller(config.controller)?
+        let started = std.sys.Clock.now()
+        let host = poll_controller(config.controller, reuse_only)?
+        if host.is_some() && std.sys.Env.var("BLOOD_BOILER_TIMING") == .Some("1") {
+            notice("Controller · ${elapsed(std.sys.Clock.now() - started)}")
+        }
+        host
     }
 }
 
 // Invoke is synchronous and cannot be replayed safely after a transport failure.
 // Only retry explicit throttles and the controller's transient states.
-priv fn poll_controller(name: str) -> str needs { lambda.Client, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+priv fn poll_controller(name: str, reuse_only: bool = false) -> Option<str> needs { lambda.Client, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let input = lambda.InvokeInput {
         function_name: name.clone(),
-        payload: std.bytes.of_str(r#"{"action":"acquire"}"#),
+        payload: std.bytes.of_str(if reuse_only { r#"{"action":"reuse"}"# } else { r#"{"action":"acquire"}"# }),
     }
     let last: str = ""
-    let deadline = std.sys.Clock.now() + 600_000_000_000
+    // The controller serializes requests. A burst of clients can throttle
+    // a reuse probe even when the worker is healthy. Bound probe retries.
+    let deadline = std.sys.Clock.now() + if reuse_only { 2_000_000_000u64 } else { 600_000_000_000u64 }
     while std.sys.Clock.now() < deadline {
         let result = lambda.Client.invoke(input) catch {
             aws.Error.Service { code, status, .. } => {
                 if code == "TooManyRequestsException" || code == "ThrottlingException" {
-                    std.sys.Clock.sleep(std.time.millis(1000 + (std.sys.Clock.now() % 1500).to_i64()))
+                    let delay = if reuse_only { 100 + std.sys.Clock.now() % 250 } else { 1000 + std.sys.Clock.now() % 1500 }
+                    std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
                     continue
                 }
                 fail Problem { message: "Lambda invocation failed (HTTP $status)" }
@@ -51,7 +59,9 @@ priv fn poll_controller(name: str) -> str needs { lambda.Client, std.sys.Clock, 
         }
         let value = std.text.from_utf8_slice(result.payload.view_of()) ?? fail Problem { message: "invalid Lambda response" }
         let r = std.json.decode<Reply>(value) ?? fail Problem { message: "unexpected Lambda response" }
-        if r.state == "ready" { return r.host }
+        if r.state == "ready" { return .Some(r.host) }
+        if reuse_only && r.state == "unavailable" { return .None }
+        if reuse_only { fail Problem { message: "builder unavailable" } }
         if r.state != "starting" && r.state != "draining" && r.state != "terminated" {
             fail Problem { message: "builder unavailable" }
         }

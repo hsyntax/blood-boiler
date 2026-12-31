@@ -14,6 +14,7 @@ priv struct Request {
 }
 
 priv struct Plan {
+    priv demand: u64 = 4,
     priv config: CargoConfig = CargoConfig {},
     priv selector: str = "",
     priv cargo_target: str = "",
@@ -114,7 +115,8 @@ priv fn plan(args: Vec<str>, artifact: str) -> Option<Plan> {
         i += 1
     }
     if verb == "" || (verb == "build" && output == "") { return .None }
-    .Some(Plan { args: words, output, compiler_build })
+    let demand = if verb == "check" || verb == "lint" { 2u64 } else { 4u64 }
+    .Some(Plan { args: words, output, compiler_build, demand })
 }
 
 /// SSH passes these paths to a shell. Keep compiler flags and local output paths out of it.

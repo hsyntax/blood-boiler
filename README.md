@@ -22,7 +22,7 @@ After **10 idle minutes** (default), the worker saves Blood caches and crates.io
 
 1. [Package the binaries](packaging/README.md) and [deploy with Terraform](infra/README.md) once.
 2. On each client, [review uploads](wrapper/README.md#input-boundary) before [installing the shim](wrapper/README.md#install-or-update). The shim syncs uncommitted edits and non-ignored untracked files.
-3. The first remote command starts the worker. Check stderr for `Worker ready` or `Local execution`.
+3. Run a supported command and check stderr for `Worker ready` or `Local execution`. Use `BOILER_REMOTE=always blood check` to verify a new deployment.
 
 ```sh
 blood test
@@ -37,11 +37,13 @@ cargo run --bin server -- --port 8080
 
 | `BOILER_REMOTE` | [Supported commands](wrapper/README.md#operation) |
 | --- | --- |
-| `auto` (default) | Prefer the worker. Fall back locally only before submission, never for remote `cargo clean`. |
+| `auto` (default) | Reuse a ready worker. Otherwise run locally if the [estimated CPU demand](wrapper/README.md#local-cpu-reservations) fits and at least two logical CPUs are free. Request a worker if capacity is short. |
 | `always` | Require a worker or fail. |
 | `never` | Run locally. |
 
-Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally. The shim never replays submitted jobs locally.
+In `auto`, the client can fall back locally before submission. [Remote `cargo clean`](wrapper/README.md#cargo-outputs-and-cleanup) requires a ready worker and never falls back to local deletion. The shim never replays submitted jobs locally.
+
+Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally.
 
 ## Costs
 

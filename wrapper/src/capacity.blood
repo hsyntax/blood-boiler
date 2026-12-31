@@ -1,0 +1,132 @@
+namespace wrapper;
+
+priv const MIN_FREE_CPUS: u64 = 2
+priv const CPU_SAMPLE_NS: u64 = 100_000_000
+
+priv struct CpuQuota {
+    priv dir: str,
+    priv quota: u64,
+    priv period: u64,
+    priv usage: u64,
+}
+
+// A parent cgroup can share its CPU budget across several busy children.
+priv fn cpu_quotas() -> Vec<CpuQuota> needs { std.sys.Fs } {
+    let groups = std.sys.Fs.read_text("/proc/self/cgroup") ?? return []
+    let dir = for line in groups.lines() {
+        if line.starts_with("0::/") && !line.contains("/..") { break line[3..line.len()].clone() }
+    } else { return [] }
+    let out: Vec<CpuQuota> = []
+    loop {
+        let path = "/sys/fs/cgroup$dir"
+        let (quota, period) = std.sys.parse_cgroup_cpu_max(std.sys.Fs.read_text("$path/cpu.max") ?? "")
+        if quota > 0 {
+            let stat = std.sys.Fs.read_text("$path/cpu.stat") ?? ""
+            let usage = std.sys.parse_cgroup_stat_field(stat, "usage_usec")
+            out.push(CpuQuota { dir: dir.clone(), quota, period, usage })
+        }
+        if dir == "/" { break }
+        dir = std.path.parent(dir) ?? break
+    }
+    out
+}
+
+priv struct CpuSample {
+    priv limits: Vec<CpuQuota> = [],
+    priv allowed: str,
+    priv cpus: u64 = 0,
+    priv total: u64 = 0,
+    priv idle: u64 = 0,
+    priv at: u64 = 0,
+}
+
+// Only count CPUs this process can use. Linux writes lists such as "0-3,6".
+priv fn cpu_allowed(list: str, cpu: u64) -> bool {
+    for part in list.split(",") {
+        let bounds = part.split("-")
+        let first = std.num.parse_u64(bounds[0]) ?? return false
+        let last = std.num.parse_u64(bounds[bounds.len() - 1]) ?? return false
+        if first <= cpu && cpu <= last { return true }
+    }
+    false
+}
+
+priv fn cpu_sample() -> Option<CpuSample> needs { std.sys.Fs, std.sys.Clock } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? return .None
+    let key = "Cpus_allowed_list:"
+    let allowed = for line in status.lines() {
+        if line.starts_with(key) { break line[key.len()..line.len()].trim() }
+    } else { return .None }
+    if allowed.is_empty() { return .None }
+    let stat = std.sys.Fs.read_text("/proc/stat") ?? return .None
+    let sample = CpuSample { allowed, limits: cpu_quotas(), at: std.sys.Clock.now() }
+    for line in stat.lines() {
+        if !line.starts_with("cpu") { break }
+        let fields = std.text.split_whitespace(line)
+        if fields[0] == "cpu" { continue }
+        let cpu = std.num.parse_u64(fields[0][3..fields[0].len()]) ?? return .None
+        if !cpu_allowed(sample.allowed, cpu) { continue }
+        // user through steal. Guest ticks are already included in user/nice.
+        if fields.len() < 9 { return .None }
+        for i in 1..9 {
+            let ticks = std.num.parse_u64(fields[i]) ?? return .None
+            if ticks > std.u64.MAX - sample.total { return .None }
+            sample.total += ticks
+            if i == 4 || i == 5 { sample.idle += ticks }
+        }
+        sample.cpus += 1
+    }
+    if sample.cpus == 0 { return .None }
+    .Some(sample)
+}
+
+// Whole logical CPUs usable by this process, and how many were idle during
+// the sample. Keep both bounds so busy reserved jobs aren't charged twice.
+@derive(Copy, Eq, Hash)
+priv struct Capacity { priv total: u64, priv free: u64 }
+
+priv fn capacity(before: CpuSample, after: CpuSample) -> Option<Capacity> {
+    if before.allowed != after.allowed || before.cpus != after.cpus ||
+        after.total <= before.total || after.idle < before.idle { return .None }
+    let elapsed = after.total - before.total
+    let idle = after.idle - before.idle
+    if idle > elapsed { return .None }
+    let result = Capacity { total: after.cpus, free: std.sys.telemetry_mul_div(after.cpus, idle, elapsed) }
+    for limit in after.limits {
+        let quota = limit.quota / limit.period
+        result.total = std.num.min(result.total, quota)
+        result.free = std.num.min(result.free, quota)
+        for prev in before.limits {
+            if prev.dir != limit.dir || prev.quota != limit.quota || prev.period != limit.period ||
+                prev.usage == 0 || limit.usage <= prev.usage || after.at <= before.at { continue }
+            let wall_us = (after.at - before.at) / 1000
+            // Count only whole CPUs the quota can still sustain. Round
+            // against the exact usage rate rather than rounding usage first.
+            let used = limit.usage - prev.usage
+            while result.free > 0 && wall_us > 0 &&
+                std.sys.telemetry_ratio_lt(limit.quota - result.free * limit.period, limit.period, used, wall_us) {
+                result.free -= 1
+            }
+        }
+    }
+    .Some(result)
+}
+
+priv fn measure(first: Option<CpuSample>) -> Option<Capacity> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(before) = first else { return .None }
+    if before.cpus < MIN_FREE_CPUS { return .Some(Capacity { total: before.cpus, free: before.cpus }) }
+    // A slow Lambda probe can span multiple builds. Discard the old
+    // baseline so a recent change in CPU demand isn't averaged away.
+    if std.sys.Clock.now() - before.at > 1_000_000_000 {
+        let .Some(fresh) = cpu_sample() else { return .None }
+        return finish_sample(fresh)
+    }
+    finish_sample(before)
+}
+
+priv fn finish_sample(before: CpuSample) -> Option<Capacity> needs { std.sys.Fs, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - before.at
+    if elapsed < CPU_SAMPLE_NS { std.sys.Clock.sleep(std.time.nanos(CPU_SAMPLE_NS - elapsed)) }
+    let .Some(after) = cpu_sample() else { return .None }
+    capacity(before, after)
+}

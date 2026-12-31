@@ -1,0 +1,64 @@
+namespace wrapper;
+
+test "auto uses recent idle capacity on allowed CPUs and keeps exactly two free cores local" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/status", "Name:\tboiler\nCpus_allowed_list:\t0-1,3\n")?
+        let base = "cpu  0 0 0 400 0 0 0 0 0 0\ncpu0 0 0 0 100 0 0 0 0 0 0\ncpu1 0 0 0 100 0 0 0 0 0 0\ncpu2 0 0 0 100 0 0 0 0 0 0\ncpu3 0 0 0 100 0 0 0 0 0 0\n"
+        std.sys.write_text("/proc/stat", base)?
+        let first = cpu_sample()
+        assert first is .Some(s) && s.cpus == 3 && s.idle == 300 && s.total == 300
+        let next = "cpu  10 0 0 430 0 0 0 0 0 0\ncpu0 10 0 0 100 0 0 0 0 10 0\ncpu1 0 0 0 110 0 0 0 0 0 0\ncpu2 0 0 0 110 0 0 0 0 0 0\n"
+        std.sys.write_text("/proc/stat", "${next}cpu3 0 0 0 109 1 0 0 0 0 0\n")?
+        assert measure(first) is .Some(c) && c.free == 2
+        assert std.sys.Clock.Test.reading() == CPU_SAMPLE_NS
+        std.sys.write_text("/proc/stat", "${next}cpu3 1 0 0 109 0 0 0 0 0 0\n")?
+        assert measure(first) is .Some(c) && c.free == 1
+        assert std.sys.Clock.Test.reading() == CPU_SAMPLE_NS
+        std.sys.Clock.sleep(std.time.millis(1500))
+        // An unchanged fixture after re-sampling has no usable tick delta.
+        assert measure(first) is .None
+        assert std.sys.Clock.Test.reading() == 1_500_000_000 + 2 * CPU_SAMPLE_NS
+    }
+}
+
+test "auto respects CPU affinity and fractional cgroup limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert measure(.Some(CpuSample { allowed: "2", cpus: 1 })) is .Some(c) && c.total == 1
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup/shared/job")?
+        std.sys.write_text("/proc/self/cgroup", "0::/shared/job\n")?
+        std.sys.write_text("/sys/fs/cgroup/shared/cpu.max", "350000 100000\n")?
+        std.sys.write_text("/sys/fs/cgroup/shared/cpu.stat", "usage_usec 1000\n")?
+        let first = CpuSample { allowed: "0-7", cpus: 8, limits: cpu_quotas() }
+        let last = CpuSample { allowed: "0-7", cpus: 8, total: 80, idle: 65, at: CPU_SAMPLE_NS }
+        std.sys.write_text("/sys/fs/cgroup/shared/cpu.stat", "usage_usec 151000\n")?
+        last.limits = cpu_quotas()
+        assert capacity(first, last) is .Some(c) && c.free == 2
+        std.sys.write_text("/sys/fs/cgroup/shared/cpu.stat", "usage_usec 151001\n")?
+        last.limits = cpu_quotas()
+        assert capacity(first, last) is .Some(c) && c.free == 1
+        std.sys.write_text("/sys/fs/cgroup/shared/cpu.max", "150000 100000\n")?
+        first.limits = cpu_quotas()
+        assert capacity(first, last) is .Some(c) && c.free == 3
+        last.limits = cpu_quotas()
+        assert capacity(first, last) is .Some(c) && c.free == 1
+    }
+}
+
+test "unknown or inconsistent CPU counters do not authorize a launch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert measure(cpu_sample()) is .None
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/status", "Cpus_allowed_list:\t0-3\n")?
+        std.sys.write_text("/proc/stat", "cpu0 invalid\n")?
+        assert cpu_sample() is .None
+        let first = CpuSample { allowed: "0-3", cpus: 4, total: 100, idle: 50 }
+        assert measure(.Some(first.clone())) is .None
+        assert capacity(first, first) is .None
+        assert capacity(first, CpuSample { allowed: "0-3", cpus: 4, total: 110, idle: 49 }) is .None
+        assert capacity(first, CpuSample { allowed: "1-4", cpus: 4, total: 110, idle: 50 }) is .None
+    }
+}

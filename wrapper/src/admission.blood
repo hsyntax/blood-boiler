@@ -1,0 +1,109 @@
+namespace wrapper;
+
+// The user's explicit parallelism replaces the estimate, without changing
+// local compiler options. BOILER_CPUS is a remote-only limit.
+priv fn estimated_cpus(cargo: bool, p: Plan) -> u64 needs { std.sys.Env } {
+    if p.cargo_jobs is .Some(count) { return std.num.parse_u64(count) ?? p.demand }
+    let name = if cargo { "CARGO_BUILD_JOBS" } else { "BLOOD_JOBS" }
+    let .Some(count) = std.sys.Env.var(name) else { return p.demand }
+    std.num.parse_u64(count) ?? p.demand
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+priv struct Reservation {
+    priv demand: u64,
+    priv ceiling: u64,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Budget {
+    priv reserved: u64 = 0,
+    priv ceiling: u64 = std.u64.MAX,
+}
+
+priv fn account(mut budget: Budget, r: Reservation) {
+    budget.reserved = std.u64.saturating_add(budget.reserved, r.demand)
+    budget.ceiling = std.num.min(budget.ceiling, r.ceiling)
+}
+
+// A missing reading or an explicit pre-submission fallback never authorizes
+// a paid launch. Still record that work so subsequent callers can see it.
+priv fn admit(budget: Budget, sampled: Option<Capacity>, demand: u64) -> Option<Reservation> {
+    let .Some(cpu) = sampled else { return .Some(Reservation { demand, ceiling: std.u64.MAX }) }
+    // A reservation may already be part of measured load. Bound available
+    // CPUs by both current idle time and the unclaimed budget. Remember the
+    // lowest observed budget until the overlapping builds have finished.
+    let ceiling = std.num.min(budget.ceiling, std.num.min(cpu.total, std.u64.saturating_add(cpu.free, budget.reserved)))
+    let available = std.sys.telemetry_sub_sat(ceiling, budget.reserved)
+    if available < std.num.max(MIN_FREE_CPUS, demand) { return .None }
+    .Some(Reservation { demand, ceiling })
+}
+
+// Run under the shared gate. A lock, rather than a PID or timeout, identifies
+// a live build. Unlocked files (even partial writes) are safe to reclaim.
+priv fn active_budget(dir: str) -> Budget needs { std.sys.Fs } fails { std.sys.IoError } {
+    let budget = Budget {}
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.starts_with("job-") { continue }
+        let path = "$dir/${entry.name}"
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stale = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            e => fail e,
+        }
+        if stale { std.sys.Fs.remove(path)?; continue }
+        let data = std.sys.Fs.read_regular_bounded_fd(fd, 256)?.to_str() ?? fail std.sys.io(.Invalid, path)
+        let r = std.json.decode<Reservation>(data) ?? fail std.sys.io(.Invalid, path)
+        account(mut budget, r)
+    }
+    budget
+}
+
+priv fn reserve_local(dir: str, job: str, sampled: Option<Capacity>, demand: u64) -> Option<std.os.Fd>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let gate = std.sys.Fs.lock_path_within("$dir/admission", std.time.millis(2000))?
+    defer std.sys.Fs.Lock.release(move gate)
+    let .Some(r) = admit(active_budget(dir)?, sampled, demand) else { return .None }
+    let fd = std.sys.Fs.open("$dir/job-$job", .ReadWriteCreateNew)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(r)))?
+    .Some(move fd)
+}
+
+// Only the build lock crosses exec. If the wrapper is killed, the compiler
+// retains its claim. On normal return explicitly unlock for detached children.
+priv fn inherit_reservation(fd: std.os.Fd) needs { std.os.Libc } fails { std.sys.IoError } {
+    let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, 0) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "inherit local CPU reservation"),
+    }
+}
+
+priv fn release_local(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn try_local(cargo: bool, args: Vec<str>, job: str, demand: u64, sampled: Option<Capacity>, reason: str) -> Option<u8>
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { return .Some(local(cargo, args, "no local reservation directory")?) }
+    let dir = "$home/.cache/blood-boiler/admission"
+    let claim = reserve_local(dir, job, sampled, demand) catch {
+        std.sys.IoError { kind, .. } => return .Some(local(cargo, args, "CPU reservations unavailable: ${kind.message()}")?),
+    }
+    let .Some(fd) = move claim else { return .None }
+    defer release_local(move fd)
+    inherit_reservation(fd)?
+    .Some(local(cargo, args, "$reason · reserved $demand CPU(s)")?)
+}
+
+priv fn fallback_local(cargo: bool, args: Vec<str>, job: str, demand: u64, reason: str) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    try_local(cargo, args, job, demand, .None, reason)? ?? fail Problem { message: "cannot reserve fallback" }
+}

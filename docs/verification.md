@@ -11,10 +11,19 @@
 | [Idle heartbeats](../worker/src/heartbeat_tests.blood) | An old client cannot reserve after the controller commits a drain, even if the reply is lost and the service restarts. A confirmed ready reply restores admission after a timeout. |
 | [Slot reclamation](../worker/src/lease_tests.blood) | Surviving children retain the last slot after launcher death, compiler failure or cancellation. Cleanup lets a sole waiter start. |
 | [CPU sharing](../worker/src/allocation_tests.blood) | Runnable jobs share spare CPU within slice and job caps on the default four-slot worker. Stopping scopes can still consume CPU. |
+| [Local admission](../wrapper/src/admission_tests.blood) | Three concurrent clients cannot reserve the same idle CPU capacity. A compiler surviving wrapper death retains its reservation. |
 | [Wrapper routing](../wrapper/src/model_tests.blood) | After target selection, only `auto` permits local fallback before submission. Remote `cargo clean` never deletes local files. |
 | [Checkpoint ordering](../worker/src/checkpoint_tests.blood) | Each completed write reaches the snapshot or leaves a retry marker, even on upload failure. |
 | [Snapshot publication](../cache/src/model_tests.blood) | Interruptions cannot leave dangling blob references or discard the verified fallback. After a lost manifest reply, the same worker can publish identical or changed bytes. |
 | [Rust toolchains](../worker/src/rust_tests.blood) | The compiler probe must pass. Clippy also requires a successful component check or install. |
+
+## Concurrent local builds
+
+The [admission model](../wrapper/src/admission_tests.blood) explores two four-CPU builds and a two-CPU check that all observe six idle CPUs on an eight-CPU machine. It calls the same accounting and admission functions as the client. A claim holds the gate from its budget check through publication. The model explores cancellation, completion, wrapper death with a surviving compiler, and remote placement. Two negative controls must find overcommitment when the gate is released before publication or the launcher alone owns the reservation.
+
+The client limits admissions by both measured idle CPUs and the unreserved portion of the shared budget. The budget starts at the observed idle capacity. Later reservations carry forward the lowest ceiling from live reservations, the current CPU limit and the sum of idle and reserved CPUs. This lets a busy reserved build contribute to measured load without charging its full reservation a second time.
+
+The model assumes reliable file locks and a shared directory. It covers normal admissions with known capacity. Explicit fallback, missing telemetry, unrelated CPU load changes, and compiler demand above estimates can exceed that budget. [Loopback tests](../wrapper/testing.md) exercise actual lock inheritance and the controller protocol.
 
 ## The checkpoint race
 

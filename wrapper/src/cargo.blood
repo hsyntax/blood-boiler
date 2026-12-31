@@ -180,6 +180,8 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> Option<Pl
         } else { return .None }
         i += 1
     }
+    if verb == "check" || lint { p.demand = 2 }
+    else if (verb == "build" || run) && p.profile == "release" { p.demand = 6 }
     if p.cargo_target.is_empty() && target_env is .Some(dir) {
         if dir.is_empty() { return .None }
         p.cargo_target = dir.clone()

@@ -73,7 +73,7 @@ priv fn workspace_id(root: str, cargo: bool) -> str needs { std.sys.Env, std.sys
 @derive(std.Json)
 priv struct Controller { priv controller: str, priv aws_region: str }
 
-priv enum Target { Host(str), Lambda(Controller) }
+priv enum Target { Host(str), Lambda(Controller), Ready(str) }
 
 /// Only a user-owned setting or an explicit environment override can
 /// enable uploads. Never look for a controller in the project being built.
@@ -100,7 +100,12 @@ priv fn target() -> Option<Target> needs { std.sys.Env, std.sys.Fs } fails { std
     .Some(.Lambda(config))
 }
 
-priv struct Remote { priv cargo: bool, priv base: str, priv job: str, priv target: Target }
+priv struct Remote {
+    priv cargo: bool,
+    priv base: str,
+    priv job: str,
+    priv target: Target,
+}
 
 priv fn connect(root: str, tmp: str, remote: Remote, cargo_target: str) -> Session
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, aws.runtime.Attempt }
@@ -112,6 +117,7 @@ priv fn connect(root: str, tmp: str, remote: Remote, cargo_target: str) -> Sessi
     if !safe_path(worker) || !safe_path(base) { fail Problem { message: "invalid remote path" } }
     let location = match remote.target {
         .Host(_) => "Tailscale",
+        .Ready(_) => "existing worker",
         .Lambda(config) => if aws.is_valid_region(config.aws_region) { config.aws_region.clone() } else { "AWS" },
     }
     notice("Remote build · $location · preparing source list")
@@ -125,13 +131,8 @@ priv fn connect(root: str, tmp: str, remote: Remote, cargo_target: str) -> Sessi
     let requested = std.sys.Clock.now()
     let host = match remote.target {
         .Host(value) => value.clone(),
-        .Lambda(config) => {
-            let value = acquire(config)?
-            if std.sys.Env.var("BLOOD_BOILER_TIMING") == .Some("1") {
-                notice("Controller · ${elapsed(std.sys.Clock.now() - requested)}")
-            }
-            value
-        },
+        .Ready(value) => value.clone(),
+        .Lambda(config) => acquire(config, false)? ?? fail Problem { message: "builder unavailable" },
     }
     if !safe_host(host) { fail Problem { message: "invalid builder host" } }
     let s = Session { host, worker, manifest_ns, requested, root: root.clone(), work: work.clone(), job: job.clone(),
@@ -154,7 +155,7 @@ priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn run(cargo: bool, args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, aws.runtime.Attempt }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc, aws.runtime.Attempt }
     fails { std.sys.IoError, Problem }
 {
     let mode = std.sys.Env.var("BOILER_REMOTE") ?? "auto"
@@ -185,12 +186,13 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     let blood_jobs = if cargo { 7u64 } else { remote_limit("BLOOD_JOBS")? }
     if cargo && p.cargo_jobs is .None { let _ = remote_limit("CARGO_BUILD_JOBS")? }
 
+    let demand = estimated_cpus(cargo, p)
     // A failed remote clean must never delete local artifacts as a fallback.
     let fallback = may_fallback(mode, clean, false, 75)
     let cwd = std.path.resolve(".")?
     let root = try { if cargo { cargo_project(cwd, mut p)? } else { project_root(cwd)? } } catch {
         Problem { message, .. } => {
-            if fallback { return local(cargo, args, message)? }
+            if fallback { return fallback_local(cargo, args, job, demand, message)? }
             fail Problem { message: message.clone() }
         },
         e => fail e,
@@ -216,20 +218,40 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
             fail Problem { message: "choose a separate output for the new compiler" }
         }
     }
+    // Probe without authorizing a launch. Overlap the CPU sample with the
+    // network call, then serialize only the admission and publication step.
+    if mode == "auto" && destination is .Lambda(config) {
+        let first: Option<CpuSample> = if clean { .None } else { cpu_sample() }
+        let ready = acquire(config, true) catch {
+            Problem { message, code } => {
+                if clean { fail Problem { message, code } }
+                return fallback_local(cargo, args, job, demand, message)?
+            },
+        }
+        if ready is .Some(host) {
+            destination = .Ready(host.clone())
+        } else {
+            if clean { fail Problem { message: "no remote worker ready" } }
+            let sampled = measure(first)
+            let reason = if sampled.is_some() { "local CPU available" } else { "unknown CPU capacity" }
+            if try_local(cargo, args, job, demand, sampled, reason)? is .Some(code) { return code }
+            notice("Insufficient local CPU · requesting a worker")
+        }
+    }
     // With --target-dir . the directory also contains the sources.
     let exclude = if cargo && (cwd == p.cargo_target || std.path.is_under_in(.Posix, cwd, p.cargo_target)) {
         std.path.join(p.cargo_target, cargo_profile(p.profile))
     } else { p.cargo_target.clone() }
-    let s = connect(root, path, Remote { cargo, base, job, target: destination }, exclude) catch {
+    let s = connect(root, path, Remote { cargo, base, job: job.clone(), target: destination }, exclude) catch {
         Problem { message, .. } => {
             if fallback {
-                return local(cargo, args, message)?
+                return fallback_local(cargo, args, job, demand, message)?
             }
             fail Problem { message: message.clone() }
         },
         std.sys.IoError { kind, path: problem } => {
             if fallback {
-                return local(cargo, args, "$problem: ${kind.message()}")?
+                return fallback_local(cargo, args, job, demand, "$problem: ${kind.message()}")?
             }
             fail std.sys.io(kind, problem)
         },
@@ -245,7 +267,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
     let result = run_session(s, path, move request, mut output, p, seed, mut submitted) catch {
         Problem { message, code } => {
             if may_fallback(mode, clean, submitted, code) {
-                return local(cargo, args, message)?
+                return fallback_local(cargo, args, job, demand, message)?
             }
             fail Problem { message, code }
         },
@@ -265,7 +287,7 @@ priv fn run(cargo: bool, args: Vec<str>) -> u8
 /// Install separate copies named blood and cargo. self_path resolves the
 /// user-facing symlink without relying on shell-specific argv[0] behavior.
 pub fn main() -> u8 {
-    provide { std.sys.Host, aws.curl.Raw, aws.curl.Signed } {
+    provide { std.sys.Host, std.os.Libc, aws.curl.Raw, aws.curl.Signed } {
         try {
             let cargo = std.sys.Process.self_path()?.ends_with("/cargo")
             run(cargo, std.os.args())?

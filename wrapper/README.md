@@ -25,7 +25,7 @@ mkdir -p dist &&
 install -Dm755 dist/blood "$HOME/.local/blood-boiler/bin/blood"
 ```
 
-**Updates stop here.** Keep the worker and client on matching versions.
+**Updates stop here.** Deploy the controller with support for `reuse` before updating clients. Keep the worker and client on matching versions.
 
 ## Enable for shells, scripts and agents
 
@@ -62,11 +62,13 @@ The shims use [blood-aws v0.4.0](https://github.com/hsyntax/blood-aws/blob/v0.4.
 
 Blood and Cargo use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
 
+For supported commands, `auto` prefers a ready worker, even when the client is idle. An explicit `BLOOD_BOILER_HOST` always gets the first attempt. With a controller, the client asks Lambda to reuse a ready worker without launching one. If none is ready, Boiler checks [local capacity](#local-cpu-reservations). Only a shortage authorizes a request to launch or wait for a worker. See the [exception for remote cleanup](#cargo-outputs-and-cleanup).
+
 | Example | What happens |
 | --- | --- |
-| `blood test` | Prefer the worker. Local fallback is possible before submission. |
+| `blood test` | Reuse a ready worker or choose based on local CPU availability. |
 | `blood build --dev myapp.main -o /tmp/myapp` | Download the executable after a successful remote build. |
-| `blood run myapp.main -- arg` | On Linux x86-64, build remotely and run locally with your environment and arguments. |
+| `BOILER_REMOTE=always blood run myapp.main -- arg` | On Linux x86-64, build remotely and run locally with your environment and arguments. |
 | `BOILER_REMOTE=always blood check` | Fail if the worker is unavailable. |
 | `BOILER_REMOTE=never blood test` | Run locally, useful for tests that need local services, credentials or ignored fixtures. |
 
@@ -82,6 +84,24 @@ for dependencies that require local access.
 
 `BLOOD_OFFLINE=1` on the client or worker makes the worker use `pkg fetch --offline`.
 This requires a warm package cache. The client still contacts the worker.
+
+### Local CPU reservations
+
+When no worker is ready, a local build needs **at least two available logical CPUs** and enough room for its estimated demand. The defaults are starting estimates. They do not change local compiler settings or enforce CPU limits.
+
+| Command | Estimated CPUs |
+| --- | ---: |
+| Blood `check` or `lint`, Cargo `check` or `clippy` | 2 |
+| Cargo release `build` or `run` | 6 |
+| Other supported builds, tests, runs, benchmarks and profiles | 4 |
+
+An explicit Cargo `-j` or `--jobs` replaces the estimate, followed by `CARGO_BUILD_JOBS` if the flag is absent. Blood uses `BLOOD_JOBS` when set. A one-job command reserves one CPU but still needs two available to start locally.
+
+The client samples Linux CPU counters for at least 100 ms, accounting for CPU affinity and visible cgroup v2 quotas. Two half-idle CPUs count as one. Blood and Cargo clients sharing `$HOME/.cache/blood-boiler/admission` check and reserve capacity under the same lock across worktrees. Each build holds a separate lock until it finishes. If the wrapper dies, the compiler can keep the lock until it exits. The next admission reclaims unlocked records.
+
+For example, if six CPUs are free and a build reserves four, a simultaneous check can reserve two. A second four-CPU build requests a worker. If the first build is already using its four CPUs, the check can still use the two idle CPUs. Overlapping builds carry forward the lower budget they observed, so capacity freed by unrelated programs may take time to become available.
+
+Missing telemetry or inaccessible reservation storage keeps the command local after a failed reuse attempt. Pre-submission fallback also favors completing the command and can exceed the budget. Boiler records fallback demand when possible. Explicit `never` and local-only commands bypass reservations.
 
 ### Per-run CPU and job limits
 
@@ -136,6 +156,8 @@ cargo --version
 
 To update, repeat the install command. To uninstall, remove the symlink you created and its target. See [Uninstall](#uninstall) for shared configuration cleanup.
 
+The examples below describe remote execution unless marked local. Use `BOILER_REMOTE=always` to require a worker.
+
 | Command | Behavior |
 | --- | --- |
 | `BOILER_REMOTE=always cargo check --workspace --locked` | Verify the deployment with a locked workspace. |
@@ -161,7 +183,7 @@ After a successful `build`, Boiler downloads only the top-level executables Carg
 
 With `--target-dir` or `CARGO_TARGET_DIR`, `cargo clean` runs locally. Boiler adds `CACHEDIR.TAG` to new target directories. If the target already exists without a tag, Boiler tags only newly created profile directories so later builds can skip them during source sync. Use a dedicated output directory and add it to `.gitignore`, especially if you reuse a pre-existing directory without a cache tag.
 
-With a remote configured and no target override, `cargo clean` clears that workspace's remote target directory. Use `-p NAME`, `--release` or `--profile NAME` to narrow the cleanup. A failed remote clean never triggers local cleanup. Shared caches and downloaded client binaries remain in place. Use `BOILER_REMOTE=never cargo clean` to remove local artifacts.
+With a remote configured and no target override, `cargo clean` clears that workspace's remote target directory. In `auto`, it fails if no worker is ready. It never starts a worker just to clean or falls back to deleting local artifacts. Use `-p NAME`, `--release` or `--profile NAME` to narrow the cleanup. Shared caches and downloaded client binaries remain in place. Use `BOILER_REMOTE=never cargo clean` to remove local artifacts.
 
 Use a relative `--manifest-path` within the workspace. The client forwards only validated values of `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` (1–7), `CARGO_INCREMENTAL` and `BOILER_CACHE_STATS` (0 or 1), `RUST_BACKTRACE` (0, 1 or full) and `CARGO_TERM_COLOR` (auto, always or never).
 
