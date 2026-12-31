@@ -2,20 +2,20 @@ namespace worker;
 
 test "remote CPU budgets and compiler widths are bounded" {
     for bad in [0u64, 8, 100] {
-        assert !valid_request(Request { cpus: bad, args: ["test"], cwd: "." })
-        assert !valid_request(Request { toolchain: "cargo", cpus: bad, args: ["test"], cwd: "." })
-        assert !valid_request(Request { blood_jobs: bad, args: ["check"], cwd: "." })
+        assert !valid_request(protocol.Request { cpus: bad, args: ["test"], cwd: "." })
+        assert !valid_request(protocol.Request { toolchain: "cargo", cpus: bad, args: ["test"], cwd: "." })
+        assert !valid_request(protocol.Request { blood_jobs: bad, args: ["check"], cwd: "." })
     }
     for flag in ["--jobs", "--jobs=6", "-j", "-j5", "-j=4", "-vj6"] {
-        assert !valid_request(Request { toolchain: "cargo", args: ["check", flag.clone()], cwd: "." })
-        assert valid_request(Request { toolchain: "cargo", args: ["test", "--", flag.clone()], cwd: "." })
+        assert !valid_request(protocol.Request { toolchain: "cargo", args: ["check", flag.clone()], cwd: "." })
+        assert valid_request(protocol.Request { toolchain: "cargo", args: ["test", "--", flag.clone()], cwd: "." })
     }
 }
 
 test "only the worker chooses the Cargo target directory" {
     for flag in ["--target-dir", "--target-dir=/client/path"] {
-        assert !valid_request(Request { toolchain: "cargo", args: ["build", flag.clone()], cwd: "." })
-        assert valid_request(Request { toolchain: "cargo", args: ["test", "--", flag.clone()], cwd: "." })
+        assert !valid_request(protocol.Request { toolchain: "cargo", args: ["build", flag.clone()], cwd: "." })
+        assert valid_request(protocol.Request { toolchain: "cargo", args: ["test", "--", flag.clone()], cwd: "." })
     }
     assert !valid_setting("CARGO_TARGET_DIR=/client/path")
 }
@@ -29,7 +29,7 @@ test "both compilers respect lower explicit widths and the per-run CPU cap" {
             assert default_cargo.args.contains("CARGO_BUILD_JOBS=$cpus")
             for jobs in 1..8 {
                 let width = std.num.min(cpus, jobs)
-                let req = Request { cpus, blood_jobs: jobs, args: ["check"], cwd: "." }
+                let req = protocol.Request { cpus, blood_jobs: jobs, args: ["check"], cwd: "." }
                 assert valid_request(req)
                 let blood = blood_command("/root", "/ws", "/root", req, 15)?
                 assert blood.args.contains("BLOOD_JOBS=$width") && blood.args.contains("BLOOD_JOBSERVER_SLOTS=15")

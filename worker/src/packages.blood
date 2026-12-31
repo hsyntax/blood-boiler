@@ -22,7 +22,7 @@ shift 2
 exec "$@"
 "#
 
-priv fn blood_command(root: str, ws: str, job: str, r: Request, pool: u64) -> std.sys.Command
+priv fn blood_command(root: str, ws: str, job: str, r: protocol.Request, pool: u64) -> std.sys.Command
     needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
     let jobs = std.num.min(r.blood_jobs, r.cpus)
@@ -42,4 +42,11 @@ priv fn blood_command(root: str, ws: str, job: str, r: Request, pool: u64) -> st
     std.sys.arg(mut cmd, bin)
     for a in r.args { std.sys.arg(mut cmd, a) }
     cmd
+}
+
+priv fn valid_blood_request(r: protocol.Request) -> bool {
+    for arg in r.args {
+        if arg == "--db" || arg.starts_with("--db=") { return false }
+    }
+    true
 }

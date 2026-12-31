@@ -1,6 +1,6 @@
-# Blood and Cargo clients
+# Blood, Cargo and Go clients
 
-The Blood and [Cargo](#rust-and-cargo) shims share a controller configuration. Install each shim separately.
+The Blood, [Cargo](#rust-and-cargo) and [Go](#go) shims share a controller configuration. Install each shim separately.
 
 ## Install or update
 
@@ -8,7 +8,7 @@ From the repository root on Linux, install the [packaged client](../packaging/RE
 Keep the original compiler at `~/.blood/bin/blood` or set `BLOOD_REAL` to its absolute path.
 
 <details>
-<summary>Need to build just the Blood and Cargo clients?</summary>
+<summary>Need to build just the clients?</summary>
 
 Install libcurl development headers with SigV4 support (`libcurl4-openssl-dev` on Ubuntu). Use the original compiler to avoid calling the shim recursively.
 
@@ -16,7 +16,8 @@ Install libcurl development headers with SigV4 support (`libcurl4-openssl-dev` o
 mkdir -p dist &&
   (cd wrapper && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch &&
     "${BLOOD_REAL:-$HOME/.blood/bin/blood}" build --release wrapper.main -o ../dist/blood) &&
-  install -m 0755 dist/blood dist/cargo
+  install -m 0755 dist/blood dist/cargo &&
+  install -m 0755 dist/blood dist/go
 ```
 
 </details>
@@ -60,9 +61,9 @@ The shims use [blood-aws v0.4.0](https://github.com/hsyntax/blood-aws/blob/v0.4.
 
 ## Operation
 
-Blood and Cargo use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
+All three clients use `auto` by default. Set `BOILER_REMOTE` only to override that behavior.
 
-For supported commands, `auto` prefers a ready worker, even when the client is idle. An explicit `BLOOD_BOILER_HOST` always gets the first attempt. With a controller, the client asks Lambda to reuse a ready worker without launching one. If none is ready, Boiler checks [local capacity](#local-cpu-reservations). Only a shortage authorizes a request to launch or wait for a worker. See the [exception for remote cleanup](#cargo-outputs-and-cleanup).
+Except for [Go routing preferences](#go), `auto` prefers a ready worker, even when the client is idle. An explicit `BLOOD_BOILER_HOST` always gets the first attempt. With a controller, the client asks Lambda to reuse a ready worker without launching one. If none is ready, Boiler checks [local capacity](#local-cpu-reservations). A shortage or a Go race detection request can launch a worker. See the [exception for remote cleanup](#cargo-outputs-and-cleanup).
 
 | Example | What happens |
 | --- | --- |
@@ -72,8 +73,8 @@ For supported commands, `auto` prefers a ready worker, even when the client is i
 | `BOILER_REMOTE=always blood check` | Fail if the worker is unavailable. |
 | `BOILER_REMOTE=never blood test` | Run locally, useful for tests that need local services, credentials or ignored fixtures. |
 
-Read-only `lint`, `bench` and `profile` also support remote execution. Source edits, script runs,
-builds without `-o` and unsupported flags stay local even in `always` mode.
+Blood’s read-only `lint`, `bench` and `profile` also support remote execution. Source edits, script runs,
+Blood builds without `-o` and unsupported flags stay local even in `always` mode.
 The shim never replays a submitted job locally.
 
 When the synced Blood workspace or package root contains `package.lock`, the worker runs
@@ -93,11 +94,13 @@ When no worker is ready, a local build needs **at least two available logical CP
 | --- | ---: |
 | Blood `check` or `lint`, Cargo `check` or `clippy` | 2 |
 | Cargo release `build` or `run` | 6 |
+| Go single-package tests | 2 |
+| Go with `-race` | 6 |
 | Other supported builds, tests, runs, benchmarks and profiles | 4 |
 
-An explicit Cargo `-j` or `--jobs` replaces the estimate, followed by `CARGO_BUILD_JOBS` if the flag is absent. Blood uses `BLOOD_JOBS` when set. A one-job command reserves one CPU but still needs two available to start locally.
+Go uses an explicit `-p` when supplied. An explicit Cargo `-j` or `--jobs` replaces the estimate, followed by `CARGO_BUILD_JOBS` if the flag is absent. Blood uses `BLOOD_JOBS` when set. A one-job command reserves one CPU but still needs two available to start locally.
 
-The client samples Linux CPU counters for at least 100 ms, accounting for CPU affinity and visible cgroup v2 quotas. Two half-idle CPUs count as one. Blood and Cargo clients sharing `$HOME/.cache/blood-boiler/admission` check and reserve capacity under the same lock across worktrees. Each build holds a separate lock until it finishes. If the wrapper dies, the compiler can keep the lock until it exits. The next admission reclaims unlocked records.
+The client samples Linux CPU counters for at least 100 ms, accounting for CPU affinity and visible cgroup v2 quotas. Two half-idle CPUs count as one. Clients sharing `$HOME/.cache/blood-boiler/admission` check and reserve capacity under the same lock across worktrees. Each build holds a separate lock until it finishes. If the wrapper dies, the compiler can keep the lock until it exits. The next admission reclaims unlocked records.
 
 For example, if six CPUs are free and a build reserves four, a simultaneous check can reserve two. A second four-CPU build requests a worker. If the first build is already using its four CPUs, the check can still use the two idle CPUs. Every half second the wrapper samples CPU time across the compiler process tree. It subtracts only the unused part of each reservation from idle capacity. Fresh usage counts toward this overlap only for matching CPU affinity and cgroup quota settings. If readings are missing or older than 1.5 seconds, the client charges the initial estimate in full.
 
@@ -105,7 +108,7 @@ Reservations grow immediately when usage exceeds the current claim by more than 
 
 When Linux reports memory stalls for at least 10% of the time on its ten-second average (PSI `some avg10`), the client requests a worker even with idle CPUs. The client checks the host and visible cgroup v2 ancestors. Each high reading starts or renews a shared 20-second cooldown. A missing pressure file alone does not trigger a launch.
 
-For commands without explicit job settings, Boiler learns from successful local admissions with at least two usable CPU samples and a nonzero peak. After five such runs it uses the 90th percentile of the last 20 peaks, weighting the newest five twice. The learned estimate stays within 1–7 CPUs and cannot exceed the usable CPU count on a machine eligible for local builds. Each history file in `$HOME/.cache/blood-boiler/history` contains only CPU peaks. Its name hashes the workspace, tool, command and profile. Cargo also separates Rust compiler versions and checks for an existing target profile directory as a cache hint. Blood uses one history per profile regardless of cache state. `run`, cleanup and preflight fallbacks do not train the predictor. Removing the history directory resets predictions.
+For commands without explicit job settings, Boiler learns from successful local admissions with at least two usable CPU samples and a nonzero peak. After five such runs it uses the 90th percentile of the last 20 peaks, weighting the newest five twice. The learned estimate stays within 1–7 CPUs and cannot exceed the usable CPU count on a machine eligible for local builds. Each history file in `$HOME/.cache/blood-boiler/history` contains only CPU peaks. Its name hashes the workspace, tool, command and profile. Cargo also separates Rust compiler versions and checks for an existing target profile directory as a cache hint. Blood uses one history per profile regardless of cache state. Go separates toolchain versions and single-package commands from broader invocations. `run`, cleanup and preflight fallbacks do not train the predictor. Removing the history directory resets predictions.
 
 For a local `cargo run` or `blood run` in `auto`, Boiler invokes the original command so the compiler controls how it launches the program. The reservation spans both compilation and program execution. The program can inherit the lock descriptor, and even an idle server holds at least one CPU in the budget until the command exits. Use `BOILER_REMOTE=never` to bypass reservations for a long-running local server.
 
@@ -120,11 +123,12 @@ Remote builds default to seven compiler jobs and seven vCPUs. `BOILER_CPUS` caps
 | `BLOOD_JOBS=2 blood check` | Use two compiler workers. Keep the default CPU quota. |
 | `BOILER_CPUS=3 blood test` | Limit the scope to three vCPUs and the compiler to three workers. |
 | `CARGO_BUILD_JOBS=2 cargo build` | Use two Cargo build jobs. Keep the default CPU quota. |
+| `BOILER_CPUS=3 go test -p 2 ./...` | Limit CPU time to three vCPUs and set `-p` and `GOMAXPROCS` to two. |
 | `BOILER_CPUS=3 cargo build -j 6` | Limit both CPU time and build parallelism to three. |
 
-Cargo's `-j` or `--jobs` takes precedence over `CARGO_BUILD_JOBS`. The worker caps either compiler's parallelism at `BOILER_CPUS`. Shared capacity can reduce the CPU time a build receives. See [worker limits](../docs/worker.md#build-limits).
+Cargo's `-j` or `--jobs` takes precedence over `CARGO_BUILD_JOBS`. The worker caps each compiler's parallelism at `BOILER_CPUS`. Shared capacity can reduce the CPU time a build receives. See [worker limits](../docs/worker.md#build-limits).
 
-Local fallback and downloaded programs use the client's resource limits. Out-of-range Cargo job flags cause local execution.
+Local fallback and downloaded programs use the client's resource limits. Out-of-range Cargo or Go job flags cause local execution.
 
 <details>
 <summary>Why did a command run locally?</summary>
@@ -133,7 +137,7 @@ Check stderr for the routing decision. Diagnostics may show remote paths.
 
 - **Configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the [environment region](#controller-access). Without a target, `auto` runs locally.
 - **Project.** Use a Blood workspace or package in a Git working tree with rsync 3.1+, a POSIX shell and `sha256sum`. For ordinary builds, the local and deployed compiler digests must match.
-- **Command.** Absolute source paths, explicit stores, `--frozen`, `--read-only-store`, extra output files and [client-specific settings](src/main.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. In Blood 0.0.28, `--frozen` blocks downloads but permits local cache writes. `--read-only-store` protects the compiler store. Builds and tests can still download pinned FFI archives into the shared package cache. See the [supported flags](src/plan.blood).
+- **Command.** Absolute source paths, explicit stores, `--frozen`, `--read-only-store`, extra output files and [client-specific settings](src/blood.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. In Blood 0.0.28, `--frozen` blocks downloads but permits local cache writes. `--read-only-store` protects the compiler store. Builds and tests can still download pinned FFI archives into the shared package cache. See the [supported flags](src/blood.blood).
 - **Worker.** In `auto`, acquisition failures, tracked exclusions and compiler mismatches can trigger fallback. For `run`, your temporary directory must allow execution.
 
 </details>
@@ -148,6 +152,35 @@ Commands queue through upload, execution and download for the same tool, hostnam
 Ctrl-C, TERM, HUP or two consecutive failed lease renewals trigger cancellation. Disconnected jobs cannot resume. The [worker lifetime limit](../docs/worker.md#shutdown-and-recovery) can interrupt active builds.
 
 </details>
+
+## Go
+
+Use a stable Go release on Linux x86-64 and the [same controller configuration](#enable-for-shells-scripts-and-agents). Keep the original Go executable on PATH after the shim or set `GO_REAL` to its absolute path. The installed binary must be named `go`. From the repository root, run the following commands once. For updates repeat just the install step.
+
+```sh
+install -Dm755 dist/go "$HOME/.local/blood-boiler/bin/go"
+ln -s "$HOME/.local/blood-boiler/bin/go" "$HOME/.local/bin/go"
+go version
+```
+
+In a trusted module, verify the worker with `BOILER_REMOTE=always go test ./...`. The client asks the real Go tool for the effective version and settings in the current directory. The [worker](../docs/worker.md#go-toolchains-and-caches) installs the same version before source upload.
+
+| Example | Behavior with a controller in `auto` |
+| --- | --- |
+| `go test ./pkg` | Try local capacity first. Request a worker if the client is busy. |
+| `go test -race ./...` | Prefer a worker even when the client is idle. This can start an instance. |
+| `go test -run TestParse -count=1 ./...` | Use normal adaptive routing for package patterns. |
+| `go vet ./...` or `go build ./...` | Use adaptive routing for checks without an executable output. |
+| `go build -buildvcs=false -o app ./cmd/app` | Download one executable to the requested destination on success. |
+
+An explicit `BLOOD_BOILER_HOST` or `BOILER_REMOTE=always` overrides the local preference. The worker sets `-p` and `GOMAXPROCS` to the smaller of the requested `-p` (1–7) and `BOILER_CPUS`. Race detection requires CGO and a C compiler. Projects using native libraries need compatible headers and libraries on the worker.
+
+- Use relative package arguments such as `.`, `./cmd/app` or `./...`. See the [flag list](../protocol/src/go.blood). File lists, extra output files, `go run`, `go generate`, module edits and unsupported flags use local Go.
+- Go normally embeds repository metadata in executables. Boiler excludes Git metadata, so a single main package requires both `-buildvcs=false` and a file destination with `-o` for remote builds. In `auto`, omit the opt-out to keep normal local stamping. The output file and its parent directories must not be symlinks.
+- The sync root is the directory containing the active `go.work` or `go.mod`. Workspace members and relative replacements must resolve within it. Keep manifests, checksum files and any vendor tree in the Git source selection. A job that changes these files fails and reports how to repeat it locally.
+- Private module settings, custom proxies, compiler overrides, unsupported targets and external workspaces use local execution in `auto` and fail preflight in `always`. Boiler does not copy local credentials. Set `BOILER_REMOTE=never` for private dependencies or tests that rely on local services, environment variables or ignored fixtures.
+
+To uninstall, remove the Go symlink you created and the installed copy in `~/.local/blood-boiler/bin/go`.
 
 ## Rust and Cargo
 
@@ -262,8 +295,8 @@ Exclusions cannot catch every secret.
 | Direction | Files |
 | --- | --- |
 | To the worker | Tracked files with local edits, untracked files allowed by Git ignore rules and supported [workspace Cargo settings](#workspace-cargo-configuration) |
-| Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout. Cargo also excludes `target` directories, the active output directory, tagged cache directories, `.cargo/config` and `.cargo/config.toml`. |
-| Back to your machine | The requested Blood executable or selected Cargo binaries after successful builds |
+| Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout. Go excludes the requested output file. Cargo also excludes `target` directories, the active output directory, tagged cache directories, `.cargo/config` and `.cargo/config.toml`. |
+| Back to your machine | Requested executables and selected Cargo debug files after successful builds |
 
 A tracked file matching the [exclusion patterns](src/transport.blood) or a symlink with a non-UTF-8 name blocks remote execution.
 Avoid editing during sync. Rsync compares checksums, sends changes and removes stale files from the worker.
@@ -279,7 +312,7 @@ command -v blood
 blood --version
 ```
 
-Delete `~/.config/blood-boiler/remote.json` only when you no longer use either client.
+Delete `~/.config/blood-boiler/remote.json` only when you no longer use any client.
 
 ## Build Blood from source
 
@@ -315,4 +348,4 @@ BLOOD_REAL="$current/blood" BLOOD_STD_STORE=0 BOILER_REMOTE=always \
 
 <a id="offline-integration-test"></a>
 <a id="linux-concurrency-and-cancellation-check"></a>
-[Offline integration test](testing.md#offline-integration-test) · [Cargo loopback](testing.md#cargo-loopback-test) · [Cache benchmark](testing.md#rust-cache-benchmark) · [Concurrency and cancellation](testing.md#linux-concurrency-and-cancellation-check)
+[Offline integration test](testing.md#offline-integration-test) · [Cargo loopback](testing.md#cargo-loopback-test) · [Go loopback](testing.md#go-loopback-test) · [Cache benchmark](testing.md#rust-cache-benchmark) · [Concurrency and cancellation](testing.md#linux-concurrency-and-cancellation-check)

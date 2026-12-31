@@ -1,0 +1,110 @@
+namespace worker;
+
+priv fn valid_go_request(r: protocol.Request) -> bool {
+    r.go_jobs <= 7 && protocol.go_version(r.go_version) && protocol.valid_go_args(r)
+}
+
+// The official download index gives each platform archive's SHA-256. Stage
+// extraction privately on the same volume, then publish by rename under lock.
+// No project source is present in the job directory during this preflight.
+priv const GO_INSTALL: str = r#"
+set -eu
+version=$1
+dest=$2
+archive=$version.linux-amd64.tar.gz
+fetch() {
+    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 90 -o "$2" "$1"
+}
+fetch 'https://go.dev/dl/?mode=json&include=all' releases.json
+digest=$(jq -er --arg name "$archive" --arg version "$version" '
+    .[] | select(.version == $version and .stable) | .files[]
+    | select(.filename == $name and .kind == "archive")
+    | .sha256 | select(test("^[0-9a-f]{64}$"))
+' releases.json)
+fetch "https://go.dev/dl/$archive" "$archive"
+printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status -
+tar --no-same-owner -xzf "$archive"
+mv -T go "$dest"
+rm -f -- "$archive" releases.json
+"#
+
+priv fn prepare_go(root: str, job: str, version: str, cgo: bool) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !protocol.go_version(version) { return 2 }
+    let tools = "$root/go/toolchains"
+    let dest = "$tools/$version"
+    std.sys.Fs.make_dir_all(tools)?
+    let guard = std.sys.Fs.open("$tools/$version.lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .Exclusive)?
+    if !std.sys.Fs.exists(dest)? {
+        let install = std.sys.argv_command(["sh", "-c", GO_INSTALL, "go-install", version.clone(), dest.clone()])
+        std.sys.in_dir(mut install, "$job/tmp")
+        std.sys.timeout(mut install, 330_000_000_000)
+        install.stderr = .Inherit
+        if !(std.sys.Process.run_status(install)?.status is .Code { code: 0 }) { return 1 }
+    }
+    if cgo {
+        let cc = std.sys.command("cc")
+        std.sys.arg(mut cc, "--version")
+        std.sys.timeout(mut cc, 5_000_000_000)
+        let probe = std.sys.Process.run_status(cc) ?? return 1
+        if !(probe.status is .Code { code: 0 }) { return 1 }
+    }
+    // Probe outside the mirror: a stale go.work must never choose another binary.
+    let probe = std.sys.argv_command(["env", "GOENV=off", "GOTOOLCHAIN=local", "GOROOT=$dest", "$dest/bin/go", "version"])
+    std.sys.in_dir(mut probe, job)
+    std.sys.timeout(mut probe, 15_000_000_000)
+    probe.stdout = .Capture
+    let result = std.sys.Process.run_status(probe)?
+    if !(result.status is .Code { code: 0 }) || result.stdout.trim() != "go version $version linux/amd64" { return 1 }
+    let enabled = if cgo { "1" } else { "0" }
+    std.sys.write_text("$job/go", "$version $enabled")?
+    std.sys.Stdio.write_out(version)?
+    0
+}
+
+// A successful Go invocation can still write module checksums. Never report
+// success or fetch a binary if the caller would lose those edits. Keep both
+// scans in the same scope as the compiler, including when it fails.
+priv const GO_RUN: str = r#"
+set -eu
+src=$1
+job=$2
+shift 2
+metadata() {
+    find "$src" -type f \( -name go.mod -o -name go.sum -o -name go.work -o -name go.work.sum \) \
+        -exec sha256sum -- {} + > "$job/metadata"
+    LC_ALL=C sort "$job/metadata" > "$1"
+}
+metadata "$job/before"
+status=0
+"$@" || status=$?
+metadata "$job/after"
+if ! cmp -s "$job/before" "$job/after"; then
+    echo 'Go changed module or workspace files. Run with BOILER_REMOTE=never to keep the edits.' >&2
+    [ "$status" != 0 ] || status=1
+fi
+exit "$status"
+"#
+
+priv fn go_command(root: str, ws: str, job: str, r: protocol.Request) -> std.sys.Command
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cgo = if r.go_cgo { "1" } else { "0" }
+    if read("$job/go")? != "${r.go_version} $cgo" { fail std.sys.io(.Invalid, "Go preflight mismatch") }
+    let dest = "$root/go/toolchains/${r.go_version}"
+    let jobs = if r.go_jobs == 0 { r.cpus } else { std.num.min(r.go_jobs, r.cpus) }
+    let work = if r.go_work { "$ws/src/go.work" } else { "off" }
+    let cmd = std.sys.command("env")
+    cmd.args = ["GOENV=off", "GOTOOLCHAIN=local", "GOROOT=$dest", "GOFLAGS=", "GOWORK=$work",
+        "GOOS=linux", "GOARCH=amd64", "GOAMD64=v1", "CGO_ENABLED=$cgo", "GOMAXPROCS=$jobs",
+        "GOCACHE=$root/cache/go-build", "GOMODCACHE=$root/cache/go-mod", "TMPDIR=$job/tmp",
+        "BOILER_REMOTE=never", "PATH=$dest/bin:/usr/local/bin:/usr/bin:/bin",
+        "sh", "-c", GO_RUN, "go-run", "$ws/src", job.clone(), "$dest/bin/go", r.args[0].clone(), "-p", "$jobs"]
+    if r.go_output {
+        cmd.args.push("-o")
+        cmd.args.push("$job/out/artifact")
+    }
+    for i in 1..r.args.len() { std.sys.arg(mut cmd, r.args[i]) }
+    cmd
+}

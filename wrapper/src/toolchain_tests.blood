@@ -1,0 +1,42 @@
+namespace wrapper;
+
+test "shim names route independently and unsupported commands stay local" {
+    provide { std.sys.Env.Test } {
+        assert shim("/usr/bin/go") is .Go
+        assert shim("/usr/bin/cargo") is .Cargo
+        assert shim("/usr/bin/blood") is .Blood
+        assert shim("/tmp/boiler-go") is .Blood
+        assert candidate(.Go, ["mod", "tidy"], "").is_none()
+        assert candidate(.Go, ["check"], "").is_none()
+        assert candidate(.Blood, ["vet", "./..."], "").is_none()
+        let .Some(clean) = candidate(.Cargo, ["+stable", "clean"], "") else { assert false; return }
+        assert clean.preference is .ReadyOnly
+        assert clean.details is .Cargo(c) && c.selector == "+stable"
+    }
+}
+
+test "Go scheduling distinguishes race builds and focused tests and ignores foreign job controls" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("BLOOD_JOBS", "invalid")
+        std.sys.Env.Test.set("CARGO_BUILD_JOBS", "invalid")
+        let .Some(focused) = go_plan(["test", "./one"]) else { assert false; return }
+        let .Some(race) = go_plan(["test", "-race", "./one"]) else { assert false; return }
+        let .Some(all) = go_plan(["test", "./..."]) else { assert false; return }
+        let .Some(limited) = go_plan(["test", "-p=2", "./..."]) else { assert false; return }
+        configure_plan(mut all)?
+        assert focused.preference is .Local && estimated_cpus(focused) == 2
+        assert race.preference is .Remote && estimated_cpus(race) == 6
+        assert all.preference is .Adaptive && estimated_cpus(all) == 4
+        assert estimated_cpus(limited) == 2 && history_path("/work", limited) == ""
+        assert !history_path("/work", all).is_empty()
+        assert history_path("/work", race) == ""
+        assert history_path("/work", all) != history_path("/work", focused)
+        for verb in ["build", "vet"] {
+            let .Some(single) = go_plan([verb.clone(), "./one"]) else { assert false; return }
+            let .Some(many) = go_plan([verb.clone(), "./..."]) else { assert false; return }
+            assert single.preference is .Adaptive && many.preference is .Adaptive
+            assert history_path("/work", single) != history_path("/work", many)
+        }
+    }
+}

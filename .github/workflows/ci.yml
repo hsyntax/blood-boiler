@@ -90,16 +90,28 @@ jobs:
           echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 sccache-v0.23.0-x86_64-unknown-linux-musl/sccache
           PATH="$RUNNER_TEMP:$PATH" ./worker/test-sccache.sh
-      - name: Test Blood and Cargo over loopback
+      - name: Verify shared request protocol
+        if: matrix.component == 'wrapper'
+        working-directory: protocol
+        run: |
+          "$BLOOD_REAL" test --dev src/
+          "$BLOOD_REAL" check src/
+          "$BLOOD_REAL" lint src/
+      - name: Test Blood, Cargo and Go over loopback
         if: matrix.component == 'wrapper'
         run: |
-          sudo apt-get install -y binutils gdb
+          sudo apt-get install -y binutils gdb jq
           (cd worker && "$BLOOD_REAL" pkg fetch)
           rustup toolchain install 1.95.0 --profile minimal --component clippy --no-self-update
           rustup default 1.95.0
           ./wrapper/test-blood.sh
           ./wrapper/test-packages.sh
           ./wrapper/test-cargo.sh
+          archive="$RUNNER_TEMP/go.tar.gz"
+          curl -fsSL --retry 4 -o "$archive" https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          GO_REAL="$RUNNER_TEMP/go/bin/go" ./wrapper/test-go.sh
 
   terraform:
     name: Terraform / mock providers

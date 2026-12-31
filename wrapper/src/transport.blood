@@ -88,13 +88,13 @@ priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut 
     }
 }
 
-priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, cargo: bool) -> str
+priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, tool: str) -> str
     needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError, Problem } {
     let deadline = std.sys.Clock.now() + 600_000_000_000
-    let waiting = false
+    let retries = 0u64
     loop {
         let cmd = action_command(s, "reserve")
-        if cargo { cmd.args.push("cargo") }
+        cmd.args.push(tool.clone())
         std.sys.timeout(mut cmd, 40_000_000_000)
         let reply = supervised(s, watch, mut pulse, cmd, true)?
         let result = status(reply.status)
@@ -103,12 +103,12 @@ priv fn prepare(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, carg
             return reply.stdout.trim()
         }
         if result != 75 { fail Problem { message: "cannot prepare remote workspace ($result)", code: 75 } }
-        if !waiting {
-            notice("Waiting for the remote workspace to become available…")
-            waiting = true
-        }
+        if retries == 2 { notice("Waiting for the remote workspace to become available…") }
         if std.sys.Clock.now() >= deadline { fail Problem { message: "remote workspace busy", code: 75 } }
-        std.sys.Clock.sleep(std.time.millis(2000))
+        // Concurrent workspaces can briefly contend on the worker admission gate.
+        // Give that lock time to clear before backing off for a busy workspace.
+        std.sys.Clock.sleep(std.time.millis(match retries { 0 => 50, 1 => 200, _ => 2000 }))
+        retries += 1
     }
 }
 
@@ -182,21 +182,17 @@ priv fn source_rules(root: str, files: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } 
     rules.into_vec()
 }
 
-priv fn exclusions(cargo: bool) -> Vec<str> {
+priv fn exclusions(sync: SyncPolicy) -> Vec<str> {
     let patterns: Vec<str> = [".git", ".blood", ".aws", ".ssh", ".gnupg", ".env", ".env.*", "*.pem",
         "*.key", "*.p12", "*.pfx", "*.tfstate*", ".netrc", ".npmrc", "id_rsa*", "id_ed25519*",
         "credentials", "credentials.json", "credentials.toml"]
-    if cargo {
-        patterns.push("target")
-        patterns.push(".cargo/config")
-        patterns.push(".cargo/config.toml")
-    }
+    for pattern in sync.patterns { patterns.push(pattern.clone()) }
     patterns
 }
 
 /// A later build may use a different target directory. Recognize cache
 /// tags in Git's NUL-delimited list without decoding unrelated filenames.
-priv fn cargo_caches(root: str, files: Vec<u8>) -> Vec<str> needs { std.sys.Fs } {
+priv fn tagged_caches(root: str, files: Vec<u8>) -> Vec<str> needs { std.sys.Fs } {
     let dirs: Vec<str> = []
     let suffix = "/CACHEDIR.TAG\0"
     let from = 0u64
@@ -213,52 +209,52 @@ priv fn cargo_caches(root: str, files: Vec<u8>) -> Vec<str> needs { std.sys.Fs }
 }
 
 /// Refuse tracked exclusions before paying to boot a worker.
-priv fn prepare_manifest(root: str, tmp: str, cargo: bool, cargo_target: str = "")
+priv fn prepare_manifest(root: str, tmp: str, sync: SyncPolicy)
     needs { std.sys.Process, std.sys.Fs }
     fails { std.sys.IoError, Problem }
 {
     let manifest = "$tmp/files"
-    if cargo && std.sys.Fs.exists("$root/Cargo.lock")? {
-        let ignored = std.sys.argv_command(["git", "-C", root.clone(), "check-ignore", "-q", "--", "Cargo.lock"])
+    if !sync.required.is_empty() && std.sys.Fs.exists("$root/${sync.required}")? {
+        let ignored = std.sys.argv_command(["git", "-C", root.clone(), "check-ignore", "-q", "--", sync.required.clone()])
         if status(std.sys.Process.run_status(ignored)?.status) != 1 {
-            fail Problem { message: "Cargo.lock must be included in the Git source selection" }
+            fail Problem { message: "${sync.required} must be included in the Git source selection" }
         }
     }
     let git = std.sys.argv_command(["git", "-C", root.clone(), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])
     let tracked: Vec<str> = ["git", "-C", root.clone(), "ls-files", "--cached", "-z", "--"]
-    if cargo {
-        git.args.push(":(exclude,glob)**/target/**")
-        // Never interpret a client path as a glob or a pathspec directive.
-        if std.path.is_under_in(.Posix, cargo_target, root) {
-            let relative = std.path.relative(root, cargo_target)
-            git.args.push(":(exclude,literal)$relative")
-            tracked.push(":(literal)$relative")
-        }
+    if !sync.ignored_dir.is_empty() {
+        git.args.push(":(exclude,glob)**/${sync.ignored_dir}/**")
+    }
+    // Never interpret a client path as a glob or a pathspec directive.
+    if !sync.exclude.is_empty() && std.path.is_under_in(.Posix, sync.exclude, root) {
+        let relative = std.path.relative(root, sync.exclude)
+        git.args.push(":(exclude,literal)$relative")
+        tracked.push(":(literal)$relative")
     }
     git.stdout = .File { path: manifest.clone() }
     if status(std.sys.Process.run_status(git)?.status) != 0 {
         fail Problem { message: "remote builds require a Git working tree" }
     }
     let files = std.sys.Fs.read(manifest)?
-    if cargo {
-        let caches = cargo_caches(root, files)
+    if sync.cache_tags {
+        let caches = tagged_caches(root, files)
         if !caches.is_empty() {
             for dir in caches {
                 git.args.push(":(exclude,literal)$dir")
                 tracked.push(":(literal)$dir")
             }
             if status(std.sys.Process.run_status(git)?.status) != 0 {
-                fail Problem { message: "cannot exclude cached Cargo outputs" }
+                fail Problem { message: "cannot exclude cached outputs" }
             }
             files = std.sys.Fs.read(manifest)?
         }
     }
-    for pattern in exclusions(cargo) {
+    for pattern in exclusions(sync) {
         tracked.push(":(glob)**/$pattern")
         tracked.push(":(glob)**/$pattern/**")
     }
     // The client translates the root config separately. Keep it excluded from rsync.
-    if cargo { tracked.push(":(exclude,literal).cargo/config.toml") }
+    if !sync.translated.is_empty() { tracked.push(":(exclude,literal)${sync.translated}") }
     let check = std.sys.argv_command(tracked)
     check.stdout = .Capture
     let excluded = std.sys.Process.run_status(check)?
@@ -271,12 +267,12 @@ priv fn prepare_manifest(root: str, tmp: str, cargo: bool, cargo_target: str = "
 
 /// --files-from alone leaves stale siblings on the receiver. Walk the
 /// allowlisted tree so --delete-excluded also removes newly ignored files.
-priv fn source_command(root: str, tmp: str, destination: str, cargo: bool) -> Vec<str> {
+priv fn source_command(root: str, tmp: str, destination: str, sync: SyncPolicy) -> Vec<str> {
     // Cargo compares source mtimes to local build fingerprints. Stamp changes
     // on arrival, even when an edit predates the previous remote build.
-    let flags = if cargo { "-rlpc" } else { "-rltpc" }
+    let flags = if sync.preserve_times { "-rltpc" } else { "-rlpc" }
     let cmd: Vec<str> = ["rsync", "-e", RSH, flags, "--safe-links", "--delete-excluded", "--from0"]
-    for pattern in exclusions(cargo) { cmd.push("--exclude=$pattern") }
+    for pattern in exclusions(sync) { cmd.push("--exclude=$pattern") }
     cmd.push("--include-from=$tmp/include")
     cmd.push("--exclude=*")
     cmd.push("--")
@@ -299,7 +295,7 @@ priv fn sync_timing(manifest_ns: u64, upload_ns: u64, detailed: bool) -> str {
     "Source synced · $total (manifest $manifest ms, rsync $transfer_ms ms)"
 }
 
-priv fn run_session(s: Session, tmp: str, move request: Request, mut output: str, p: Plan, seed: str, mut submitted: bool) -> u8
+priv fn run_session(s: Session, tmp: str, remote: RemotePlan, mut output: str, p: Plan, mut submitted: bool) -> u8
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
 {
@@ -307,55 +303,33 @@ priv fn run_session(s: Session, tmp: str, move request: Request, mut output: str
     defer close_watcher(move watch)
     let pulse = Pulse {}
     errdefer release(s, "cancel")
-    let cargo = request.toolchain == "cargo"
-    let remote_hash = prepare(s, watch, mut pulse, cargo)?
-    if cargo {
-        verify_rust(s, watch, mut pulse, p)?
-    } else if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } }
-    if !cargo && seed.is_empty() {
-        let hash_cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
-        hash_cmd.stdout = .Capture
-        let hash = std.sys.Process.run_status(hash_cmd) ?? fail Problem { message: "sha256sum unavailable", code: 75 }
-        if !(hash.status is .Code { code: 0 }) || hash.stdout.split(" ")[0] != remote_hash {
-            fail Problem { message: "worker compiler differs from BLOOD_REAL, update the deployed toolchain", code: 75 }
-        }
-    }
+    let request = remote.request.clone()
+    let remote_hash = prepare(s, watch, mut pulse, request.toolchain)?
+    verify_toolchain(s, watch, mut pulse, p, remote_hash, remote.seed)?
     notice("Worker ready · ${elapsed(std.sys.Clock.now() - s.requested)}")
     let files: Vec<str> = ["rsync", "-e", RSH, "--", "$tmp/request.json"]
-    // A job-private file avoids stale workspace settings and keeps values out of argv.
-    let config = if cargo && request.args[0] != "clean" { job_config(p, s.source) } else { "" }
-    if !config.is_empty() {
-        std.sys.write_text("$tmp/config.toml", config)?
-        files.push("$tmp/config.toml")
-        request.args.insert(1, "--config=${s.dir}/config.toml") ?? fail Problem { message: "missing Cargo command" }
-    }
+    let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
+    stage_toolchain(s, watch, mut pulse, tmp, p, remote.seed, mut request, mut files, mut command)?
     files.push("${s.host}:${s.dir}/")
     std.sys.write_text("$tmp/request.json", std.json.encode(request))?
     let started = std.sys.Clock.now()
-    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", cargo))?
+    upload(s, watch, mut pulse, source_command(s.root, tmp, "${s.host}:${s.source}", remote.sync))?
     let upload_ns = std.sys.Clock.now() - started
     notice(sync_timing(s.manifest_ns, upload_ns, (std.sys.Env.var("BLOOD_BOILER_TIMING") ?? "") == "1"))
     upload(s, watch, mut pulse, files)?
-    let command: Vec<str> = ["tailscale", "ssh", "builder@${s.host}"]
-    if !seed.is_empty() {
-        let ws = std.path.parent(s.source) ?? fail Problem { message: "missing workspace" }
-        let binary = "$ws/seed"
-        if !safe_path(binary) { fail Problem { message: "invalid seed path" } }
-        upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-ptc", "--", seed.clone(), "${s.host}:$binary"])?
-        command.push("env")
-        command.push("BLOOD_REAL=$binary")
-        command.push("BLOOD_STD_STORE=0")
-        command.push("BLOOD_TOOLCHAIN_ACTIVE=1")
-    }
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
-    let binaries = cargo && request.args[0] == "build"
+    let binaries = remote.output is .Binaries
     submitted = true
     let result = supervised(s, watch, mut pulse, std.sys.argv_command(command), binaries || p.program is .Some)?
     let code = status(result.status)
-    if !cargo && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
+    if !binaries && code != 0 && result.stdout != "" { std.sys.Stdio.eprintln(result.stdout) }
     if code == 0 && binaries {
-        output = fetch_binaries(s, watch, mut pulse, result.stdout, p)?
+        output = collect_binaries(s, watch, mut pulse, result.stdout, p)?
     } else if code == 0 && output != "" {
+        if remote.create_output_dirs {
+            let parent = std.path.parent(output) ?? fail Problem { message: "missing output directory" }
+            std.sys.Fs.make_dir_all(parent)?
+        }
         upload(s, watch, mut pulse, ["rsync", "-e", RSH, "-pt", "--ignore-times", "--", "${s.host}:${s.dir}/out/artifact", output.clone()])?
     }
     interrupted(watch)?
@@ -370,3 +344,5 @@ priv fn valid_digest(value: str) -> bool {
     }
     true
 }
+
+priv const CACHE_TAG: str = "Signature: 8a477f597d28d172789f06886806bc55\n"

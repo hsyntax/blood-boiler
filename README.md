@@ -1,8 +1,8 @@
-# Boiler — A build accelerator for Rust and Blood
+# Boiler — A build accelerator for Rust, Blood and Go
 
 *Don’t let compute slow down your agents.*
 
-Run [`cargo`](wrapper/README.md#rust-and-cargo) and `blood` as usual. Boiler transparently offloads CPU-intensive work to powerful, on-demand EC2 workers, keeping your machine responsive while multiple agents build in parallel.
+Run [`cargo`](wrapper/README.md#rust-and-cargo), [`go`](wrapper/README.md#go) and `blood` as usual. Boiler transparently offloads CPU-intensive work to powerful, on-demand EC2 workers, keeping your machine responsive while multiple agents build in parallel.
 
 After **10 idle minutes** (default), the worker saves Blood caches and crates.io downloads to S3. Lambda terminates the worker. Its replacement restores the caches.
 
@@ -14,7 +14,7 @@ After **10 idle minutes** (default), the worker saves Blood caches and crates.io
 | --- | --- |
 | [AWS](infra/README.md#prerequisites) | IAM outbound identity federation and a regional quota of 16+ Standard On-Demand vCPUs for the default worker |
 | [Tailscale](infra/README.md#tailnet-policy) | Worker tag `tag:blood-boiler` and SSH access as `builder` |
-| [Client](wrapper/README.md#operation) | Linux x86-64, matching Blood compiler or Rust via rustup, Git working tree, rsync 3.1+, libcurl with SigV4 support, [AWS credentials](wrapper/README.md#controller-access) with Lambda invoke permission, Tailscale signed in |
+| [Client](wrapper/README.md#operation) | Linux x86-64, matching Blood compiler, Rust via rustup or a stable Go release, Git working tree, rsync 3.1+, libcurl with SigV4 support, [AWS credentials](wrapper/README.md#controller-access) with Lambda invoke permission, Tailscale signed in |
 
 > **Use only with trusted people and code.** Builds share a Unix account, caches and an AWS role. Returned binaries can run on your machine.
 
@@ -31,6 +31,10 @@ blood build --dev myapp.main -o /tmp/myapp
 # In a Rust workspace with the Cargo shim installed
 cargo check --workspace
 cargo run --bin server -- --port 8080
+
+# In a Go module with the Go shim installed
+go test -race ./...
+go build -buildvcs=false -o app ./cmd/app
 ```
 
 ## Where commands run
@@ -41,7 +45,7 @@ cargo run --bin server -- --port 8080
 | `always` | Require a worker or fail. |
 | `never` | Run locally. |
 
-In `auto`, the client can fall back locally before submission. [Remote `cargo clean`](wrapper/README.md#cargo-outputs-and-cleanup) requires a ready worker and never falls back to local deletion. The shim never replays submitted jobs locally.
+With a controller in `auto`, focused Go tests try local capacity first and race detection prefers a worker. See [Go routing](wrapper/README.md#go). The client can fall back locally before submission. [Remote `cargo clean`](wrapper/README.md#cargo-outputs-and-cleanup) requires a ready worker and never falls back to local deletion. The shim never replays submitted jobs locally.
 
 Unsupported commands, source edits, Blood builds without `-o` and Blood commands with [client-specific settings](wrapper/README.md#operation) always run locally.
 
@@ -80,7 +84,7 @@ For a different schedule, multiply billed worker hours by $0.89376 and add $0.07
 
 ## Guides
 
-- [Build Blood from source](wrapper/README.md#build-blood-from-source) · [Uninstall the shim](wrapper/README.md#uninstall)
+- [Build Blood from source](wrapper/README.md#build-blood-from-source) · [Add a toolchain](docs/toolchains.md) · [Uninstall the shim](wrapper/README.md#uninstall)
 - [Test suites](packaging/README.md#run-the-tests) · [Loopback tests without AWS](wrapper/testing.md) · [Model verification](docs/verification.md) · [Verify a deployment](packaging/README.md#verify-a-deployment)
 - [Worker lifecycle](docs/worker.md) · [Concurrent builds](docs/worker.md#concurrency-and-storage) · [Rust compiler cache](docs/worker.md#rust-compilation-cache) · [S3 snapshots](docs/worker.md#s3-snapshots)
 - [Terraform state](infra/README.md#terraform-state) · [Troubleshooting and cleanup](infra/README.md#operation-and-cleanup)

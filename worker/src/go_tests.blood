@@ -1,0 +1,82 @@
+namespace worker;
+
+test "only canonical Go requests can select the Go adapter" {
+    let r = protocol.Request { toolchain: "go", args: ["test", "./..."], cwd: ".", go_version: "go1.27.5" }
+    assert valid_request(r)
+    assert !changes_snapshot(.Go, r)
+    for bad in ["go1.27", "go1.27.5/..", "go1.27.5;echo"] {
+        r.go_version = bad.clone()
+        assert !valid_request(r)
+    }
+    r.go_version = "go1.27.5"
+    let bad_args: Vec<Vec<str>> = [["generate"], ["test", "-p", "2"], ["build", "-o", "/tmp/local"], ["test", "-race"]]
+    for args in bad_args {
+        r.args = args.clone()
+        assert !valid_request(r)
+    }
+    r.go_cgo = true
+    assert valid_request(r)
+    r.go_output = true
+    assert !valid_request(r)
+    r.go_output = false
+    r.go_jobs = 8
+    assert !valid_request(r)
+    r.go_jobs = 0
+    r.cargo_env = ["CARGO_INCREMENTAL=0"]
+    assert !valid_request(r)
+    r.toolchain = "cargo"
+    assert !valid_request(r)
+}
+
+test "Go worker binds the toolchain and CGO choice to the reserved job" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/job")?
+        let r = protocol.Request { toolchain: "go", args: ["build", "-buildvcs=false", "./cmd"],
+            cwd: ".", go_version: "go1.27.5", go_output: true, go_cgo: true }
+        assert valid_request(r)
+        for bad in ["go1.27.4 1", "go1.27.5 0"] {
+            std.sys.write_text("/job/go", bad)?
+            assert (try go_command("/root", "/ws", "/job", r)).is_err()
+        }
+        std.sys.write_text("/job/go", "go1.27.5 1")?
+        for cpus in 1..8 {
+            r.cpus = cpus
+            for jobs in 0..8 {
+                r.go_jobs = jobs
+                let width = if jobs == 0 { cpus } else { std.num.min(jobs, cpus) }
+                let cmd = go_command("/root", "/ws", "/job", r)?
+                let n = cmd.args.len()
+                assert cmd.args.contains("GOWORK=off")
+                assert cmd.args.contains("GOMAXPROCS=$width")
+                assert cmd.args.contains("GOCACHE=/root/cache/go-build")
+                assert cmd.args.contains("GOMODCACHE=/root/cache/go-mod")
+                assert cmd.args.contains("GOTOOLCHAIN=local") && cmd.args.contains("CGO_ENABLED=1")
+                assert cmd.args.slice(n - 8, n) == ["/root/go/toolchains/go1.27.5/bin/go", "build",
+                    "-p", "$width", "-o", "/job/out/artifact", "-buildvcs=false", "./cmd"]
+            }
+        }
+        r.go_work = true
+        assert go_command("/root", "/ws", "/job", r)?.args.contains("GOWORK=/ws/src/go.work")
+    }
+}
+
+test "remote Go commands cannot silently change a module or workspace" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("go-metadata")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/src/sub dir")?
+        std.sys.write_text("$root/src/go.mod", "module example.org/project")?
+        for file in ["go.mod", "sub dir/go.sum", "go.work", "go.work.sum", "ordinary"] {
+            let cmd = std.sys.argv_command(["sh", "-c", GO_RUN, "go-run", "$root/src", root.clone(),
+                "sh", "-c", r#"echo changed >> "$1""#, "test", "$root/src/$file"])
+            cmd.stderr = .Capture
+            let result = std.sys.Process.run_status(cmd)?
+            if file == "ordinary" { assert result.status is .Code { code: 0 } }
+            else {
+                assert result.status is .Code { code: 1 }
+                assert result.stderr.contains("BOILER_REMOTE=never")
+            }
+        }
+    }
+}

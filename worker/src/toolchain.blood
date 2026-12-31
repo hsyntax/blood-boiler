@@ -1,0 +1,63 @@
+namespace worker;
+
+/// The wire format is shared, but a job may use only its selected adapter's settings.
+priv fn valid_request(r: protocol.Request) -> bool {
+    if r.cpus < 1 || r.cpus > 7 || r.blood_jobs < 1 || r.blood_jobs > 7 { return false }
+    if r.args.is_empty() || r.cwd.is_empty() || r.cwd.starts_with("/") || r.cwd.split("/").contains("..") { return false }
+    let .Some(tool) = protocol.toolchain(r.toolchain) else { return false }
+    if !(tool is .Go) && (!r.go_version.is_empty() || r.go_work || r.go_cgo || r.go_jobs != 0 || r.go_output) { return false }
+    if !(tool is .Cargo) && !r.cargo_env.is_empty() { return false }
+    if !(tool is .Blood) && (r.offline || r.blood_jobs != 7) { return false }
+    match tool {
+        .Blood => valid_blood_request(r),
+        .Cargo => valid_cargo_request(r),
+        .Go => valid_go_request(r),
+    }
+}
+
+priv fn build_command(tool: protocol.Toolchain, root: str, ws: str, job: str, r: protocol.Request, pool: u64) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    match tool {
+        .Blood => blood_command(root, ws, job, r, pool)?,
+        .Cargo => cargo_command(root, ws, job, r.args, r.cargo_env, r.cpus)?,
+        .Go => go_command(root, ws, job, r)?,
+    }
+}
+
+priv fn changes_snapshot(tool: protocol.Toolchain, r: protocol.Request) -> bool {
+    match tool {
+        .Blood => true,
+        .Cargo => r.args[0] != "clean",
+        .Go => false,
+    }
+}
+
+/// Blood checks its installed compiler at reservation. Other adapters have
+/// a separate preflight action that can install a project-specific toolchain.
+priv fn reservation_reply(tool: protocol.Toolchain)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    match tool {
+        .Cargo | .Go => return,
+        .Blood => {
+            let bin = std.sys.Env.var("BLOOD_REAL") ?? "/opt/blood/bin/blood"
+            let cmd = std.sys.argv_command(["sha256sum", "--", bin])
+            cmd.stdout = .Capture
+            let hash = std.sys.Process.run_status(cmd)?
+            if hash.status is .Code { code: 0 } { std.sys.Stdio.write_out(hash.stdout.split(" ")[0])? }
+        },
+    }
+}
+
+priv fn prepare_toolchain(root: str, job: str, action: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if action == "rust" { return prepare_rust(root, job, std.sys.Env.arg(3) ?? "", std.sys.Env.arg(4) == .Some("clippy"))? }
+    if action == "go" {
+        let cgo = match std.sys.Env.arg(4) {
+            .Some("1") => true,
+            .Some("0") => false,
+            _ => return 2,
+        }
+        return prepare_go(root, job, std.sys.Env.arg(3) ?? "", cgo)?
+    }
+    2
+}

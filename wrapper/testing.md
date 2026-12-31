@@ -1,15 +1,26 @@
-# Test the Blood and Cargo clients
+# Test the Blood, Cargo and Go clients
 
 Run from the repository root with the [build tools](../packaging/README.md#requirements). Set `BLOOD_REAL` if your compiler is outside `~/.blood/bin`.
 
 Loopback tests build the clients and worker locally, run rsync over [simulated Tailscale](loopback/main.blood) and check compiler job counts under `BOILER_CPUS`. No AWS account required.
 
-Before the first loopback test and whenever either lockfile changes, fetch the locked dependencies for both builds. Do this while online if the package cache is empty.
+Before the first loopback test and whenever the root lockfile changes, fetch the workspace dependencies. Do this while online if the package cache is empty.
 
 ```sh
-(cd worker && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch) &&
-  (cd wrapper && "${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch)
+"${BLOOD_REAL:-$HOME/.blood/bin/blood}" pkg fetch
 ```
+
+## Go loopback test
+
+[`./wrapper/test-go.sh`](test-go.sh) requires Linux x86-64, a stable Go 1.22 or newer with CGO enabled, a C compiler, Python 3, jq, flock and taskset. Set `GO_REAL` to the absolute path of the Go executable if a shim comes first on `PATH`.
+
+The test links the installed SDK into a temporary worker and uses modules with no external dependencies. It checks toolchain mismatch before upload, CPU limits, race detection, tests, vet, builds, executable downloads after edits, private settings, workspace boundaries, ignored vendor trees, concurrent clients and cancellation. A local Lambda fixture checks routing under CPU pressure. A mock download tests release checksums, installer locking, publication and a missing C compiler without contacting go.dev.
+
+## Go cache benchmark
+
+Run `./wrapper/test-go.sh --benchmark` with GNU tar and zstd. It builds release binaries and compares the real Go tool with the shim over loopback. Each side uses an empty cache for the first run, repeats the same tests, then runs two checkouts together with `-count=1` to bypass test result caching. Each job gets a two-CPU Go concurrency limit.
+
+The final timings cover packing the worker's Go build cache, restoring it from a local archive and rerunning the tests. Compare those times plus the expected archive transfer time with a cold build before deciding to persist that cache. These measurements exclude network latency, worker startup and SDK installation.
 
 ## Cargo loopback test
 

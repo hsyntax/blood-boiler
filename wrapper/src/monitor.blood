@@ -95,9 +95,9 @@ priv fn observe(mut child: std.sys.IoChild, path: str, demand: u64, scope: u64, 
     peak
 }
 
-priv fn monitored_local(cargo: bool, args: Vec<str>, path: str, demand: u64, scope: u64, mut peak: Peaks) -> u8
+priv fn monitored_local(tool: protocol.Toolchain, args: Vec<str>, path: str, demand: u64, scope: u64, mut peak: Peaks) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, LinuxClock } fails { std.sys.IoError, Problem } {
-    let cmd = std.sys.command(if cargo { real_cargo()? } else { compiler()? })
+    let cmd = std.sys.command(executable(tool)?)
     cmd.args = args.clone()
     let opts = std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,

@@ -1,0 +1,173 @@
+namespace wrapper;
+
+/// Each adapter owns command recognition, project discovery and preparation.
+/// The engine handles the resulting policy identically for every tool.
+priv fn shim(path: str) -> protocol.Toolchain {
+    if path.ends_with("/cargo") { return .Cargo }
+    if path.ends_with("/go") { return .Go }
+    .Blood
+}
+
+priv fn executable(tool: protocol.Toolchain) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Problem } {
+    match tool {
+        .Blood => compiler()?,
+        .Cargo => real_cargo()?,
+        .Go => real_go()?,
+    }
+}
+
+priv fn candidate(tool: protocol.Toolchain, args: Vec<str>, artifact: str) -> Option<Plan> needs { std.sys.Env } {
+    match tool {
+        .Blood => blood_plan(args, artifact),
+        .Cargo => cargo_plan(args, std.sys.Env.var("CARGO_TARGET_DIR")),
+        .Go => go_plan(args),
+    }
+}
+
+priv fn custom_settings(tool: protocol.Toolchain, required: bool) -> bool needs { std.sys.Env } fails { Problem } {
+    match tool {
+        .Blood => local_settings(),
+        .Cargo => {
+            if !cargo_settings() { return false }
+            if required { fail Problem { message: "client-specific Cargo settings" } }
+            true
+        },
+        .Go => false, // Checked against the effective Go environment in go_project.
+    }
+}
+
+@derive(Copy)
+priv enum Preference { Adaptive, Local, Remote, ReadyOnly }
+
+priv fn estimated_cpus(p: Plan) -> u64 needs { std.sys.Env } {
+    let count = match p.details {
+        .Blood(_) => std.sys.Env.var("BLOOD_JOBS"),
+        .Cargo(c) => if c.cargo_jobs.is_some() { c.cargo_jobs.clone() } else { std.sys.Env.var("CARGO_BUILD_JOBS") },
+        .Go(_) => return p.demand,
+    }
+    let .Some(value) = count else { return p.demand }
+    std.num.parse_u64(value) ?? p.demand
+}
+
+/// Invalid limits must fail before auto mode can choose a local fallback.
+priv fn configure_plan(mut p: Plan) needs { std.sys.Env } fails { Problem } {
+    match p.details {
+        .Blood(b) => {
+            let cfg = b.clone()
+            cfg.jobs = remote_limit("BLOOD_JOBS")?
+            p.details = .Blood(move cfg)
+        },
+        .Cargo(c) => {
+            if c.cargo_jobs is .None { let _ = remote_limit("CARGO_BUILD_JOBS")? }
+            if p.args[0] == "build" {
+                let cfg = c.clone()
+                cfg.debug_symbols = match std.sys.Env.var("BOILER_DEBUG_SYMBOLS") {
+                    .None => .Auto,
+                    .Some("0") => .Off,
+                    .Some("1") => .Required,
+                    _ => fail Problem { message: "BOILER_DEBUG_SYMBOLS must be 0 or 1" },
+                }
+                p.details = .Cargo(move cfg)
+            }
+        },
+        .Go(_) => (),
+    }
+}
+
+priv fn resolve_plan(cwd: str, mut p: Plan, cpus: u64) -> ExecutionPlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let result = RemotePlan { root: "", request: protocol.Request { args: [], cwd: ".", cpus } }
+    match p.details {
+        .Blood(b) => {
+            if resolve_blood(cwd, b, p.program.is_some() || !p.output.is_empty(), mut result)? is .Some(reason) {
+                return .Local(reason.clone())
+            }
+        },
+        .Cargo(c) => {
+            let cfg = c.clone()
+            resolve_cargo(cwd, mut cfg, mut p.args, p.program.is_some(), mut result)?
+            p.details = .Cargo(move cfg)
+        },
+        .Go(_) => resolve_go(cwd, mut p, mut result)?,
+    }
+    result.request.args = p.args.clone()
+    result.request.cwd = std.path.relative(result.root, cwd)
+    .Remote(move result)
+}
+
+priv fn launch_env(p: Plan) -> std.sys.EnvPatch {
+    if p.details is .Cargo(c) { return c.config.env.clone() }
+    std.sys.EnvPatch.new()
+}
+
+priv fn verify_toolchain(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, p: Plan, remote_hash: str, seed: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    match p.details {
+        .Cargo(c) => return verify_rust(s, watch, mut pulse, c, p.args)?,
+        .Go(g) => {
+            notice("Checking worker Go ${g.version}")
+            let cmd = action_command(s, "go")
+            cmd.args.push(g.version.clone())
+            cmd.args.push(if g.cgo { "1" } else { "0" })
+            std.sys.timeout(mut cmd, 420_000_000_000)
+            let result = supervised(s, watch, mut pulse, cmd, true)?
+            if status(result.status) != 0 || result.stdout.trim() != g.version {
+                fail Problem { message: "worker cannot provide matching Go ${g.version}", code: 75 }
+            }
+            return
+        },
+        .Blood(_) => if !valid_digest(remote_hash) { fail Problem { message: "worker did not report a compiler digest", code: 75 } },
+    }
+    if seed.is_empty() {
+        let hash_cmd = std.sys.argv_command(["sha256sum", "--", compiler()?])
+        hash_cmd.stdout = .Capture
+        let hash = std.sys.Process.run_status(hash_cmd) ?? fail Problem { message: "sha256sum unavailable", code: 75 }
+        if !(hash.status is .Code { code: 0 }) || hash.stdout.split(" ")[0] != remote_hash {
+            fail Problem { message: "worker compiler differs from BLOOD_REAL, update the deployed toolchain", code: 75 }
+        }
+    }
+}
+
+priv fn collect_binaries(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, messages: str, p: Plan) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    let .Cargo(c) = p.details else { fail Problem { message: "unexpected binary collection" } }
+    fetch_binaries(s, watch, mut pulse, messages, c, p.args, p.program.is_some())?
+}
+
+priv fn history_key(root: str, p: Plan) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let key: Vec<str> = [root.clone(), p.verb.clone()]
+    match p.details {
+        .Blood(b) => {
+            if std.sys.Env.var("BLOOD_JOBS").is_some() { return .None }
+            key.push(b.profile.clone())
+            key.push("blood")
+        },
+        .Cargo(c) => {
+            if c.cargo_jobs.is_some() || std.sys.Env.var("CARGO_BUILD_JOBS").is_some() { return .None }
+            let cached = std.sys.Fs.exists(std.path.join(c.cargo_target, cargo_profile(c.profile))) ?? return .None
+            key.push(c.profile.clone())
+            key.push("cargo")
+            key.push(c.identity.clone())
+            key.push(if cached { "warm" } else { "cold" })
+        },
+        .Go(g) => {
+            if g.jobs != 0 { return .None }
+            key.push("go")
+            key.push(g.version.clone())
+            key.push(if g.focused { "focused" } else { "all" })
+        },
+    }
+    .Some(move key)
+}
+
+priv fn stage_toolchain(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, tmp: str, p: Plan,
+    seed: str, mut request: protocol.Request, mut files: Vec<str>, mut command: Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Problem } {
+    match p.details {
+        .Blood(_) => stage_seed(s, watch, mut pulse, seed, mut command)?,
+        .Cargo(c) => stage_config(s, tmp, c, mut request, mut files)?,
+        .Go(_) => (),
+    }
+}

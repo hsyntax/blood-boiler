@@ -1,0 +1,232 @@
+namespace wrapper;
+
+priv struct GoPlan {
+    priv version: str = "",
+    priv work: bool = false,
+    priv cgo: bool = false,
+    priv jobs: u64 = 0,
+    priv race: bool = false,
+    priv focused: bool = false,
+}
+
+/// The installed shim is itself on PATH. Skip symlinks and hard links to it.
+priv fn real_go() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Problem } {
+    let shim = std.sys.Fs.stat(std.sys.Process.self_path()?)?.file_id()
+    if std.sys.Env.var("GO_REAL") is .Some(real) {
+        if !real.starts_with("/") { fail Problem { message: "GO_REAL must be absolute" } }
+        if std.sys.Fs.stat(real)?.file_id() == shim { fail Problem { message: "GO_REAL points back to this wrapper" } }
+        return real.clone()
+    }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !dir.starts_with("/") { continue }
+        let .Some(candidate) = std.sys.which("$dir/go", .BinaryOnly) else { continue }
+        if std.sys.Fs.stat(candidate)?.file_id() != shim { return candidate.clone() }
+    }
+    fail Problem { message: "set GO_REAL to the absolute Go executable path" }
+}
+
+priv fn go_plan(args: Vec<str>) -> Option<Plan> {
+    let .Some(parsed) = protocol.go_args(args) else { return .None }
+    let go = GoPlan { jobs: parsed.jobs, race: parsed.race, focused: parsed.focused }
+    let local_first = go.focused && args[0] == "test"
+    let demand = if go.jobs != 0 { go.jobs } else if go.race { 6u64 } else if local_first { 2u64 } else { 4u64 }
+    .Some(Plan { args: parsed.args.clone(), output: parsed.output.clone(), verb: args[0].clone(),
+        demand, preference: if go.race { .Remote } else if local_first { .Local } else { .Adaptive },
+        details: .Go(move go) })
+}
+
+/// Ask Go itself about per-user settings, toolchain selection and go.work.
+/// Only the version and CGO bit are copied to the worker.
+priv fn go_env(raw: str) -> Map<str, str> fails { Problem } {
+    let env = std.json.decode<Map<str, str>>(raw) ?? fail Problem { message: "invalid go env output" }
+    for name in ["GOFLAGS", "GOEXPERIMENT", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOINSECURE",
+            "GOVCS", "GOCACHEPROG", "GODEBUG"] {
+        if env.lookup(name) is .Some(v) && !v.is_empty() {
+            fail Problem { message: "client-specific Go setting $name" }
+        }
+    }
+    let version = env.lookup("GOVERSION") ?? ""
+    if !protocol.go_version(version) || env.lookup("GOOS") != .Some("linux") || env.lookup("GOARCH") != .Some("amd64") ||
+        env.lookup("GOAMD64") != .Some("v1") || (env.lookup("GOFIPS140") ?? "off") != "off" {
+        fail Problem { message: "requires a release Go toolchain targeting linux/amd64 v1" }
+    }
+    if env.lookup("GOSUMDB") != .Some("sum.golang.org") || (env.lookup("GOAUTH") ?? "netrc") != "netrc" ||
+        env.lookup("GOPROXY") != .Some("https://proxy.golang.org,direct") {
+        fail Problem { message: "client-specific Go module settings" }
+    }
+    env
+}
+
+priv fn go_probe(go: str, cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(go)
+    std.sys.in_dir(mut cmd, cwd)
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.stdout = .Capture
+    let result = std.sys.Process.run_status(cmd) ?? fail Problem { message: "cannot query Go" }
+    if !(result.status is .Code { code: 0 }) {
+        if args[0] == "list" && !result.stderr.is_empty() { fail Problem { message: result.stderr.trim() } }
+        fail Problem { message: "cannot inspect Go project" }
+    }
+    result.stdout.clone()
+}
+
+@derive(std.Json)
+priv struct GoUse { priv DiskPath: str }
+@derive(std.Json)
+priv struct GoModule { priv Path: str, priv Version: str = "" }
+@derive(std.Json)
+priv struct GoReplacement { priv New: GoModule }
+@derive(std.Json)
+priv struct GoManifest {
+    priv Use: Option<Vec<GoUse>> = .None,
+    priv Replace: Option<Vec<GoReplacement>> = .None,
+}
+
+priv fn go_member(root: str, dir: str, path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if path.is_empty() || path.starts_with("/") { fail Problem { message: "absolute or empty Go module path" } }
+    let norm = std.path.normalize(std.path.join(dir, path))
+    let resolved = std.sys.Fs.resolve("$dir/$path") ?? fail Problem { message: "missing Go module directory" }
+    if resolved != norm || !(resolved == root || resolved.starts_with("$root/")) {
+        fail Problem { message: "Go module outside the synced workspace or reached via symlink" }
+    }
+    resolved
+}
+
+/// A module's replace paths are relative to its own go.mod, even in workspace mode.
+priv fn go_manifest(go: str, root: str, dir: str, work: bool, mut inputs: Vec<str>) -> GoManifest
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let kind = if work { "work" } else { "mod" }
+    let file = "$dir/go.$kind"
+    let sum = if work { "$dir/go.work.sum" } else { "$dir/go.sum" }
+    for path in [file.clone(), sum] {
+        if path != file && !std.sys.Fs.exists(path)? { continue }
+        if !((std.sys.Fs.lstat(path) ?? fail Problem { message: "missing Go manifest" }).kind is .File) {
+            fail Problem { message: "symlinked Go manifest" }
+        }
+        inputs.push(std.path.relative(root, path))
+    }
+    let raw = go_probe(go, root, [kind, "edit", "-json", file])?
+    let manifest = std.json.decode<GoManifest>(raw) ?? fail Problem { message: "invalid Go manifest" }
+    if manifest.Replace is .Some(replacements) {
+        for r in replacements {
+            if r.New.Version.is_empty() {
+                let target = go_member(root, dir, r.New.Path)?
+                let replacement = "$target/go.mod"
+                if !((std.sys.Fs.lstat(replacement) ?? fail Problem { message: "missing Go replacement manifest" }).kind is .File) {
+                    fail Problem { message: "symlinked Go replacement manifest" }
+                }
+                inputs.push(std.path.relative(root, replacement))
+            }
+        }
+    }
+    manifest
+}
+
+priv fn go_root(go: str, cwd: str, env: Map<str, str>) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let workspace = env.lookup("GOWORK") ?? ""
+    let work = !workspace.is_empty()
+    let file = if work { workspace.clone() } else { env.lookup("GOMOD") ?? "" }
+    let logical = std.path.parent(file) ?? fail Problem { message: "no enclosing Go project" }
+    if !file.starts_with("/") || file == "/dev/null" { fail Problem { message: "no enclosing Go project" } }
+    // Go preserves the shell's logical PWD. Resolve the directory, leaving
+    // the manifest itself for go_manifest to inspect without following links.
+    let root = std.sys.Fs.resolve(logical)?
+    if root == "/" || !(cwd == root || cwd.starts_with("$root/")) {
+        fail Problem { message: "no enclosing Go project" }
+    }
+    let check = std.sys.argv_command(["git", "-C", root.clone(), "check-ignore", "--"])
+    // An ignored vendor tree would silently select downloaded modules instead.
+    let vendored = try {
+        if !(std.sys.Fs.lstat("$root/vendor")?.kind is .Dir) { fail Problem { message: "invalid Go vendor directory" } }
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        e => fail e,
+    }
+    if vendored { check.args.push("vendor/modules.txt") }
+    let manifest = go_manifest(go, root, root, work, mut check.args)?
+    if work {
+        let .Some(members) = manifest.Use else { fail Problem { message: "empty Go workspace" } }
+        for member in members {
+            let dir = go_member(root, root, member.DiskPath)?
+            let _ = go_manifest(go, root, dir, false, mut check.args)?
+        }
+    }
+    if !(std.sys.Process.run_status(check)?.status is .Code { code: 1 }) {
+        fail Problem { message: "Go manifests and checksums must be included in the Git source selection" }
+    }
+    root
+}
+
+/// Unlike GOFLAGS, native tool variables have system-specific defaults.
+/// Check the names of explicit overrides, including those set with go env -w.
+priv fn go_overrides(path: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let settings: Vec<str> = ["GOWORK", "GOROOT", "GOMAXPROCS", "CC", "CXX", "AR", "FC", "GCCGO",
+        "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR", "CGO_CFLAGS",
+        "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS", "GO_EXTLINK_ENABLED",
+        "CGO_CFLAGS_ALLOW", "CGO_CFLAGS_DISALLOW", "CGO_CPPFLAGS_ALLOW", "CGO_CPPFLAGS_DISALLOW",
+        "CGO_FFLAGS_ALLOW", "CGO_FFLAGS_DISALLOW", "CGO_CXXFLAGS_ALLOW", "CGO_CXXFLAGS_DISALLOW", "CGO_LDFLAGS_ALLOW", "CGO_LDFLAGS_DISALLOW"]
+    for name in settings {
+        if std.sys.Env.var(name) is .Some { fail Problem { message: "client-specific Go setting $name" } }
+    }
+    if !path.starts_with("/") || !std.sys.Fs.exists(path)? { return }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail Problem { message: "cannot inspect GOENV" }
+    let config = raw.to_str() ?? fail Problem { message: "invalid GOENV" }
+    for line in config.lines() {
+        let name = line.split("=")[0].trim()
+        if settings.contains(name) { fail Problem { message: "client-specific Go setting $name" } }
+    }
+}
+
+priv fn go_project(cwd: str, mut p: Plan) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    let go = real_go()?
+    let env = go_env(go_probe(go, cwd, ["env", "-json"])?)?
+    go_overrides(env.lookup("GOENV") ?? "")?
+    let .Go(existing) = p.details else { fail Problem { message: "expected a Go plan" } }
+    let g = existing.clone()
+    g.version = env.lookup("GOVERSION") ?? ""
+    g.work = !(env.lookup("GOWORK") ?? "").is_empty()
+    g.cgo = env.lookup("CGO_ENABLED") == .Some("1")
+    if g.race && !g.cgo { fail Problem { message: "Go race detection requires CGO" } }
+    let root = go_root(go, cwd, env)?
+    if p.verb == "build" {
+        // Even ./... can match exactly one main package and write an implicit binary.
+        // Git metadata is excluded from the upload, so require explicit opt-out
+        // of VCS stamping for any returned executable.
+        let .Some(parsed) = protocol.go_args(p.args) else { fail Problem { message: "invalid Go build" } }
+        let query: Vec<str> = ["list", "-find", "-f", "{{.Name}}"]
+        if g.race { query.push("-race") }
+        for pkg in parsed.packages { query.push(pkg.clone()) }
+        let main = go_probe(go, cwd, query)?.trim() == "main"
+        if main && (p.output.is_empty() || !parsed.vcs_off) {
+            fail Problem { message: "remote Go executable builds require -o and -buildvcs=false" }
+        }
+        if !main && !p.output.is_empty() { fail Problem { message: "Go output must be a single executable" } }
+    }
+    p.details = .Go(move g)
+    root
+}
+
+priv fn resolve_go(cwd: str, mut p: Plan, mut result: RemotePlan)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    result.root = go_project(cwd, mut p)?
+    let .Go(g) = p.details else { fail Problem { message: "invalid Go plan" } }
+    result.request.toolchain = "go"
+    result.request.go_version = g.version.clone()
+    result.request.go_work = g.work
+    result.request.go_cgo = g.cgo
+    result.request.go_jobs = g.jobs
+    if !p.output.is_empty() {
+        let output = std.path.join(cwd, p.output)
+        let parent = std.path.parent(output) ?? fail Problem { message: "missing Go output directory" }
+        let _ = local_output_dir(cwd, parent)?
+        let _ = output_file(output)?
+        result.create_output_dirs = true
+        result.request.go_output = true
+        result.output = .Artifact
+        result.sync.exclude = std.path.normalize(output)
+    }
+}

@@ -38,9 +38,9 @@ test "failed heartbeats back off with jitter, saturate, then reset on success" {
 test "reject paths that leave the worktree and database overrides" {
     assert !valid_id("../x") && !valid_id("") && !valid_id("foo.bar")
     assert valid_id("ABC-99_1")
-    assert !valid_request(Request { args: ["check"], cwd: "a/../b" })
-    assert !valid_request(Request { args: ["--db=/tmp/db", "build"], cwd: "." })
-    assert valid_request(Request { args: ["test", "src/"], cwd: "pkg" })
+    assert !valid_request(protocol.Request { args: ["check"], cwd: "a/../b" })
+    assert !valid_request(protocol.Request { args: ["--db=/tmp/db", "build"], cwd: "." })
+    assert valid_request(protocol.Request { args: ["test", "src/"], cwd: "pkg" })
 }
 
 test "exclusive lease spans sync, run and fetch without blocking unrelated worktrees" {
@@ -245,10 +245,10 @@ test "only prepared Cargo builds and supported verbs are dispatched" {
     for name in ["", "stable", "nightly", "1.2", "1.2.", "../rust", "1.2.3+custom"] {
         assert !stable_version(name)
     }
-    assert valid_request(Request { toolchain: "cargo", args: ["build", "--release"], cwd: "." })
-    assert !valid_request(Request { toolchain: "cargo", args: ["run"], cwd: "." })
-    assert !valid_request(Request { toolchain: "cargo", args: ["publish"], cwd: "." })
-    assert !valid_request(Request { toolchain: "shell", args: ["build"], cwd: "." })
+    assert valid_request(protocol.Request { toolchain: "cargo", args: ["build", "--release"], cwd: "." })
+    assert !valid_request(protocol.Request { toolchain: "cargo", args: ["run"], cwd: "." })
+    assert !valid_request(protocol.Request { toolchain: "cargo", args: ["publish"], cwd: "." })
+    assert !valid_request(protocol.Request { toolchain: "shell", args: ["build"], cwd: "." })
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cargo-worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -267,7 +267,7 @@ test "only prepared Cargo builds and supported verbs are dispatched" {
 test "Rust channels, Cargo clean and environment overrides stay bounded" {
     assert rust_toolchain("nightly") && rust_toolchain("beta-2026-02-01")
     assert !rust_toolchain("nightly-26-1-1") && !rust_toolchain("nightly-2026-01-0;")
-    assert valid_request(Request { toolchain: "cargo", args: ["clippy"], cwd: "." })
+    assert valid_request(protocol.Request { toolchain: "cargo", args: ["clippy"], cwd: "." })
     assert clean_args(["clean", "-p", "my-app", "--release", "--dry-run"])
     assert !clean_args(["clean", "--target-dir=/tmp"])
     assert !clean_args(["clean", "--profile", "../outside"])
