@@ -72,6 +72,16 @@ write_files:
     content: |
       [Slice]
       CPUQuota=${profile.cpus}00%
+  - path: /etc/systemd/system/containerd.service.d/boiler.conf
+    content: |
+      [Unit]
+      RequiresMountsFor=/var/lib/containerd
+      AssertPathIsMountPoint=/var/lib/containerd
+  - path: /etc/systemd/system/docker.service.d/boiler.conf
+    content: |
+      [Unit]
+      RequiresMountsFor=/var/lib/docker
+      AssertPathIsMountPoint=/var/lib/docker
   - path: /usr/local/bin/blood-profile
     permissions: '0755'
     content: |
@@ -110,9 +120,9 @@ write_files:
     content: |
       [Unit]
       Description=Blood build worker
-      After=network-online.target tailscaled.service blood-sccache.service
+      After=network-online.target tailscaled.service blood-sccache.service docker.service
       Wants=network-online.target blood-sccache.service
-      Requires=blood-tailnet.service
+      Requires=blood-tailnet.service docker.service
       RequiresMountsFor=/srv/boiler /home/builder/.cache
       ConditionPathIsMountPoint=/srv/boiler
 
@@ -123,6 +133,7 @@ write_files:
       Environment=BLOOD_CONTROLLER=${controller}
       Environment=BLOOD_CACHE_BUCKET=${bucket}
       EnvironmentFile=/etc/blood-worker.env
+      ExecStartPre=/usr/bin/docker version
       ExecStartPre=/usr/local/bin/blood-profile
       ExecStart=/usr/local/bin/blood-worker serve
       Restart=on-failure
@@ -193,6 +204,9 @@ runcmd:
     bind_nvme root-cache /root/.cache
     bind_nvme system-cache /var/cache
     bind_nvme apt-lists /var/lib/apt/lists
+    # APT starts both daemons. Docker 29 stores image layers in containerd.
+    bind_nvme docker /var/lib/docker
+    bind_nvme containerd /var/lib/containerd
     systemctl daemon-reload
     chown builder:builder /home/builder/.cache
     chmod 0700 /home/builder/.cache /root/.cache
@@ -211,7 +225,8 @@ runcmd:
     # Noble's APT installs named packages alongside upgrades in one transaction.
     apt-get -y -o Acquire::Retries=4 -o DPkg::Lock::Timeout=60 -o DPkg::Options::=--force-confold \
       --no-remove --no-install-recommends --with-new-pkgs upgrade dbus-user-session tailscale rsync tar zstd unzip \
-      clang lld build-essential git openssl pkg-config libssl-dev btop jq ripgrep
+      clang lld build-essential git openssl pkg-config libssl-dev btop jq ripgrep docker.io
+    usermod -aG docker builder
     # Bootstrap rustup on NVMe. Exact stable toolchains install on first use.
     curl -fsSL --retry 4 https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init -o /usr/local/bin/rustup-init
     echo '5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4  /usr/local/bin/rustup-init' | sha256sum -c -

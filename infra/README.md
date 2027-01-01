@@ -8,7 +8,7 @@ Use one deployment per trusted team. Terraform provisions the launch template an
 - The default region is `us-east-1`. Check the regional EC2 Standard On-Demand vCPU quota for 16 vCPUs on the default `c8id.4xlarge`, 32 on `c8id.8xlarge` or 64 on `c8id.16xlarge`. See [worker resource limits](../docs/worker.md#build-limits) before choosing an instance type. Lambda needs quota to reserve one execution while leaving 100 unreserved. Terraform provisions a subnet per eligible standard availability zone. Set `availability_zone` to restrict launches to one zone and disable capacity fallback.
 - An account administrator must enable [AWS outbound identity federation](https://tailscale.com/docs/features/workload-identity-federation) once under IAM account settings. Verify with `aws iam get-outbound-web-identity-federation-info`. Terraform reads this account-wide setting so destroying one stack leaves other workloads alone.
 - Configure the [Tailscale Terraform provider](https://registry.terraform.io/providers/tailscale/tailscale/latest/docs) via its environment variables, for example `TAILSCALE_TAILNET` and `TAILSCALE_API_KEY`, using credentials that can manage federated identities for `tag:blood-boiler`. These credentials stay on the deploying machine. The launch template only holds the public federation client ID and audience.
-- [Build the binaries and toolchain archive](../packaging/README.md#build-and-deploy). The input directory defaults to `../dist` and must contain `worker`, `cache` and `toolchain.tar.zst`. The archive must unpack directly to `bin/blood` with its runtime assets, plus `curl/include/curl` and `curl/lib/libcurl.a`. Worker startup checks that both the headers and the linked library are 8.21.0. Ensure the compiler and assets are readable by the unprivileged builder user.
+- [Build the binaries and toolchain archive](../packaging/README.md#build-and-deploy). The input directory defaults to `../dist` and must contain `worker`, `cache` and `toolchain.tar.zst`. The archive must unpack directly to `bin/blood` with its runtime assets, plus `curl/include/curl` and `curl/lib/libcurl.a`. Worker startup checks that both the headers and the linked library are 8.21.0. Ensure the compiler and assets are readable by the `builder` user.
 
 ## Tailnet policy
 
@@ -29,7 +29,7 @@ Merge the following example into the existing policy after replacing the example
 
 For clients with device tags, explicitly allow the corresponding tags in both source lists. The worker authenticates through an ephemeral preauthorized node scoped to the EC2 role and this one builder tag. Its security group accepts no inbound connections. It uses an automatic public address for outbound package downloads and Tailscale connectivity. The S3 gateway endpoint handles regional S3 traffic.
 
-Builds and Tailscale SSH users share a Unix account, caches, and access to the instance profile via IMDSv2. Treat everyone with access as a trusted operator. The profile can list the dedicated builder bucket, write and delete cache objects, read the bootstrap artifacts, invoke the controller and request tokens for the scoped federation audience. Bucket listing allows [sccache to distinguish missing objects from authorization failures](https://github.com/mozilla/sccache/blob/v0.23.0/docs/S3.md#permissions). The Terraform state bucket is separate. The client policy grants invocation of the entire Lambda function, including its lifecycle actions. Only grant it to trusted principals. Do not run untrusted pull requests on this worker.
+Builds and Tailscale SSH users share a Unix account, caches, and access to the instance profile via IMDSv2. The `builder` account belongs to the [Docker group](https://docs.docker.com/engine/install/linux-postinstall/), which grants root-level control of the worker. Treat everyone with access as a trusted operator. The profile can list the dedicated builder bucket, write and delete cache objects, read the bootstrap artifacts, invoke the controller and request tokens for the scoped federation audience. Bucket listing allows [sccache to distinguish missing objects from authorization failures](https://github.com/mozilla/sccache/blob/v0.23.0/docs/S3.md#permissions). The Terraform state bucket is separate. The client policy grants invocation of the entire Lambda function, including its lifecycle actions. Only grant it to trusted principals. Do not run untrusted pull requests on this worker.
 
 ## Terraform state
 
@@ -150,6 +150,15 @@ Set `idle_seconds` (default 300) and `max_seconds` (default 10,800) before deplo
 To verify a restart, record the worker instance ID and wait for EC2 to report `terminated`. Read `current` from each populated [snapshot prefix](../docs/worker.md#s3-snapshots)'s `latest.json` in S3. Start another build and check the new instance ID. Before its first checkpoint, compare those digests with the corresponding `.restored-*` files in `/srv/boiler/worker/cache/`. A fallback restore records `previous`. A new environment can have a different object prefix. Successful checkpoints also update these files.
 
 If startup fails, inspect the Lambda log group and the EC2 console output. For a running instance an administrator can inspect the cloud-init output and the `blood-tailnet` and `blood-worker` systemd journals. Check that `/srv/boiler` is a mount and that the worker's user manager exposes CPU and memory controllers. As `builder`, inspect `cat /srv/boiler/worker/use-systemd` for the slot count, shared CPU budget and memory limit per slot in MiB. During a build, `systemctl --user show boiler.slice -p CPUQuotaPerSecUSec` should report `15s` on the default worker.
+
+To verify [Docker and Testcontainers](../docs/worker.md#docker-and-testcontainers), connect over Tailscale SSH as `builder` and run the following checks. Both mount points should show the instance-store disk. The last command pulls a small test image, runs it and removes the container.
+
+```sh
+findmnt --mountpoint /var/lib/docker
+findmnt --mountpoint /var/lib/containerd
+docker version
+docker run --rm hello-world
+```
 
 Verify the independent shutdown timer with `systemctl list-timers blood-lifetime.timer`. Cloud-init arms it before provisioning. The first boot records a deadline of `max_seconds + 120` seconds from boot in `/var/lib/cloud/instance/blood-poweroff`. Each reboot re-arms the timer for the remaining time. If the controller fails and systemd remains functional, the guest powers off at that deadline and EC2 terminates the instance. Check the `<name>-controller-errors` CloudWatch alarm for Lambda errors, including failed watchdog invocations. The alarm sends no notifications by default.
 

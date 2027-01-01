@@ -16,7 +16,7 @@ After **5 idle minutes** (default), the worker saves Blood caches and crates.io 
 | [Tailscale](infra/README.md#tailnet-policy) | Worker tag `tag:blood-boiler` and SSH access as `builder` |
 | [Client](wrapper/README.md#operation) | Linux x86-64, matching Blood compiler, Rust via rustup or a stable Go release, Git working tree, rsync 3.1+, libcurl with SigV4 support, [AWS credentials](wrapper/README.md#controller-access) with Lambda invoke permission, Tailscale signed in |
 
-> **Use only with trusted people and code.** Builds share a Unix account, caches and an AWS role. Returned binaries can run on your machine.
+> **Use only with trusted people and code.** Builds share a Unix account, caches and an AWS role. Docker access gives builds root-level control of the worker. Returned binaries can run on your machine.
 
 ## Get started
 
@@ -36,6 +36,8 @@ cargo run --bin server -- --port 8080
 go test -race ./...
 go build -buildvcs=false -o app ./cmd/app
 ```
+
+The default EC2 worker includes [Docker Engine for Testcontainers](docs/worker.md#docker-and-testcontainers). Use `BOILER_REMOTE=always go test -count=1 ./...` or `BOILER_REMOTE=always cargo test` to run integration tests there. Tests that run locally still need a local container runtime.
 
 ## Where commands run
 
