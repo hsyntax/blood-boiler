@@ -71,6 +71,8 @@ run "single_builder" {
         "bind_nvme root-cache /root/.cache",
         "bind_nvme system-cache /var/cache",
         "bind_nvme apt-lists /var/lib/apt/lists",
+        "bind_nvme docker /var/lib/docker",
+        "bind_nvme containerd /var/lib/containerd",
         "work=$(mktemp -d /srv/boiler/install.XXXXXXXX)",
         "cd \"$work\""
       ] : strcontains(split("apt-get", yamldecode(local.bootstrap).runcmd[0])[0], command)]) &&
@@ -82,6 +84,29 @@ run "single_builder" {
       !strcontains(local.bootstrap, "cd /root")
     )
     error_message = "Mount caches and stage downloads on NVMe before provisioning, keeping installed tools on the root disk."
+  }
+  assert {
+    condition = alltrue([
+      for unit in ["docker", "containerd"] : one([
+        for file in yamldecode(local.bootstrap).write_files :
+        contains(split("\n", file.content), "RequiresMountsFor=/var/lib/${unit}") &&
+        contains(split("\n", file.content), "AssertPathIsMountPoint=/var/lib/${unit}")
+        if file.path == "/etc/systemd/system/${unit}.service.d/boiler.conf"
+      ])
+    ])
+    error_message = "Docker and containerd must wait for their NVMe mounts on every boot."
+  }
+  assert {
+    condition = (
+      can(regex("(?s)upgrade .* docker\\.io\\b.*usermod -aG docker builder.*dpkg-query -W", yamldecode(local.bootstrap).runcmd[0])) &&
+      one([for file in yamldecode(local.bootstrap).write_files : (
+        can(regex("(?m)^After=.*\\bdocker\\.service\\b", file.content)) &&
+        can(regex("(?m)^Requires=.*\\bdocker\\.service\\b", file.content)) &&
+        strcontains(file.content, "User=builder") &&
+        strcontains(file.content, "ExecStartPre=/usr/bin/docker version")
+      ) if file.path == "/etc/systemd/system/blood-worker.service"])
+    )
+    error_message = "Install Docker before fingerprinting and verify daemon access as builder before advertising the worker."
   }
   assert {
     condition = one([

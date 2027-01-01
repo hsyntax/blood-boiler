@@ -61,6 +61,14 @@ The default worker reserves 1.5 GiB for the host and 1 GiB for sccache. The work
 
 On the default worker, two CPU-bound builds can each use seven vCPUs. Four equally busy builds can each use about 3.75 vCPUs. When a build blocks or finishes, the others can use spare CPU time up to their individual limits. Each slot keeps its own hard memory limit.
 
+## Docker and Testcontainers
+
+The default worker installs Ubuntu's `docker.io` package and runs `docker version` as `builder` before reporting ready. Remote tests can use the standard Unix socket at `/var/run/docker.sock`. The client does not forward its Docker socket or registry credentials. Docker and containerd store images, layers and volumes on NVMe under `/var/lib/docker` and `/var/lib/containerd`. They survive between jobs on the same worker and disappear at termination.
+
+All jobs share one daemon. Let Testcontainers pick host ports and container names, and keep its cleanup enabled. For bind mounts, use paths in the synced workspace or the job's `TMPDIR`. The daemon sees the host's `/tmp` and `/var/tmp`, which differ from the SSH session's directories.
+
+Docker starts containers outside the job's systemd scope. Set limits on resource-intensive containers separately. Cancellation stops the test process, so use a cleanup mechanism such as [Ryuk](https://golang.testcontainers.org/features/garbage_collector/) to remove abandoned containers. Avoid daemon-wide cleanup commands because other jobs may still be using Docker.
+
 ## Go toolchains and caches
 
 During preflight the worker locks the requested version and checks for an installed Linux amd64 release. On first use it fetches the release index and archive from go.dev, verifies the archive against the published SHA-256 and installs by rename. It checks the exact Go version and, when CGO is enabled, the availability of a C compiler. The job runs with `GOTOOLCHAIN=local` and `GOENV=off`. The worker sets `GOWORK` to the mirrored workspace manifest or `off` for single-module builds.
