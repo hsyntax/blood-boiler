@@ -82,6 +82,22 @@ test "finish keeps the lease only while a job has regular files to download" {
         assert dispatch(root, "reserve", Job { workspace: "ws", id: "job2" })? == 75
         assert dispatch(root, "release", job)? == 0
         assert !std.sys.Fs.exists("$root/jobs/job1")?
+        // A test can remove its directory or replace it with something else.
+        for replacement in ["nothing", "file", "link"] {
+            assert dispatch(root, "reserve", job)? == 0
+            std.sys.Fs.remove_tree(dir)?
+            if replacement == "file" { std.sys.write_text(dir, "42")? }
+            if replacement == "link" { std.sys.Fs.symlink("/etc", dir)? }
+            assert dispatch(root, "finish", job)? == 0
+            assert !std.sys.Fs.exists("$root/workspaces/ws/lease")?
+        }
+        // Keep the lease for an unreadable directory so the client reports it.
+        assert dispatch(root, "reserve", job)? == 0
+        std.sys.Fs.create_dir_mode("$dir/private", 0)?
+        assert dispatch(root, "finish", job)? == 0
+        assert std.sys.Fs.exists("$root/workspaces/ws/lease")?
+        assert dispatch(root, "release", job)? == 0
+        assert !std.sys.Fs.exists("$root/jobs/job1")?
     }
 }
 

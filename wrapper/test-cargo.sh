@@ -8,7 +8,7 @@ export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"
 export CARGO_REAL="${CARGO_REAL:-$HOME/.cargo/bin/cargo}"
 export BLOOD_WORKER="$sandbox/worker" BLOOD_BOILER_ROOT="$sandbox/server"
 export BOILER_REMOTE=always BLOOD_BOILER_HOST=loopback
-unset BOILER_DEBUG_SYMBOLS BOILER_EXPLAIN
+unset BOILER_DEBUG_SYMBOLS BOILER_EXPLAIN BOILER_ARTIFACTS
 mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin" "$sandbox/client/app/src/bin"
 (cd worker && "$BLOOD_REAL" build --dev worker.main -o "$BLOOD_WORKER")
 (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/cargo")
@@ -16,7 +16,10 @@ mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin" "$sandbox/client/app/src/bin
 for proxy in cargo rustup rustc rustdoc cargo-clippy clippy-driver; do
     ln -s "$(dirname "$CARGO_REAL")/$proxy" "$sandbox/server/cargo/bin/$proxy"
 done
-export PATH="$sandbox/bin:$PATH"
+# Keep downloads and routing history out of the real home directory.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export PATH="$sandbox/bin:$PATH" HOME="$sandbox/home"
+mkdir "$HOME"
 cd "$sandbox/client"
 git init -q
 printf '[workspace]\nmembers = ["app"]\nresolver = "2"\n[profile.quick]\ninherits = "dev"\n' > Cargo.toml
@@ -43,6 +46,8 @@ fn on_worker() {
     assert!(env!("CARGO_MANIFEST_DIR").contains("/server/workspaces/"));
     assert!(std::path::Path::new(&std::env::var("BOILER_ARTIFACT_DIR").unwrap()).is_dir());
 }
+#[test]
+fn saves_seed() { std::fs::write(std::path::Path::new(&std::env::var("BOILER_ARTIFACT_DIR").unwrap()).join("seed"), "42").unwrap(); }
 #[test]
 fn job_limit() { assert_eq!(std::env::var("CARGO_BUILD_JOBS").unwrap(), "3"); }
 #[test]
@@ -173,6 +178,9 @@ test ! -e "$1/src/target"
 test -d "$1/target/debug"
 CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test -p probe -- on_worker --nocapture
 cargo test -p probe -- workspace_config
+cargo test -p probe -- saves_seed 2> "$sandbox/saved.log" || { cat "$sandbox/saved.log"; exit 1; }
+saved=$(sed -n 's/.*Artifacts saved to \(.*\) (1 file, 2 B)$/\1/p' "$sandbox/saved.log")
+test "$(cat "$saved/seed")" = 42
 # An xtask alias runs locally and inherits the workspace defaults. Its nested
 # test must still run remotely, while a different value stays a conflict.
 cp .cargo/config.toml "$sandbox/original"

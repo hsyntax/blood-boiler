@@ -181,9 +181,17 @@ priv fn remove_scratch(path: str) needs { std.sys.Fs, std.sys.Process } fails { 
 }
 
 /// Look for regular files, the only kind the client copies. An unreadable
-/// directory counts too, so the client can report the error.
-priv fn has_artifacts(job: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.argv_command(["find", "-P", "$job/artifacts", "-type", "f", "-print", "-quit"])
+/// directory counts too, so the client can report the error. A test may have
+/// removed or replaced its directory, which leaves nothing to download.
+priv fn has_artifacts(job: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "$job/artifacts"
+    let entry = std.sys.Fs.lstat(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail e,
+    }
+    if !(entry.kind is .Dir) { return false }
+    // Print a fixed character because file names may not be UTF-8.
+    let cmd = std.sys.argv_command(["find", "-P", dir, "-type", "f", "-printf", "x", "-quit"])
     cmd.stdout = .Capture
     let found = std.sys.Process.run_status(cmd)?
     !found.stdout.is_empty() || !(found.status is .Code { code: 0 })

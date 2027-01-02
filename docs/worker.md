@@ -65,7 +65,7 @@ On the default worker, two CPU-bound builds can each use seven vCPUs. Four equal
 
 The default worker installs Ubuntu's `docker.io` package and runs `docker version` as `builder` before reporting ready. Remote tests can use the standard Unix socket at `/var/run/docker.sock`. The client does not forward its Docker socket or registry credentials. Docker and containerd store images, layers and volumes on NVMe under `/var/lib/docker` and `/var/lib/containerd`. They survive between jobs on the same worker and disappear at termination.
 
-All jobs share one daemon. Let Testcontainers pick host ports and container names, and keep its cleanup enabled. For bind mounts, use paths in the synced workspace or the job's `TMPDIR`. The daemon sees the host's `/tmp` and `/var/tmp`, which differ from the SSH session's directories.
+All jobs share one daemon. Let Testcontainers pick host ports and container names, and keep its cleanup enabled. For bind mounts, use paths in the synced workspace or the job's `TMPDIR`. Run containers that write there as the `builder` user, for example with `--user "$(id -u):$(id -g)"`. Boiler can't delete directories that another user owns. The failed cleanup keeps the workspace locked and can shut the worker down. The daemon sees the host's `/tmp` and `/var/tmp`, which differ from the SSH session's directories.
 
 Docker starts containers outside the job's systemd scope. Set limits on resource-intensive containers separately. Cancellation stops the test process, so use a cleanup mechanism such as [Ryuk](https://golang.testcontainers.org/features/garbage_collector/) to remove abandoned containers. Avoid daemon-wide cleanup commands because other jobs may still be using Docker.
 

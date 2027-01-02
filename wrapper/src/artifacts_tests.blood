@@ -38,3 +38,28 @@ test "artifact sizes include nested files" {
         assert size_label(1023) == "1023 B" && size_label(1536) == "1 KiB" && size_label(5 * 1024 * 1024) == "5 MiB"
     }
 }
+
+test "a failed download publishes only directories that contain files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("artifact-publish")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let staged = "${tmp.path()}/staged"
+        let path = "${tmp.path()}/job"
+        provide { std.sys.Stdio.Capture } {
+            assert !publish_artifacts(staged, path, true)?
+            std.sys.Fs.make_dir_all("$staged/nested")?
+            assert !publish_artifacts(staged, path, false)? && !std.sys.Fs.exists(path)?
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            std.sys.write_text("$staged/nested/seed", "42")?
+            assert publish_artifacts(staged, path, false)? && std.sys.Fs.exists("$path/nested/seed")?
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Incomplete artifacts saved to $path (1 file, 2 B)")
+        }
+    }
+}
+
+test "a released job counts as renewed only after its run has finished" {
+    let pulse = Pulse {}
+    assert renewed(pulse, 0) && !renewed(pulse, 2) && !renewed(pulse, 255)
+    pulse.finished = true
+    assert renewed(pulse, 0) && renewed(pulse, 2) && !renewed(pulse, 1) && !renewed(pulse, 255)
+}

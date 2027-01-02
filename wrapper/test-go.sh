@@ -17,7 +17,7 @@ unset GOVCS GOCACHEPROG CC CXX AR PKG_CONFIG CGO_CFLAGS CGO_CPPFLAGS CGO_CXXFLAG
 unset CGO_CFLAGS_ALLOW CGO_CFLAGS_DISALLOW CGO_CPPFLAGS_ALLOW CGO_CPPFLAGS_DISALLOW
 unset CGO_CXXFLAGS_ALLOW CGO_CXXFLAGS_DISALLOW CGO_LDFLAGS_ALLOW CGO_LDFLAGS_DISALLOW
 unset GCCGO FC PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR CGO_FFLAGS_ALLOW CGO_FFLAGS_DISALLOW
-unset GOTMPDIR XDG_CACHE_HOME XDG_CONFIG_HOME BOILER_EXPLAIN
+unset GOTMPDIR XDG_CACHE_HOME XDG_CONFIG_HOME BOILER_EXPLAIN BOILER_ARTIFACTS
 mkdir -p "$sandbox/bin" "$sandbox/client/cmd/app" "$sandbox/server/go/toolchains"
 profile=--dev
 if [ "$mode" = --benchmark ]; then profile=--release; fi
@@ -198,6 +198,7 @@ case "$6" in
     *) op=$7 ;;
 esac
 printf '%s %s\n' "$socket" "$op" >> "$TRACE"
+if [ "${DROP_COMMAND:-}" = "$op" ] && [ "${socket#/run/user/}" != "$socket" ]; then exit 255; fi
 if [ "${DROP_REPLY:-}" = "$op" ] && [ "${socket#/run/user/}" != "$socket" ]; then
     "$BLOOD_BOILER_ROOT/../bin/tailscale" "$@"
     exit 255
@@ -213,12 +214,18 @@ SH
 chmod +x "$sandbox/trace/"*
 export TRACE="$sandbox/transport.log"
 go test ./...
+empty() { test -d "$1" && test -z "$(ls -A "$1")"; }
 # Looking for test artifacts adds one channel. Without any, nothing is saved.
 PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test ./...
 test "$(grep -c ' rsync$' "$TRACE")" -eq 1
 test "$(wc -l < "$TRACE")" -eq 4
-test -z "$(ls -A "$HOME/.cache/blood-boiler/artifacts")"
-test -z "$(ls -A "$sandbox/server/jobs")"
+empty "$HOME/.cache/blood-boiler/artifacts"
+empty "$sandbox/server/jobs"
+rm "$TRACE"
+# A passing test with on-failure is released on the channel that ran it.
+BOILER_ARTIFACTS=on-failure PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test ./...
+test "$(wc -l < "$TRACE")" -eq 3
+empty "$sandbox/server/jobs"
 rm "$TRACE"
 export BOILER_ARTIFACTS=never
 # A fresh reservation must preserve cache hits for tests reading TMPDIR.
@@ -257,6 +264,23 @@ if [ "$(stat -c '%u:%a' "/run/user/$(id -u)" 2>/dev/null || :)" = "$(id -u):700"
         grep -q '/ssh cancel$' "$TRACE"
         test "$(grep -c ' run$' "$TRACE")" -eq 1
         test -z "$(ls -A "$sandbox/server/jobs")"
+        # A release lost after a download moves to a private connection.
+        cat > saved_test.go <<'GO'
+package probe
+import ("os"; "testing")
+func TestSaved(t *testing.T) {
+    if err := os.WriteFile(os.Getenv("BOILER_ARTIFACT_DIR")+"/seed", []byte("42"), 0600); err != nil { t.Fatal(err) }
+}
+GO
+        : > "$TRACE"
+        DROP_COMMAND=release BOILER_ARTIFACTS=always go test -run TestSaved . 2> "$sandbox/saved.log"
+        grep -q ' release$' "$TRACE"
+        grep -q '/ssh cancel$' "$TRACE"
+        empty "$sandbox/server/jobs"
+        saved=$(sed -n 's/.*Artifacts saved to \(.*\) (1 file, 2 B)$/\1/p' "$sandbox/saved.log")
+        test "$(cat "$saved/seed")" = 42
+        rm -r "$saved" saved_test.go
+        go test ./... # Sync the removal for the fingerprint checks below.
     )
 fi
 
@@ -425,13 +449,21 @@ func TestArtifact(t *testing.T) {
     if err := os.Symlink("/etc/passwd", filepath.Join(dir, "link")); err != nil { t.Fatal(err) }
     if _, err := os.Stat("fail"); err == nil { t.Fatal("expected failure") }
 }
+func TestRemoved(t *testing.T) {
+    if err := os.RemoveAll(os.Getenv("BOILER_ARTIFACT_DIR")); err != nil { t.Fatal(err) }
+}
+func unreadable(t *testing.T) {
+    if err := os.WriteFile(filepath.Join(os.Getenv("BOILER_ARTIFACT_DIR"), "unreadable"), []byte("x"), 0); err != nil { t.Fatal(err) }
+}
+func TestUnreadable(t *testing.T) { unreadable(t) }
+func TestPartial(t *testing.T) { TestArtifact(t); unreadable(t) }
 GO
 saved="$HOME/.cache/blood-boiler/artifacts"
 artifact() {
     rm -rf -- "$saved"
     code=0
-    go test -count=1 -run TestArtifact . > "$sandbox/artifact.out" 2> "$sandbox/artifact.log" || code=$?
-    test -z "$(ls -A "$sandbox/server/jobs")"
+    go test -count=1 -run "^${1:-TestArtifact}\$" . > "$sandbox/artifact.out" 2> "$sandbox/artifact.log" || code=$?
+    empty "$sandbox/server/jobs"
     test -z "$(find "$sandbox/server/workspaces" -name lease)"
     if grep -q 'link' "$sandbox/artifact.out"; then exit 1; fi
 }
@@ -440,11 +472,29 @@ downloaded() {
     test "$#" -eq 1 && test "$(ls -A "$saved" | wc -l)" -eq 1
     test "$(cat "$1/seeds/a b.txt")" = 'seed=42'
     test -w "$1/seeds/a b.txt" && test ! -e "$1/link" && test ! -L "$1/link"
-    grep -Fq "Artifacts saved to $1 (1 file, 8 B)" "$sandbox/artifact.log"
+    grep -Fq "${label:-Artifacts} saved to $1 (1 file, 8 B)" "$sandbox/artifact.log"
 }
 artifact
 test "$code" -eq 0
 downloaded
+BOILER_ARTIFACTS=always artifact
+downloaded
+artifact TestRemoved
+test "$code" -eq 0
+empty "$saved"
+if grep -iq 'artifacts' "$sandbox/artifact.log"; then exit 1; fi
+# Keep files that arrived before a failure, but never an empty directory.
+artifact TestPartial
+test "$code" -eq 0
+label='Incomplete artifacts'
+downloaded
+label=
+grep -q 'Could not download artifacts · rsync failed (23), some files are missing' "$sandbox/artifact.log"
+artifact TestUnreadable
+test "$code" -eq 0
+empty "$saved"
+if grep -q 'saved to' "$sandbox/artifact.log"; then exit 1; fi
+grep -q 'Could not download artifacts · rsync failed (23)$' "$sandbox/artifact.log"
 BOILER_ARTIFACTS=on-failure artifact
 test "$code" -eq 0
 test ! -e "$saved"
@@ -466,7 +516,7 @@ chmod +x "$sandbox/broken/rsync"
 export REAL_RSYNC="$(command -v rsync)"
 PATH="$sandbox/broken:$PATH" artifact
 test "$code" -eq 1
-test -z "$(ls -A "$saved")"
+empty "$saved"
 grep -q 'Could not download artifacts · rsync failed (12)' "$sandbox/artifact.log"
 # Stopping a download stops the command and leaves no partial files.
 sed -i 's/exit 12/touch "$SLOW"; exec sleep 60/' "$sandbox/broken/rsync"
@@ -478,12 +528,13 @@ for _ in $(seq 1 300); do
     kill -0 "$client"
     sleep 0.1
 done
+test -f "$SLOW"
 kill -TERM "$client"
 code=0
 wait "$client" || code=$?
 test "$code" -eq 143
-test -z "$(ls -A "$saved")"
-test -z "$(ls -A "$sandbox/server/jobs")"
+empty "$saved"
+empty "$sandbox/server/jobs"
 rm artifact_test.go fail
 export BOILER_ARTIFACTS=never
 

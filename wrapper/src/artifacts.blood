@@ -44,14 +44,15 @@ priv fn size_label(bytes: u64) -> str {
 
 /// Copy regular files only and make them writable by their new owner. The
 /// worker releases a job without files, so a missing source is not an error.
+/// The "live" file exists until then and shows whether the job needs a release.
 /// The directory above the "/./" always exists and is not copied.
 priv fn artifact_command(s: Session, stage: str) -> Vec<str> {
-    let jobs = std.path.parent(s.dir) ?? "/"
+    let job = "${s.host}:${std.path.parent(s.dir) ?? "/"}/./${s.job}"
     ["rsync", "-e", rsync_shell(s.socket, s.shared), "-rtmR", "--ignore-missing-args", "--chmod=Du+rwx,Fu+rw",
-        "--", "${s.host}:$jobs/./${s.job}/artifacts", "$stage/"]
+        "--", "$job/artifacts", "$job/live", "$stage/"]
 }
 
-/// Returns whether the worker still holds the job because it has files.
+/// Returns whether the worker still holds the job.
 priv fn fetch_artifacts(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let home = std.sys.Env.var("HOME") ?? ""
@@ -63,34 +64,38 @@ priv fn fetch_artifacts(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pul
     defer std.sys.Fs.remove_tree(stage) ?? ()
     // Rsync reports skipped links on stdout, which belongs to the test.
     let result = supervised(s, watch, mut pulse, std.sys.argv_command(artifact_command(s, stage)), .Capture)?
+    interrupted(watch)?
     if !result.stdout.is_empty() { std.sys.Stdio.eprintln(result.stdout.trim()) }
-    let staged = "$stage/${s.job}/artifacts"
-    let found = std.sys.Fs.exists(staged)?
-    if found {
-        let path = "$base/${s.job}"
-        std.sys.Fs.rename(staged, path)?
-        let size: Option<TreeSize> = try tree_size(path)
-        let detail = if size is .Some(t) { " (${t.files} file${if t.files == 1 { "" } else { "s" }}, ${size_label(t.bytes)})" } else { "" }
-        notice("Artifacts saved to $path$detail")
-    }
     let code = status(result.status)
-    if code != 0 { fail Problem { message: "rsync failed ($code), some files may be missing" } }
-    found
+    let found = publish_artifacts("$stage/${s.job}/artifacts", "$base/${s.job}", code == 0)?
+    if code != 0 {
+        fail Problem { message: if found { "rsync failed ($code), some files are missing" } else { "rsync failed ($code)" } }
+    }
+    std.sys.Fs.exists("$stage/${s.job}/live")?
+}
+
+/// Keep what arrived before a failure, which may be the only evidence. Rsync
+/// can also fail after creating directories, so don't publish those alone.
+priv fn publish_artifacts(staged: str, path: str, complete: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(staged)? { return false }
+    let size = tree_size(staged)?
+    if !complete && size.files == 0 { return false }
+    std.sys.Fs.rename(staged, path)?
+    let label = if complete { "Artifacts saved" } else { "Incomplete artifacts saved" }
+    notice("$label to $path (${size.files} file${if size.files == 1 { "" } else { "s" }}, ${size_label(size.bytes)})")
+    true
 }
 
 /// A failed download must not replace the result of the test. Only a signal
 /// stops the command, and the caller then cancels the job.
-priv fn collect_artifacts(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, mut pulse: Pulse, policy: ArtifactPolicy, code: u8)
+priv fn collect_artifacts(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, mut pulse: Pulse)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Problem } {
-    if policy is .OnFailure && code == 0 {
-        // The worker may have kept files from the passing test. Cancel accepts
-        // a job that has already been released.
-        release(s, "cancel")
-        return
-    }
+    pulse.finished = true
     let problem = try {
-        if fetch_artifacts(s, watch, mut pulse)? { release(s, "release") }
-        return
+        // Fall through to a new connection if this one cannot release the job.
+        if !fetch_artifacts(s, watch, mut pulse)? || (call(s, "release") ?? 1u8) == 0 { return }
+        ""
     } catch {
         Problem { message, code: reason } => {
             if reason > 128 { fail Problem { message, code: reason } }
@@ -98,6 +103,6 @@ priv fn collect_artifacts(mut s: Session, tmp: str, watch: std.sys.SignalWatcher
         },
         std.sys.IoError { kind, path } => "$path: ${kind.message()}",
     }
-    notice("Could not download artifacts · $problem")
+    if !problem.is_empty() { notice("Could not download artifacts · $problem") }
     cancel_job(mut s, tmp)
 }

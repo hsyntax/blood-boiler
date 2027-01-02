@@ -111,11 +111,11 @@ if let Ok(dir) = std::env::var("BOILER_ARTIFACT_DIR") {
 | `never` | Never |
 
 - There is no size limit. Press Ctrl-C to stop a large download. This cancels the job and discards its files.
-- A failed download prints a warning and keeps the command's exit code.
-- Only regular files are copied. Links, sockets and empty directories stay behind.
-- Interrupting a test or losing the connection while it runs discards its files. Use a timeout inside the test to keep them.
+- A failed download prints a warning and keeps the command's exit code. Files that arrived before the failure are kept and reported as incomplete.
+- Only regular files are copied. Links and sockets stay behind, and a directory that held nothing else arrives empty.
+- Interrupting a test or losing the connection while it runs discards its files. Use a timeout inside the test to keep them. A command that exits with status 255 also loses them, because SSH reports a lost connection the same way.
 - Downloads are never deleted automatically. Remove old directories when you no longer need them.
-- The variable is unset when a test runs locally. Go does not cache results of tests that read it, because each job gets a different directory.
+- Boiler does not set the variable when a test runs locally. Go does not cache results of tests that read it, because each job gets a different directory.
 
 ### Local CPU reservations
 

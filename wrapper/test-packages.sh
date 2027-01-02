@@ -16,7 +16,7 @@ unset BLOOD_OFFLINE
 exec loopback "$@"
 SH
 chmod 755 "$sandbox/bin/tailscale"
-unset BLOOD_DB BLOOD_OFFLINE BOILER_EXPLAIN
+unset BLOOD_DB BLOOD_OFFLINE BOILER_EXPLAIN BOILER_ARTIFACTS
 
 export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_BOILER_HOST=loopback BOILER_REMOTE=always
 export PATH="$sandbox/bin:$PATH" BLOOD_PKG_CACHE="$sandbox/local-cache"
