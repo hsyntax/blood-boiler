@@ -421,9 +421,11 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
     if streaming {
         // Preserve the build exit code even on failure. Downloads still need
-        // the lease and get a separate release after the last transfer.
+        // the lease and get a separate release after the last transfer. With
+        // "finish" the worker keeps the lease only if a test left files.
+        let action = if p.artifacts is .Never { "release" } else { "finish" }
         command.push(r#"; rc=$?;"#)
-        for word in [s.worker.clone(), "release", s.work.clone(), s.job.clone()] { command.push(word.clone()) }
+        for word in [s.worker.clone(), action, s.work.clone(), s.job.clone()] { command.push(word.clone()) }
         command.push(r#"|| echo 'blood-boiler: could not release job' >&2; exit "$rc""#)
     }
     let binaries = remote.output is .Binaries
@@ -447,6 +449,7 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
     interrupted(watch)?
     if code == 255 { cancel_job(mut s, tmp) }
     else if !streaming { release(s, "release") }
+    else if !(p.artifacts is .Never) { collect_artifacts(mut s, tmp, watch, mut pulse, p.artifacts, code)? }
     code
 }
 

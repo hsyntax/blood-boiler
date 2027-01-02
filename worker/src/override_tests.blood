@@ -32,6 +32,7 @@ test "both compilers respect lower explicit widths and the per-run CPU cap" {
                 let req = protocol.Request { cpus, blood_jobs: jobs, args: ["check"], cwd: "." }
                 assert valid_request(req)
                 let blood = blood_command("/root", "/ws", "/root", req, 15)?
+                assert blood.args.contains("BOILER_ARTIFACT_DIR=/root/artifacts")
                 assert blood.args.contains("BLOOD_JOBS=$width") && blood.args.contains("BLOOD_JOBSERVER_SLOTS=15")
                 let cargo = cargo_command("/root", "/ws", "/root", ["test"], ["CARGO_BUILD_JOBS=$jobs"], cpus)?
                 assert cargo.args.contains("CARGO_BUILD_JOBS=$width")

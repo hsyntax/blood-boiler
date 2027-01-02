@@ -44,7 +44,7 @@ impl verify.Model<Route, str> for Routing {
         if a == "submit" {
             n.submitted = true
             n.stage = .Submitted
-        } else if a == "success" && !s.clean {
+        } else if (a == "success" || a == "exit 75") && !s.clean {
             n.stage = .Fetch
         } else if a == "error 75" || a == "interrupted" {
             let mode = if s.automatic { "auto" } else { "always" }

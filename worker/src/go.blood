@@ -106,7 +106,7 @@ priv fn go_command(root: str, ws: str, job: str, r: protocol.Request) -> std.sys
     cmd.args = ["GOENV=off", "GOTOOLCHAIN=local", "GOROOT=$dest", "GOFLAGS=", "GOWORK=$work",
         "GOOS=linux", "GOARCH=amd64", "GOAMD64=v1", "CGO_ENABLED=$cgo", "GOMAXPROCS=$jobs",
         "GOCACHE=$root/cache/go-build", "GOMODCACHE=$root/cache/go-mod", "TMPDIR=${go_tmp(root, ws)}",
-        "BOILER_REMOTE=never", "PATH=$dest/bin:/usr/local/bin:/usr/bin:/bin",
+        "BOILER_ARTIFACT_DIR=$job/artifacts", "BOILER_REMOTE=never", "PATH=$dest/bin:/usr/local/bin:/usr/bin:/bin",
         "sh", "-c", GO_RUN, "go-run", "$ws/src", job.clone(), "$dest/bin/go", r.args[0].clone(), "-p", "$jobs"]
     if r.go_output {
         cmd.args.push("-o")

@@ -180,6 +180,15 @@ priv fn remove_scratch(path: str) needs { std.sys.Fs, std.sys.Process } fails { 
     }
 }
 
+/// Look for regular files, the only kind the client copies. An unreadable
+/// directory counts too, so the client can report the error.
+priv fn has_artifacts(job: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["find", "-P", "$job/artifacts", "-type", "f", "-print", "-quit"])
+    cmd.stdout = .Capture
+    let found = std.sys.Process.run_status(cmd)?
+    !found.stdout.is_empty() || !(found.status is .Code { code: 0 })
+}
+
 /// Only reclaim with the workspace lock held and the old scope stopped.
 priv fn clear(root: str, ws: str, id: str)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -249,6 +258,7 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         std.sys.Fs.create_dir_mode(job, 448)?
         std.sys.Fs.create_dir_mode("$job/out", 448)?
         std.sys.Fs.create_dir_mode("$job/tmp", 448)?
+        std.sys.Fs.create_dir_mode("$job/artifacts", 448)?
         std.sys.write_text("$job/live", "1")?
         std.sys.write_text(lease, id)?
         return 0
@@ -262,7 +272,12 @@ priv fn dispatch(root: str, action: str, job_id: Job) -> u8
         std.sys.Clock.sleep(std.time.millis(50))
     }
     if !std.sys.Fs.exists(lease)? || read(lease)? != id { return 2 }
-    if action == "release" || action == "cancel" {
+    if action == "finish" {
+        // Stop leftover writers, then keep the lease while the client downloads.
+        stop_scope(root, id)?
+        if has_artifacts(job)? { return 0 }
+    }
+    if action == "release" || action == "cancel" || action == "finish" {
         clear(root, ws, id)?
         return 0
     }

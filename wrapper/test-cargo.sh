@@ -39,7 +39,10 @@ fn main() {
     println!("first {} {}", std::env::args().nth(1).unwrap(), std::env::current_dir().unwrap().display());
 }
 #[test]
-fn on_worker() { assert!(env!("CARGO_MANIFEST_DIR").contains("/server/workspaces/")); }
+fn on_worker() {
+    assert!(env!("CARGO_MANIFEST_DIR").contains("/server/workspaces/"));
+    assert!(std::path::Path::new(&std::env::var("BOILER_ARTIFACT_DIR").unwrap()).is_dir());
+}
 #[test]
 fn job_limit() { assert_eq!(std::env::var("CARGO_BUILD_JOBS").unwrap(), "3"); }
 #[test]

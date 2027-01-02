@@ -94,6 +94,29 @@ for dependencies that require local access.
 `BLOOD_OFFLINE=1` on the client or worker makes the worker use `pkg fetch --offline`.
 This requires a warm package cache. The client still contacts the worker.
 
+### Test artifacts
+
+Remote tests can save seeds, traces, reports and profiles to the directory in `BOILER_ARTIFACT_DIR`. Boiler downloads them to `~/.cache/blood-boiler/artifacts/<job>` when the command finishes, prints the path and size, then removes them from the worker.
+
+```rust
+if let Ok(dir) = std::env::var("BOILER_ARTIFACT_DIR") {
+    std::fs::write(format!("{dir}/seed.txt"), seed.to_string())?;
+}
+```
+
+| `BOILER_ARTIFACTS` | When files are downloaded |
+| --- | --- |
+| `always` (default) | After every remote `test`, and Blood `bench` or `profile`, whether it passes or fails |
+| `on-failure` | Only when the command fails |
+| `never` | Never |
+
+- There is no size limit. Press Ctrl-C to stop a large download. This cancels the job and discards its files.
+- A failed download prints a warning and keeps the command's exit code.
+- Only regular files are copied. Links, sockets and empty directories stay behind.
+- Interrupting a test or losing the connection while it runs discards its files. Use a timeout inside the test to keep them.
+- Downloads are never deleted automatically. Remove old directories when you no longer need them.
+- The variable is unset when a test runs locally. Go does not cache results of tests that read it, because each job gets a different directory.
+
 ### Local CPU reservations
 
 When no worker is ready, a local build needs **at least two available logical CPUs** and enough room for its estimated demand. The defaults are starting estimates. They do not change local compiler settings or enforce CPU limits.
@@ -232,7 +255,7 @@ Use a committed, current `Cargo.lock` and `--locked` for reproducible builds. Ch
 
 For `build`, `run`, `check`, `test` and `clippy`, the client accepts `--target-dir PATH` and `--target-dir=PATH`. Either flag overrides `CARGO_TARGET_DIR`. Relative paths start in the directory where you invoked Cargo, even inside a workspace member. Without an override, the destination is the workspace's `target` directory. Changing the destination preserves the worker's incremental cache.
 
-Boiler downloads the top-level executables Cargo reports for binary targets and [matching debug bundles](#debug-a-downloaded-binary-offline) for profiles that use split debug information. It installs each file atomically under `debug` (dev or test), `release` (release or bench) or the custom profile name. `run` downloads and launches the selected binary locally. Libraries, dependency files, examples, test executables, build-script outputs and incremental state stay on the worker. `check`, `test` and `clippy` download no artifacts. Use `BOILER_REMOTE=never` when you need the full target tree.
+Boiler downloads the top-level executables Cargo reports for binary targets and [matching debug bundles](#debug-a-downloaded-binary-offline) for profiles that use split debug information. It installs each file atomically under `debug` (dev or test), `release` (release or bench) or the custom profile name. `run` downloads and launches the selected binary locally. Libraries, dependency files, examples, test executables, build-script outputs and incremental state stay on the worker. `check` and `clippy` download nothing. `test` downloads only [files your tests save](#test-artifacts). Use `BOILER_REMOTE=never` when you need the full target tree.
 
 With `--target-dir` or `CARGO_TARGET_DIR`, `cargo clean` runs locally. Boiler adds `CACHEDIR.TAG` to new target directories. If the target already exists without a tag, Boiler tags only newly created profile directories so later builds can skip them during source sync. Use a dedicated output directory and add it to `.gitignore`, especially if you reuse a pre-existing directory without a cache tag.
 
@@ -310,14 +333,14 @@ Exclusions cannot catch every secret.
 | --- | --- |
 | To the worker | Tracked files with local edits, untracked files allowed by Git ignore rules and supported [workspace Cargo settings](#workspace-cargo-configuration) |
 | Excluded | Git metadata, Blood stores, common credentials, absolute symlinks and links outside the checkout. Go excludes the requested output file. Cargo also excludes `target` directories, the active output directory, tagged cache directories, `.cargo/config` and `.cargo/config.toml`. |
-| Back to your machine | Requested executables and selected Cargo debug files after successful builds |
+| Back to your machine | Requested executables and selected Cargo debug files after successful builds, and [files saved by tests](#test-artifacts) |
 
 A tracked file matching the [exclusion patterns](src/transport.blood) or a symlink with a non-UTF-8 name blocks remote execution.
 Worker commands and rsync share a Tailscale SSH connection. OpenSSH keeps it for 20 seconds after the last channel closes. Each job still checks the destination with Tailscale. The socket name depends on the worker address, Tailscale node ID and node key. A replacement worker or rotated key gets a new connection.
 
 The client uses `setsid` to start the shared SSH connection separately so cancelling one job leaves other channels running. Sharing across jobs requires a private, user-owned `/run/user/<uid>` directory (mode `0700`) and a successful `tailscale whois` lookup. Otherwise the client uses a temporary socket for this job, or separate connections if the temporary path is unsuitable. If the connection drops during reservation, the client cancels the matching job over a fresh connection before retrying once. After submission a lost reply triggers cancellation over a private connection, including for builds that return artifacts. The client never retries a submitted build.
 
-Go and Rust toolchain checks share the reservation channel. The build request travels on stdin with the run command. Commands without downloads release the workspace on that same channel. Builds that return artifacts keep the lease through the last download. Translated Cargo settings still use a separate transfer.
+Go and Rust toolchain checks share the reservation channel. The build request travels on stdin with the run command. Commands without downloads release the workspace on that same channel. Tests use one more channel to look for saved files. Builds that return artifacts keep the lease through the last download. Translated Cargo settings still use a separate transfer.
 
 ### Source synchronization
 

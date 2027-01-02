@@ -1,0 +1,103 @@
+namespace wrapper;
+
+/// When to download files that tests wrote to BOILER_ARTIFACT_DIR.
+@derive(Copy)
+priv enum ArtifactPolicy { Never, OnFailure, Always }
+
+/// Validate the setting for every command, but only tests, benchmarks and
+/// profiles wait for a download. Other commands release the job immediately.
+priv fn artifact_policy(verb: str) -> ArtifactPolicy needs { std.sys.Env } fails { Problem } {
+    let policy: ArtifactPolicy = match std.sys.Env.var("BOILER_ARTIFACTS") {
+        .None | .Some("always") => .Always,
+        .Some("on-failure") => .OnFailure,
+        .Some("never") => .Never,
+        _ => fail Problem { message: "BOILER_ARTIFACTS must be always, on-failure or never" },
+    }
+    if verb != "test" && verb != "bench" && verb != "profile" { return .Never }
+    policy
+}
+
+@derive(Copy)
+priv struct TreeSize { priv files: u64 = 0, priv bytes: u64 = 0 }
+
+priv fn tree_size(dir: str) -> TreeSize needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total = TreeSize {}
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if entry.kind is .Dir {
+            let inner = tree_size(path)?
+            total.files += inner.files
+            total.bytes += inner.bytes
+        } else {
+            total.files += 1
+            total.bytes += std.sys.Fs.lstat(path)?.len
+        }
+    }
+    total
+}
+
+priv fn size_label(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 { return "${bytes / 1024} KiB" }
+    "${bytes / (1024 * 1024)} MiB"
+}
+
+/// Copy regular files only and make them writable by their new owner. The
+/// worker releases a job without files, so a missing source is not an error.
+/// The directory above the "/./" always exists and is not copied.
+priv fn artifact_command(s: Session, stage: str) -> Vec<str> {
+    let jobs = std.path.parent(s.dir) ?? "/"
+    ["rsync", "-e", rsync_shell(s.socket, s.shared), "-rtmR", "--ignore-missing-args", "--chmod=Du+rwx,Fu+rw",
+        "--", "${s.host}:$jobs/./${s.job}/artifacts", "$stage/"]
+}
+
+/// Returns whether the worker still holds the job because it has files.
+priv fn fetch_artifacts(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail Problem { message: "HOME must be an absolute path" } }
+    let base = "$home/.cache/blood-boiler/artifacts"
+    std.sys.Fs.make_dir_all(base)?
+    let stage = "$base/.${s.job}"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    defer std.sys.Fs.remove_tree(stage) ?? ()
+    // Rsync reports skipped links on stdout, which belongs to the test.
+    let result = supervised(s, watch, mut pulse, std.sys.argv_command(artifact_command(s, stage)), .Capture)?
+    if !result.stdout.is_empty() { std.sys.Stdio.eprintln(result.stdout.trim()) }
+    let staged = "$stage/${s.job}/artifacts"
+    let found = std.sys.Fs.exists(staged)?
+    if found {
+        let path = "$base/${s.job}"
+        std.sys.Fs.rename(staged, path)?
+        let size: Option<TreeSize> = try tree_size(path)
+        let detail = if size is .Some(t) { " (${t.files} file${if t.files == 1 { "" } else { "s" }}, ${size_label(t.bytes)})" } else { "" }
+        notice("Artifacts saved to $path$detail")
+    }
+    let code = status(result.status)
+    if code != 0 { fail Problem { message: "rsync failed ($code), some files may be missing" } }
+    found
+}
+
+/// A failed download must not replace the result of the test. Only a signal
+/// stops the command, and the caller then cancels the job.
+priv fn collect_artifacts(mut s: Session, tmp: str, watch: std.sys.SignalWatcher, mut pulse: Pulse, policy: ArtifactPolicy, code: u8)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Problem } {
+    if policy is .OnFailure && code == 0 {
+        // The worker may have kept files from the passing test. Cancel accepts
+        // a job that has already been released.
+        release(s, "cancel")
+        return
+    }
+    let problem = try {
+        if fetch_artifacts(s, watch, mut pulse)? { release(s, "release") }
+        return
+    } catch {
+        Problem { message, code: reason } => {
+            if reason > 128 { fail Problem { message, code: reason } }
+            message.clone()
+        },
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+    }
+    notice("Could not download artifacts · $problem")
+    cancel_job(mut s, tmp)
+}

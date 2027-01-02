@@ -60,6 +60,7 @@ priv fn estimated_cpus(p: Plan) -> u64 needs { std.sys.Env } {
 
 /// Invalid limits must fail before auto mode can choose a local fallback.
 priv fn configure_plan(mut p: Plan) needs { std.sys.Env } fails { Problem } {
+    p.artifacts = artifact_policy(p.verb)?
     match p.details {
         .Blood(b) => {
             let cfg = b.clone()

@@ -35,7 +35,7 @@ The worker uses `/srv/boiler/worker` directly on the NVMe filesystem. The direct
 | `cargo/` and `rustup/` | Shared Cargo home, proxies and Rust toolchains |
 | `go/toolchains/<version>/` | Verified Go SDK shared across jobs |
 | `cache/go-build/` and `cache/go-mod/` | Go build and module caches on NVMe |
-| `jobs/<id>/` | Request, temporary files and requested output, cleaned on release |
+| `jobs/<id>/` | Request, temporary files, requested output and [test artifacts](../wrapper/README.md#test-artifacts), cleaned on release |
 | `tmp/` | Worker service and checkpoint temporary files |
 | `cache/registry` | Cargo registry, linked from `cargo/registry` |
 | `cache/objects` | Shared Blood objects and compiler receipts |

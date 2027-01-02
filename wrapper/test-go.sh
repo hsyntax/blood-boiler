@@ -213,6 +213,14 @@ SH
 chmod +x "$sandbox/trace/"*
 export TRACE="$sandbox/transport.log"
 go test ./...
+# Looking for test artifacts adds one channel. Without any, nothing is saved.
+PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test ./...
+test "$(grep -c ' rsync$' "$TRACE")" -eq 1
+test "$(wc -l < "$TRACE")" -eq 4
+test -z "$(ls -A "$HOME/.cache/blood-boiler/artifacts")"
+test -z "$(ls -A "$sandbox/server/jobs")"
+rm "$TRACE"
+export BOILER_ARTIFACTS=never
 # A fresh reservation must preserve cache hits for tests reading TMPDIR.
 PATH="$sandbox/trace:$PATH" TMPDIR=/tmp go test ./... > "$sandbox/repeat.log"
 test "$(cut -d' ' -f1 "$TRACE" | sort -u | wc -l)" -eq 1
@@ -403,6 +411,81 @@ other=$!
 go test -count=1 ./...
 wait "$other"
 test "$(find "$sandbox/server/workspaces" -name worker_test.go | wc -l)" -eq 2
+
+# Tests can save files whether they pass or fail. The client keeps the test's
+# exit code and output, skips links and releases the job in every case.
+unset BOILER_ARTIFACTS
+cat > artifact_test.go <<'GO'
+package probe
+import ("os"; "path/filepath"; "testing")
+func TestArtifact(t *testing.T) {
+    dir := os.Getenv("BOILER_ARTIFACT_DIR")
+    if err := os.MkdirAll(filepath.Join(dir, "seeds"), 0500|0200); err != nil { t.Fatal(err) }
+    if err := os.WriteFile(filepath.Join(dir, "seeds", "a b.txt"), []byte("seed=42\n"), 0400); err != nil { t.Fatal(err) }
+    if err := os.Symlink("/etc/passwd", filepath.Join(dir, "link")); err != nil { t.Fatal(err) }
+    if _, err := os.Stat("fail"); err == nil { t.Fatal("expected failure") }
+}
+GO
+saved="$HOME/.cache/blood-boiler/artifacts"
+artifact() {
+    rm -rf -- "$saved"
+    code=0
+    go test -count=1 -run TestArtifact . > "$sandbox/artifact.out" 2> "$sandbox/artifact.log" || code=$?
+    test -z "$(ls -A "$sandbox/server/jobs")"
+    test -z "$(find "$sandbox/server/workspaces" -name lease)"
+    if grep -q 'link' "$sandbox/artifact.out"; then exit 1; fi
+}
+downloaded() {
+    set -- "$saved"/*
+    test "$#" -eq 1 && test "$(ls -A "$saved" | wc -l)" -eq 1
+    test "$(cat "$1/seeds/a b.txt")" = 'seed=42'
+    test -w "$1/seeds/a b.txt" && test ! -e "$1/link" && test ! -L "$1/link"
+    grep -Fq "Artifacts saved to $1 (1 file, 8 B)" "$sandbox/artifact.log"
+}
+artifact
+test "$code" -eq 0
+downloaded
+BOILER_ARTIFACTS=on-failure artifact
+test "$code" -eq 0
+test ! -e "$saved"
+touch fail
+BOILER_ARTIFACTS=on-failure artifact
+test "$code" -eq 1
+downloaded
+BOILER_ARTIFACTS=never artifact
+test "$code" -eq 1
+test ! -e "$saved"
+# A broken download must not hide the test result.
+mkdir "$sandbox/broken"
+cat > "$sandbox/broken/rsync" <<'SH'
+#!/bin/sh
+case "$*" in *--ignore-missing-args*) exit 12 ;; esac
+exec "$REAL_RSYNC" "$@"
+SH
+chmod +x "$sandbox/broken/rsync"
+export REAL_RSYNC="$(command -v rsync)"
+PATH="$sandbox/broken:$PATH" artifact
+test "$code" -eq 1
+test -z "$(ls -A "$saved")"
+grep -q 'Could not download artifacts · rsync failed (12)' "$sandbox/artifact.log"
+# Stopping a download stops the command and leaves no partial files.
+sed -i 's/exit 12/touch "$SLOW"; exec sleep 60/' "$sandbox/broken/rsync"
+export SLOW="$sandbox/slow"
+PATH="$sandbox/broken:$PATH" go test -count=1 -run TestArtifact . &
+client=$!
+for _ in $(seq 1 300); do
+    if [ -f "$SLOW" ]; then break; fi
+    kill -0 "$client"
+    sleep 0.1
+done
+kill -TERM "$client"
+code=0
+wait "$client" || code=$?
+test "$code" -eq 143
+test -z "$(ls -A "$saved")"
+test -z "$(ls -A "$sandbox/server/jobs")"
+rm artifact_test.go fail
+export BOILER_ARTIFACTS=never
 
 # Interrupt a running test and check that both the lease and job are reclaimed.
 cat > cancel_test.go <<'GO'
