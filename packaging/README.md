@@ -4,7 +4,7 @@ Run from the repository root.
 
 ## Requirements
 
-- Linux x86-64, Blood 0.0.28 with the sealed standard library, Clang 16+
+- Linux x86-64, Blood 0.0.30 with the sealed standard library, Clang 16+
 - GNU tar, zstd, GNU coreutils, Git, rsync 3.1+
 - libcurl headers and libraries with AWS SigV4 support for the controller, worker, cache helper and clients (`libcurl4-openssl-dev` on Ubuntu 24.04)
 - curl, xz-utils, build-essential, pkg-config and libssl-dev to build the pinned worker copy of libcurl
