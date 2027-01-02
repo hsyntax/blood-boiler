@@ -3,18 +3,18 @@ namespace wrapper;
 test "training separates workspaces, profiles, tools and Cargo cache state and skips overrides" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/home/test")
-        let .Some(p) = cargo_plan(["check"]) else { assert false; return }
+        let .Ok(p) = cargo_plan(["check"]) else { assert false; return }
         let .Cargo(c) = p.details else { assert false; return }
         c.cargo_target = "/repo/target"
         p.details = .Cargo(c.clone())
         let path = history_path("/repo", p)
         assert !path.is_empty() && !path.contains("/repo")
         assert path != history_path("/other", p)
-        let .Some(q) = blood_plan(["check"], "") else { assert false; return }
+        let .Ok(q) = blood_plan(["check"], "") else { assert false; return }
         assert path != history_path("/repo", q)
-        let .Some(default_build) = blood_plan(["build", "app.main", "-o", "app"], "") else { assert false; return }
-        let .Some(dev) = blood_plan(["build", "--dev", "app.main", "-o", "app"], "") else { assert false; return }
-        let .Some(release) = blood_plan(["build", "--release", "app.main", "-o", "app"], "") else { assert false; return }
+        let .Ok(default_build) = blood_plan(["build", "app.main", "-o", "app"], "") else { assert false; return }
+        let .Ok(dev) = blood_plan(["build", "--dev", "app.main", "-o", "app"], "") else { assert false; return }
+        let .Ok(release) = blood_plan(["build", "--release", "app.main", "-o", "app"], "") else { assert false; return }
         let default_path = history_path("/repo", default_build)
         assert default_path == history_path("/repo", release)
         assert default_path != history_path("/repo", dev)

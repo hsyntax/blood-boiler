@@ -17,7 +17,7 @@ priv fn executable(tool: protocol.Toolchain) -> str needs { std.sys.Env, std.sys
     }
 }
 
-priv fn candidate(tool: protocol.Toolchain, args: Vec<str>, artifact: str) -> Option<Plan> needs { std.sys.Env } {
+priv fn candidate(tool: protocol.Toolchain, args: Vec<str>, artifact: str) -> std.Result<Plan, str> needs { std.sys.Env } {
     match tool {
         .Blood => blood_plan(args, artifact),
         .Cargo => cargo_plan(args, std.sys.Env.var("CARGO_TARGET_DIR")),
@@ -25,15 +25,23 @@ priv fn candidate(tool: protocol.Toolchain, args: Vec<str>, artifact: str) -> Op
     }
 }
 
-priv fn custom_settings(tool: protocol.Toolchain, required: bool) -> bool needs { std.sys.Env } fails { Problem } {
+/// Names of the listed variables that are set.
+priv fn set_variables(names: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    names.filter { name => std.sys.Env.var_bytes(name) is .Some }
+}
+
+/// Settings that keep this command local.
+priv fn custom_settings(tool: protocol.Toolchain, required: bool) -> Vec<str> needs { std.sys.Env } fails { Problem } {
     match tool {
         .Blood => local_settings(),
         .Cargo => {
-            if !cargo_settings() { return false }
-            if required { fail Problem { message: "client-specific Cargo settings" } }
-            true
+            let names = cargo_settings()
+            if required && !names.is_empty() {
+                fail Problem { message: "client-specific Cargo settings: ${std.text.join(names, ", ")}" }
+            }
+            names
         },
-        .Go => false, // Checked against the effective Go environment in go_project.
+        .Go => [], // Checked against the effective Go environment in go_project.
     }
 }
 

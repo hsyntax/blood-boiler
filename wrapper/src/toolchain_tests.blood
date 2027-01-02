@@ -6,10 +6,10 @@ test "shim names route independently and unsupported commands stay local" {
         assert shim("/usr/bin/cargo") is .Cargo
         assert shim("/usr/bin/blood") is .Blood
         assert shim("/tmp/boiler-go") is .Blood
-        assert candidate(.Go, ["mod", "tidy"], "").is_none()
-        assert candidate(.Go, ["check"], "").is_none()
-        assert candidate(.Blood, ["vet", "./..."], "").is_none()
-        let .Some(clean) = candidate(.Cargo, ["+stable", "clean"], "") else { assert false; return }
+        assert candidate(.Go, ["mod", "tidy"], "").is_err()
+        assert candidate(.Go, ["check"], "").is_err()
+        assert candidate(.Blood, ["vet", "./..."], "").is_err()
+        let .Ok(clean) = candidate(.Cargo, ["+stable", "clean"], "") else { assert false; return }
         assert clean.preference is .ReadyOnly
         assert clean.details is .Cargo(c) && c.selector == "+stable"
     }
@@ -20,11 +20,11 @@ test "Go scheduling distinguishes race builds and focused tests and ignores fore
         std.sys.Env.Test.set("HOME", "/home/test")
         std.sys.Env.Test.set("BLOOD_JOBS", "invalid")
         std.sys.Env.Test.set("CARGO_BUILD_JOBS", "invalid")
-        let .Some(focused) = go_plan(["test", "./one"]) else { assert false; return }
-        let .Some(race) = go_plan(["test", "-race", "./one"]) else { assert false; return }
-        let .Some(broad_race) = go_plan(["test", "-race", "./cmd/...", "./internal/..."]) else { assert false; return }
-        let .Some(all) = go_plan(["test", "./..."]) else { assert false; return }
-        let .Some(limited) = go_plan(["test", "-p=2", "./..."]) else { assert false; return }
+        let .Ok(focused) = go_plan(["test", "./one"]) else { assert false; return }
+        let .Ok(race) = go_plan(["test", "-race", "./one"]) else { assert false; return }
+        let .Ok(broad_race) = go_plan(["test", "-race", "./cmd/...", "./internal/..."]) else { assert false; return }
+        let .Ok(all) = go_plan(["test", "./..."]) else { assert false; return }
+        let .Ok(limited) = go_plan(["test", "-p=2", "./..."]) else { assert false; return }
         configure_plan(mut all)?
         assert focused.preference is .Local && estimated_cpus(focused) == 2
         assert race.preference is .Local && estimated_cpus(race) == 6
@@ -36,8 +36,8 @@ test "Go scheduling distinguishes race builds and focused tests and ignores fore
         assert history_path("/work", broad_race) != history_path("/work", all)
         assert history_path("/work", all) != history_path("/work", focused)
         for verb in ["build", "vet"] {
-            let .Some(single) = go_plan([verb.clone(), "./one"]) else { assert false; return }
-            let .Some(many) = go_plan([verb.clone(), "./..."]) else { assert false; return }
+            let .Ok(single) = go_plan([verb.clone(), "./one"]) else { assert false; return }
+            let .Ok(many) = go_plan([verb.clone(), "./..."]) else { assert false; return }
             if verb == "build" { assert single.preference is .Adaptive && many.preference is .Adaptive }
             else { assert single.preference is .Local && many.preference is .Local }
             assert history_path("/work", single) != history_path("/work", many)

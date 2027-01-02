@@ -2,10 +2,10 @@ namespace protocol;
 
 test "Go package operands allow tab completion without admitting traversal or file lists" {
     for pkg in ["./", "./pkg/", "./cmd/app/", "./..."] {
-        assert go_args(["test", pkg.clone()]) is .Some(p) && p.args == ["test", pkg.clone()]
+        assert go_args(["test", pkg.clone()]) is .Ok(p) && p.args == ["test", pkg.clone()]
     }
     for pkg in [".//", "./pkg//", "./../", "./path/../other", "./file.go/"] {
-        assert go_args(["test", pkg.clone()]).is_none()
+        assert go_args(["test", pkg.clone()]).is_err()
     }
 }
 

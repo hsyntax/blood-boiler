@@ -1,15 +1,15 @@
 namespace wrapper;
 
 test "Go plans isolate client output and normalize job limits" {
-    let .Some(p) = go_plan(["build", "-p", "2", "-buildvcs=false", "-o=out app", "./cmd/app"]) else { assert false; return }
+    let .Ok(p) = go_plan(["build", "-p", "2", "-buildvcs=false", "-o=out app", "./cmd/app"]) else { assert false; return }
     assert p.output == "out app"
     assert p.args == ["build", "-buildvcs=false", "./cmd/app"]
     assert p.details is .Go(g) && g.jobs == 2
     assert p.demand == 2
-    assert go_plan(["build", "./..."]) is .Some
-    assert go_plan(["vet", "-p=1", "./..."]) is .Some(v) && v.args == ["vet", "./..."]
-    assert go_plan(["test", "./one", "-count", "1"]) is .Some(t) && (t.details is .Go(q) && q.focused)
-    assert go_plan(["test", "-race", "-run=^TestA$", "-count=1", "./..."]) is .Some(r) &&
+    assert go_plan(["build", "./..."]) is .Ok
+    assert go_plan(["vet", "-p=1", "./..."]) is .Ok(v) && v.args == ["vet", "./..."]
+    assert go_plan(["test", "./one", "-count", "1"]) is .Ok(t) && (t.details is .Go(q) && q.focused)
+    assert go_plan(["test", "-race", "-run=^TestA$", "-count=1", "./..."]) is .Ok(r) &&
         (r.details is .Go(d) && d.race && !d.focused)
 }
 
@@ -20,7 +20,7 @@ test "Go keeps side effects, ambiguous paths and unsupported arguments local" {
             ["test", "-p=0"], ["test", "-p", "1", "-p=2"], ["vet", "-vettool=tool"], ["build", "-toolexec=tool"],
             ["build", "-o", "."], ["build", "-o=.."], ["build", "-o", "out/"], ["build", "-o", "out", "./..."], ["build", ".", "-o", "out"]]
     for args in cases {
-        assert go_plan(args) is .None
+        assert go_plan(args) is .Err
     }
 }
 
@@ -93,7 +93,7 @@ test "generated Go plans preserve argv and isolate scheduling and artifact contr
             0 => [], 1 => ["./pkg${t.pick(50)}/"], 2 => ["./..."], _ => ["./a", "./b"],
         }
         for pkg in packages { args.push(pkg.clone()); expected.push(pkg.clone()) }
-        let .Some(plan) = go_plan(args) else { return false }
+        let .Ok(plan) = go_plan(args) else { return false }
         let .Go(g) = plan.details else { return false }
         let r = protocol.Request { toolchain: "go", args: plan.args.clone(), cwd: ".", go_version: "go1.27.5",
             go_jobs: g.jobs, go_cgo: race, go_output: !plan.output.is_empty() }
@@ -119,11 +119,11 @@ test "generated Go requests reject duplicate controls, escaping packages and inc
         r.go_output = true
         r.args = ["build", "-buildvcs=false", "./$name", "./other"]
         !protocol.valid_go_args(r) &&
-            go_plan(["test", "-p", "$jobs", "-p=$jobs", "."]).is_none() &&
-            go_plan(["test", "-p=${8 + t.pick(100)}", "."]).is_none() &&
-            go_plan(["build", "-o=$name", "-o", "second", "."]).is_none() &&
-            go_plan(["build", "-o=$name/..", "."]).is_none() &&
-            go_plan(["build", "-o", "$name/.", "."]).is_none() &&
-            go_plan(["test", "./$name/../other"]).is_none() && go_plan(["test", "./$name.go"]).is_none()
+            go_plan(["test", "-p", "$jobs", "-p=$jobs", "."]).is_err() &&
+            go_plan(["test", "-p=${8 + t.pick(100)}", "."]).is_err() &&
+            go_plan(["build", "-o=$name", "-o", "second", "."]).is_err() &&
+            go_plan(["build", "-o=$name/..", "."]).is_err() &&
+            go_plan(["build", "-o", "$name/.", "."]).is_err() &&
+            go_plan(["test", "./$name/../other"]).is_err() && go_plan(["test", "./$name.go"]).is_err()
     }
 }

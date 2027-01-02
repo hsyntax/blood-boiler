@@ -23,41 +23,60 @@ priv fn package_operand(arg: str) -> bool {
     true
 }
 
+/// Escape names that could otherwise write control sequences to a terminal.
+pub fn printable(name: str) -> str {
+    for c in name.chars() {
+        if c < ' ' || c > '~' { return std.json.encode(name) }
+    }
+    name.clone()
+}
+
+/// Name a refused argument without its value, which may be private.
+pub fn refused(arg: str) -> str {
+    if !arg.starts_with("-") { return "unsupported argument" }
+    "unsupported or invalid flag ${printable(arg.split("=")[0])}"
+}
+
+pub fn local_command(tool: str, verb: str) -> str {
+    if verb.starts_with("-") { return refused(verb) }
+    "$tool ${printable(verb)} always runs locally"
+}
+
 /// Preserve the Go command's argv except for the local artifact destination
 /// and concurrency, which the worker supplies from the validated job request.
-pub fn go_args(args: Vec<str>) -> Option<GoArgs> {
-    if args.is_empty() { return .None }
+pub fn go_args(args: Vec<str>) -> std.Result<GoArgs, str> {
+    if args.is_empty() { return .Err("no Go command") }
     let verb = args[0]
     let testing = verb == "test"
-    if !testing && verb != "build" && verb != "vet" { return .None }
+    if !testing && verb != "build" && verb != "vet" { return .Err(local_command("go", verb)) }
     let result = GoArgs { args: [verb.clone()] }
     let i = 1u64
     while i < args.len() {
         let a = args[i]
         i += 1
         if !a.starts_with("-") {
-            if !package_operand(a) { return .None }
+            if !package_operand(a) { return .Err("Go packages must use relative paths inside the project") }
             result.packages.push(a.clone())
             result.args.push(a.clone())
             continue
         }
-        if !testing && !result.packages.is_empty() { return .None }
+        if !testing && !result.packages.is_empty() { return .Err("Go flags must come before packages") }
         let key = a.split("=")[0]
         if key == "-p" || key == "-o" {
             let value = if key == a {
-                if i == args.len() { return .None }
+                if i == args.len() { return .Err(refused(a)) }
                 i += 1
                 args[i - 1].clone()
             } else { a[key.len() + 1..a.len()].clone() }
-            if value.is_empty() || value.starts_with("-") { return .None }
+            if value.is_empty() || value.starts_with("-") { return .Err(refused(a)) }
             if key == "-p" {
-                if result.jobs != 0 || value.starts_with("0") { return .None }
-                result.jobs = std.num.parse_u64(value) ?? return .None
-                if result.jobs < 1 || result.jobs > 7 { return .None }
+                if result.jobs != 0 || value.starts_with("0") { return .Err(refused(a)) }
+                result.jobs = std.num.parse_u64(value) ?? return .Err(refused(a))
+                if result.jobs < 1 || result.jobs > 7 { return .Err(refused(a)) }
             } else {
-                if verb != "build" || result.output != "" || value.ends_with("/") || value.ends_with("\\") { return .None }
+                if verb != "build" || result.output != "" || value.ends_with("/") || value.ends_with("\\") { return .Err(refused(a)) }
                 // A missing parent may become a directory during artifact download.
-                if value == "." || value == ".." || value.ends_with("/.") || value.ends_with("/..") { return .None }
+                if value == "." || value == ".." || value.ends_with("/.") || value.ends_with("/..") { return .Err(refused(a)) }
                 result.output = value.clone()
             }
             continue
@@ -66,18 +85,18 @@ pub fn go_args(args: Vec<str>) -> Option<GoArgs> {
         if a == "-race" { result.race = true; continue }
         if a == "-buildvcs=false" { result.vcs_off = true; continue }
         if a == "-v" || a == "-trimpath" { continue }
-        if !testing { return .None }
+        if !testing { return .Err(refused(a)) }
         if a == "-short" || a == "-failfast" || a == "-json" || a == "-cover" { continue }
-        if key != "-run" && key != "-skip" && key != "-count" && key != "-timeout" && key != "-shuffle" { return .None }
+        if key != "-run" && key != "-skip" && key != "-count" && key != "-timeout" && key != "-shuffle" { return .Err(refused(a)) }
         if key == a {
-            if i == args.len() || args[i].starts_with("-") { return .None }
+            if i == args.len() || args[i].starts_with("-") { return .Err(refused(a)) }
             result.args.push(args[i].clone())
             i += 1
         }
     }
     result.focused = single_package(result.packages)
-    if result.output != "" && !single_package(result.packages) { return .None }
-    .Some(move result)
+    if result.output != "" && !single_package(result.packages) { return .Err("go build -o needs a single package") }
+    .Ok(move result)
 }
 
 priv fn single_package(packages: Vec<str>) -> bool {
@@ -85,7 +104,7 @@ priv fn single_package(packages: Vec<str>) -> bool {
 }
 
 pub fn valid_go_args(r: Request) -> bool {
-    let .Some(parsed) = go_args(r.args) else { return false }
+    let .Ok(parsed) = go_args(r.args) else { return false }
     parsed.jobs == 0 && parsed.output.is_empty() && (!parsed.race || r.go_cgo) &&
         (!r.go_output || (r.args[0] == "build" && parsed.vcs_off && single_package(parsed.packages)))
 }

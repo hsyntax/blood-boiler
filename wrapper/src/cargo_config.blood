@@ -18,6 +18,8 @@ priv struct CargoConfig {
     priv text: str = "",
     priv env: std.sys.EnvPatch = std.sys.EnvPatch.new(),
     priv split: std.Map<str, str> = std.Map.new(),
+    priv names: Vec<str> = [],
+    priv inherited: Vec<str> = [],
 }
 
 @derive(Copy)
@@ -98,71 +100,98 @@ priv fn target_flags(target: toml.Entry) -> Option<str> {
     .Some("target.${toml.format_toml_string(target.key)}.rustflags = [${std.text.join(args, ", ")}]\n")
 }
 
+priv fn config_problem(key: str, reason: str) -> Problem {
+    Problem { message: ".cargo/config.toml: $key $reason" }
+}
+
+/// Quote TOML keys that could otherwise be ambiguous. Never include values.
+priv fn config_key(key: str) -> str {
+    if toml.is_valid_bare_key(key) { key.clone() } else { toml.format_toml_string(key) }
+}
+
 /// Only literal project defaults travel. Cargo would prefer a client environment
-/// override, so keep the command local instead of copying the override.
-priv fn project_variable(key: str, value: str) -> bool needs { std.sys.Env } {
-    if !toml.is_valid_bare_key(key) || key.starts_with("-") || value.contains("\0") { return false }
+/// override, so keep the command local instead of copying the override. A parent
+/// Cargo process exports these defaults too, so accept an identical value.
+/// Returns whether the client environment already holds it.
+priv fn project_variable(key: str, value: str) -> bool needs { std.sys.Env } fails { Problem } {
+    let shown = "env.${config_key(key)}"
+    if !toml.is_valid_bare_key(key) || key.starts_with("-") { fail config_problem(shown, "has an unsupported name") }
     let name = std.text.ascii_upper_str(key)
     for prefix in ["CARGO_", "RUSTUP_", "RUSTC_", "RUSTDOC_", "BOILER_", "BLOOD_",
             "SCCACHE_", "LD_", "DYLD_", "AWS_", "SSH_", "GIT_", "XDG_"] {
-        if name.starts_with(prefix) { return false }
-    }
-    for sensitive in ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "APIKEY", "ACCESS_KEY"] {
-        if name.contains(sensitive) { return false }
+        if name.starts_with(prefix) { fail config_problem(shown, "is reserved") }
     }
     match name {
         "HOME" | "PATH" | "USER" | "SHELL" | "TMP" | "TEMP" | "TMPDIR" | "PWD" | "CARGO" |
         "RUSTC" | "RUSTDOC" | "RUSTFLAGS" | "RUSTDOCFLAGS" | "RUST_BACKTRACE" | "RUST_TEST_THREADS" |
         "CC" | "CXX" | "AR" | "CFLAGS" | "CXXFLAGS" | "PKG_CONFIG_PATH" | "MAKEFLAGS" | "NUM_JOBS" |
-        "DATABASE_URL" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "SOURCE_DATE_EPOCH" => return false,
+        "DATABASE_URL" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "SOURCE_DATE_EPOCH" => fail config_problem(shown, "is reserved"),
         _ => (),
     }
+    if value.contains("\0") { fail config_problem(shown, "contains a NUL byte") }
     if value.starts_with("/") || value.starts_with("~/") || value.starts_with("../") || value.starts_with("./") {
-        return false
+        fail config_problem(shown, "is a local path")
     }
-    std.sys.Env.var_bytes(key) is .None
+    // Compare bytes so a non-UTF-8 override still counts as a conflict.
+    let .Some(actual) = std.sys.Env.var_bytes(key) else { return false }
+    if actual.view_of() != std.bytes.of_str(value).view_of() {
+        fail config_problem(shown, "conflicts with the environment variable $key")
+    }
+    true
 }
 
 /// Render a fresh document containing only supported settings. The client
 /// environment is used for conflict checks and never serialized.
-priv fn cargo_config(text: str) -> Option<CargoConfig> needs { std.sys.Env } {
-    let doc = toml.parse_with(text, .V1_0) ?? return .None
-    let .Table(sections) = doc else { return .None }
+priv fn cargo_config(text: str) -> CargoConfig needs { std.sys.Env } fails { Problem } {
+    let doc = toml.parse_with(text, .V1_0) ?? fail Problem { message: "cannot parse .cargo/config.toml" }
+    let .Table(sections) = doc else { fail Problem { message: "cannot parse .cargo/config.toml" } }
     let config = CargoConfig {}
     for section in sections {
-        let .Table(entries) = section.value else { return .None }
+        let area = config_key(section.key)
+        let .Table(entries) = section.value else { fail config_problem(area, "is unsupported") }
         if section.key == "env" {
             for entry in entries {
-                let .Str(value) = entry.value else { return .None }
-                if !project_variable(entry.key, value) { return .None }
-                config.env = config.env.set(entry.key, value) ?? return .None
+                let shown = "env.${config_key(entry.key)}"
+                let .Str(value) = entry.value else { fail config_problem(shown, "must be a literal string") }
+                if project_variable(entry.key, value)? { config.inherited.push(entry.key.clone()) }
+                config.env = config.env.set(entry.key, value) ?? fail config_problem(shown, "is unsupported")
+                config.names.push(entry.key.clone())
                 config.text.push("env.${entry.key} = ${toml.format_toml_string(value)}\n")
+            }
+        } else if section.key == "alias" {
+            // The local Cargo expands aliases such as xtask, so leave them out.
+            // They cannot replace built-in commands, but can replace clippy.
+            for alias in entries {
+                if alias.key == "clippy" { fail config_problem("alias.clippy", "replaces a remote command") }
             }
         } else if section.key == "target" {
             for target in entries {
-                config.text.push(target_flags(target) ?? return .None)
+                config.text.push(target_flags(target) ??
+                    fail config_problem("target.${config_key(target.key)}", "has unsupported settings, only rustflags with a portable target-cpu can run remotely"))
             }
         } else if section.key == "profile" {
             for profile in entries {
                 let name = profile.key
-                if name != "dev" && name != "test" && name != "release" && name != "bench" { return .None }
-                let .Table(settings) = profile.value else { return .None }
+                let shown = "profile.${config_key(name)}"
+                if name != "dev" && name != "test" && name != "release" && name != "bench" { fail config_problem(shown, "is unsupported") }
+                let .Table(settings) = profile.value else { fail config_problem(shown, "is unsupported") }
                 for entry in settings {
+                    let setting = "$shown.${config_key(entry.key)}"
                     let key = std.text.ascii_upper_str("CARGO_PROFILE_${name}_${entry.key}".replace("-", "_"))
-                    if std.sys.Env.var_bytes(key) is .Some { return .None }
+                    if std.sys.Env.var_bytes(key) is .Some { fail config_problem(setting, "conflicts with the environment variable $key") }
                     if entry.key == "split-debuginfo" {
-                        let .Str(mode) = entry.value else { return .None }
-                        if mode != "off" && mode != "packed" && mode != "unpacked" { return .None }
+                        let .Str(mode) = entry.value else { fail config_problem(setting, "has an unsupported value") }
+                        if mode != "off" && mode != "packed" && mode != "unpacked" { fail config_problem(setting, "has an unsupported value") }
                         config.split.insert(name.clone(), mode.clone())
                         continue
                     }
-                    let .Some(value) = profile_setting(entry) else { return .None }
+                    let .Some(value) = profile_setting(entry) else { fail config_problem(setting, "is unsupported or has an unsupported value") }
                     config.text.push("profile.$name.${entry.key} = $value\n")
                 }
             }
-        } else { return .None }
+        } else { fail config_problem(area, "is unsupported") }
     }
-    .Some(config)
+    config
 }
 
 priv fn workspace_config(root: str) -> CargoConfig
@@ -179,5 +208,5 @@ priv fn workspace_config(root: str) -> CargoConfig
         fail Problem { message: "untracked .cargo/config.toml requires local execution" }
     }
     let text = std.sys.Fs.read_text(path) ?? fail Problem { message: "cannot read workspace Cargo configuration" }
-    cargo_config(text) ?? fail Problem { message: "unsupported workspace .cargo/config.toml requires local execution" }
+    cargo_config(text)?
 }

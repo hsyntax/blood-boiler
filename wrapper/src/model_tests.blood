@@ -80,7 +80,7 @@ test "cargo run keeps arbitrary program arguments on the client" {
         let tail = t.vec<str>(6) { mut t => t.utf8(32) }
         let args: Vec<str> = ["run", "--bin", "app", "--"]
         for a in tail { args.push(a.clone()) }
-        let .Some(p) = cargo_plan(args) else { return false }
+        let .Ok(p) = cargo_plan(args) else { return false }
         p.args == ["build", "--bin", "app"] && p.program == .Some(tail)
     }
 }
@@ -90,8 +90,8 @@ test "path redirects and unsupported settings stay out of remote requests" {
         let name = t.ascii(32)
         let value = t.ascii(16)
         let jobs = t.pick(16)
-        cargo_plan(["build", "--manifest-path=$name/../Cargo.toml"]) is .None &&
-            cargo_plan(["clean", "--profile=$name/other"]) is .None &&
+        cargo_plan(["build", "--manifest-path=$name/../Cargo.toml"]) is .Err &&
+            cargo_plan(["clean", "--profile=$name/other"]) is .Err &&
             !valid_setting("CARGO_TARGET_DIR=$value") && !valid_setting("RUSTFLAGS=$value") &&
             valid_setting("CARGO_BUILD_JOBS=$jobs") == (jobs >= 1 && jobs <= 7)
     }

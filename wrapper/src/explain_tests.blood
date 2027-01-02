@@ -1,0 +1,52 @@
+namespace wrapper;
+
+test "refusal reasons name the command or flag without its value" {
+    let cases: Vec<(Vec<str>, str)> = [(["xtask", "integration"], "cargo xtask always runs locally"),
+            (["build", "--config=env.X='private'"], "unsupported or invalid flag --config"),
+            (["build", "--config", "private"], "unsupported or invalid flag --config"),
+            (["+nightly", "test", "-Zprivate=1"], "unsupported or invalid flag -Zprivate"),
+            (["--version"], "unsupported or invalid flag --version"), (["build", "private"], "unsupported argument")]
+    for (args, reason) in cases {
+        assert cargo_plan(args) is .Err(found) && found == reason
+    }
+    assert go_plan(["test", "-exec=private", "."]) is .Err(a) && a == "unsupported or invalid flag -exec"
+    assert go_plan(["mod", "tidy"]) is .Err(b) && b == "go mod always runs locally"
+    assert blood_plan(["build", "app.main"], "") is .Err(c) && c == "blood build without -o"
+}
+
+test "explanations accept only 0 and 1" {
+    provide { std.sys.Env.Test } {
+        assert !explain_enabled()?
+        std.sys.Env.Test.set("BOILER_EXPLAIN", "0")
+        assert !explain_enabled()?
+        std.sys.Env.Test.set("BOILER_EXPLAIN", "1")
+        assert explain_enabled()?
+        std.sys.Env.Test.set("BOILER_EXPLAIN", "yes")
+        assert (try explain_enabled()).is_err()
+    }
+}
+
+test "every environment variable is explained once by name and never by value" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for name in ["RUST_BACKTRACE", "CARGO_BUILD_JOBS", "MODE", "BOILER_EXPLAIN", "AWS_PROFILE", "RUST_LOG", "BAD\u{1b}NAME"] {
+            std.sys.Env.Test.set(name, if name == "RUST_BACKTRACE" || name == "CARGO_BUILD_JOBS" { "1" } else { "private" })
+        }
+        let invalid: Vec<u8> = [255]
+        std.sys.Env.Test.set_bytes("BINARY", invalid.view_of())?
+        let config = cargo_config("env.MODE = 'private'\nenv.OTHER = 'private'")?
+        let .Ok(p) = cargo_plan(["test", "-j", "2"]) else { assert false; return }
+        let .Cargo(c) = p.details else { assert false; return }
+        let cfg = c.clone()
+        cfg.config = config
+        p.details = .Cargo(move cfg)
+        let request = protocol.Request { args: ["test"], cwd: ".", cargo_env: cargo_environment(.Some("2"))? }
+        explain_remote("cargo test", p, request, "/repo", "BOILER_REMOTE=always")
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert !text.contains("private") && !text.contains("\u{1b}")
+        assert text.contains("cargo test · sending to a worker · BOILER_REMOTE=always · workspace /repo\n")
+        assert text.contains("set by .cargo/config.toml: MODE (environment has the same value), OTHER\n")
+        assert text.contains("forwarded from the environment: RUST_BACKTRACE\n")
+        assert text.contains("used only on this machine: BOILER_EXPLAIN\n")
+        for name in ["AWS_PROFILE", "BINARY", "CARGO_BUILD_JOBS", "RUST_LOG"] { assert text.split(name).len() == 2 }
+    }
+}

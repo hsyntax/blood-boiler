@@ -29,28 +29,28 @@ test "source sync reports rounded elapsed times" {
 }
 
 test "only a compiler build entry selects a local bootstrap compiler" {
-    assert blood_plan(["build", "--dev", "blood.drive.main", "-o", "/tmp/test"], "x") is .Some(p) && (p.details is .Blood(b) && b.compiler_build)
-    assert blood_plan(["build", "blood.drive.main", "-o", "blood"], "x") is .Some(q) && (q.details is .Blood(b) && b.compiler_build)
-    assert blood_plan(["build", "app.main", "-o", "blood.drive.main"], "x") is .Some(r) && !(r.details is .Blood(b) && b.compiler_build)
-    assert blood_plan(["test", "-k", "blood.drive.main"], "") is .Some(t) && !(t.details is .Blood(b) && b.compiler_build)
-    assert blood_plan(["build", "--std-store", "std-store"], "x") is .None
+    assert blood_plan(["build", "--dev", "blood.drive.main", "-o", "/tmp/test"], "x") is .Ok(p) && (p.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["build", "blood.drive.main", "-o", "blood"], "x") is .Ok(q) && (q.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["build", "app.main", "-o", "blood.drive.main"], "x") is .Ok(r) && !(r.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["test", "-k", "blood.drive.main"], "") is .Ok(t) && !(t.details is .Blood(b) && b.compiler_build)
+    assert blood_plan(["build", "--std-store", "std-store"], "x") is .Err
 }
 
 test "preserve compiler arguments but isolate the output" {
-    let .Some(p) = blood_plan(["--json", "build", "--dev", "a.main", "-o", "/tmp/x y"], "/artifact") else { assert false; return }
+    let .Ok(p) = blood_plan(["--json", "build", "--dev", "a.main", "-o", "/tmp/x y"], "/artifact") else { assert false; return }
     assert p.output == "/tmp/x y"
     assert p.args == ["--json", "build", "--dev", "a.main", "-o", "/artifact"]
-    assert blood_plan(["test", "-k", "name; with spaces"], "") is .Some
-    assert blood_plan(["build", "-o=out"], "/artifact") is .Some
-    assert blood_plan(["lint", "--fix"], "") is .None
-    assert blood_plan(["test", "--update"], "") is .None
-    assert blood_plan(["check", "../outside"], "") is .None
-    assert blood_plan(["bench", "--save=x"], "") is .None
-    assert blood_plan(["build", "a.main"], "") is .None
-    assert blood_plan(["--db", "store", "check"], "") is .None
-    assert blood_plan(["--frozen", "check"], "") is .None
-    assert blood_plan(["--read-only-store", "check"], "") is .None
-    assert blood_plan(["--version"], "") is .None
+    assert blood_plan(["test", "-k", "name; with spaces"], "") is .Ok
+    assert blood_plan(["build", "-o=out"], "/artifact") is .Ok
+    assert blood_plan(["lint", "--fix"], "") is .Err
+    assert blood_plan(["test", "--update"], "") is .Err
+    assert blood_plan(["check", "../outside"], "") is .Err
+    assert blood_plan(["bench", "--save=x"], "") is .Err
+    assert blood_plan(["build", "a.main"], "") is .Err
+    assert blood_plan(["--db", "store", "check"], "") is .Err
+    assert blood_plan(["--frozen", "check"], "") is .Err
+    assert blood_plan(["--read-only-store", "check"], "") is .Err
+    assert blood_plan(["--version"], "") is .Err
 }
 
 test "transport only accepts shell safe paths and hostnames" {
@@ -198,14 +198,14 @@ test "source fingerprints follow the Git allowlist, modes, links and timestamp p
 }
 
 test "named runs build dev by default and never send user arguments" {
-    let .Some(p) = run_plan(["run", "probe.main", "--", "A B", "-o", "local"], "/remote/result") else { assert false; return }
+    let .Ok(p) = run_plan(["run", "probe.main", "--", "A B", "-o", "local"], "/remote/result") else { assert false; return }
     assert p.args == ["build", "--dev", "probe.main", "-o", "/remote/result"]
     assert p.program is .Some(tail) && tail == ["A B", "-o", "local"]
-    assert run_plan(["run", "--release", "probe.main"], "x") is .Some(rel) && rel.args[1] == "--release"
-    assert run_plan(["run", "script.blood"], "x") is .None
-    assert run_plan(["run", "--target", "arm64", "probe.main"], "x") is .None
-    assert run_plan(["run", "probe.main", "script.blood"], "x") is .None
-    assert run_plan(["run"], "x") is .None
+    assert run_plan(["run", "--release", "probe.main"], "x") is .Ok(rel) && rel.args[1] == "--release"
+    assert run_plan(["run", "script.blood"], "x") is .Err
+    assert run_plan(["run", "--target", "arm64", "probe.main"], "x") is .Err
+    assert run_plan(["run", "probe.main", "script.blood"], "x") is .Err
+    assert run_plan(["run"], "x") is .Err
 }
 
 test "require the worker compiler identity before any upload" {
