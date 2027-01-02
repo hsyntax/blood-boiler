@@ -28,13 +28,16 @@ priv fn real_go() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fail Problem { message: "set GO_REAL to the absolute Go executable path" }
 }
 
-priv fn go_plan(args: Vec<str>) -> Option<Plan> {
-    let .Some(parsed) = protocol.go_args(args) else { return .None }
+priv fn go_plan(args: Vec<str>) -> std.Result<Plan, str> {
+    let parsed = match protocol.go_args(args) {
+        .Ok(parsed) => parsed.clone(),
+        .Err(reason) => return .Err(reason.clone()),
+    }
     let go = GoPlan { jobs: parsed.jobs, race: parsed.race, focused: parsed.focused }
     let focused_test = go.focused && args[0] == "test"
     let reuse_first = args[0] == "build" || (go.race && !go.focused)
     let demand = if go.jobs != 0 { go.jobs } else if go.race { 6u64 } else if focused_test { 2u64 } else { 4u64 }
-    .Some(Plan { args: parsed.args.clone(), output: parsed.output.clone(), verb: args[0].clone(),
+    .Ok(Plan { args: parsed.args.clone(), output: parsed.output.clone(), verb: args[0].clone(),
         demand, preference: if reuse_first { .Adaptive } else { .Local },
         details: .Go(move go) })
 }
@@ -54,10 +57,10 @@ priv fn go_env(raw: str) -> Map<str, str> fails { Problem } {
         env.lookup("GOAMD64") != .Some("v1") || (env.lookup("GOFIPS140") ?? "off") != "off" {
         fail Problem { message: "requires a release Go toolchain targeting linux/amd64 v1" }
     }
-    if env.lookup("GOSUMDB") != .Some("sum.golang.org") || (env.lookup("GOAUTH") ?? "netrc") != "netrc" ||
-        env.lookup("GOPROXY") != .Some("https://proxy.golang.org,direct") {
-        fail Problem { message: "client-specific Go module settings" }
+    for (name, default) in [("GOSUMDB", "sum.golang.org"), ("GOPROXY", "https://proxy.golang.org,direct")] {
+        if env.lookup(name) != .Some(default.clone()) { fail Problem { message: "client-specific Go setting $name" } }
     }
+    if (env.lookup("GOAUTH") ?? "netrc") != "netrc" { fail Problem { message: "client-specific Go setting GOAUTH" } }
     env
 }
 
@@ -200,7 +203,7 @@ priv fn go_project(cwd: str, mut p: Plan) -> str
         // Even ./... can match exactly one main package and write an implicit binary.
         // Git metadata is excluded from the upload, so require explicit opt-out
         // of VCS stamping for any returned executable.
-        let .Some(parsed) = protocol.go_args(p.args) else { fail Problem { message: "invalid Go build" } }
+        let .Ok(parsed) = protocol.go_args(p.args) else { fail Problem { message: "invalid Go build" } }
         let query: Vec<str> = ["list", "-find", "-f", "{{.Name}}"]
         if g.race { query.push("-race") }
         for pkg in parsed.packages { query.push(pkg.clone()) }

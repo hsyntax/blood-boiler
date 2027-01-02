@@ -8,7 +8,7 @@ export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"
 export CARGO_REAL="${CARGO_REAL:-$HOME/.cargo/bin/cargo}"
 export BLOOD_WORKER="$sandbox/worker" BLOOD_BOILER_ROOT="$sandbox/server"
 export BOILER_REMOTE=always BLOOD_BOILER_HOST=loopback
-unset BOILER_DEBUG_SYMBOLS
+unset BOILER_DEBUG_SYMBOLS BOILER_EXPLAIN
 mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin" "$sandbox/client/app/src/bin"
 (cd worker && "$BLOOD_REAL" build --dev worker.main -o "$BLOOD_WORKER")
 (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/cargo")
@@ -108,21 +108,24 @@ echo .cargo/config.toml > .gitignore
 if cargo check --locked; then exit 1; fi
 rm .gitignore
 git add .cargo/config.toml
-if PROBE_MODE=override cargo check --locked; then exit 1; fi
+if PROBE_MODE=override cargo check --locked 2>"$sandbox/refusal"; then exit 1; fi
+grep -q '.cargo/config.toml: env.PROBE_MODE conflicts with the environment variable PROBE_MODE' "$sandbox/refusal"
+if grep -Eq 'override|enabled' "$sandbox/refusal"; then exit 1; fi
 mv .cargo/config.toml "$sandbox/original"
 ln -s "$sandbox/original" .cargo/config.toml
 if cargo check --locked; then exit 1; fi
 rm .cargo/config.toml
-printf '[env]\nPROBE_TOKEN = "private-value"\n' > .cargo/config.toml
+printf '[env]\nRUSTC_WRAPPER = "private-value"\n' > .cargo/config.toml
 if cargo check --locked 2>"$sandbox/refusal"; then exit 1; fi
-grep -q 'unsupported workspace' "$sandbox/refusal"
+grep -q 'env.RUSTC_WRAPPER is reserved' "$sandbox/refusal"
 if grep -q 'private-value' "$sandbox/refusal"; then exit 1; fi
 if BOILER_REMOTE=auto cargo clean; then exit 1; fi
 test -f target/private
 mv "$sandbox/original" .cargo/config.toml
 mkdir -p app/.cargo
 touch app/.cargo/config.toml
-if (cd app && cargo check --locked); then exit 1; fi
+if (cd app && cargo check --locked 2>"$sandbox/refusal"); then exit 1; fi
+grep -q 'app/.cargo/config.toml requires local execution' "$sandbox/refusal"
 rm app/.cargo/config.toml
 echo Cargo.lock > .gitignore
 if cargo check --locked; then exit 1; fi
@@ -167,6 +170,37 @@ test ! -e "$1/src/target"
 test -d "$1/target/debug"
 CARGO_BUILD_JOBS=2 RUST_BACKTRACE=1 cargo test -p probe -- on_worker --nocapture
 cargo test -p probe -- workspace_config
+# An xtask alias runs locally and inherits the workspace defaults. Its nested
+# test must still run remotely, while a different value stays a conflict.
+cp .cargo/config.toml "$sandbox/original"
+printf '[alias]\nxtask = "run -q -p probe --bin nested --"\n' >> .cargo/config.toml
+cat > app/src/bin/nested.rs <<'EOF'
+fn main() {
+    let status = std::process::Command::new("cargo")
+        .args(["test", "-p", "probe", "--bin", "probe", "--", "on_worker", "workspace_config"])
+        .status();
+    std::process::exit(status.unwrap().code().unwrap());
+}
+EOF
+BOILER_EXPLAIN=1 PROBE_NOTE=private-value cargo xtask 2>"$sandbox/explain" || { cat "$sandbox/explain"; exit 1; }
+for line in 'Explain · cargo xtask · BOILER_REMOTE=always' \
+    'Local execution · cargo xtask always runs locally' 'Explain · cargo test · sending to a worker' \
+    'PROBE_FLAGS (environment has the same value), PROBE_MODE (environment has the same value)' \
+    'not on the forwarding list: .*PROBE_NOTE'; do
+    grep -q "$line" "$sandbox/explain" || { cat "$sandbox/explain"; exit 1; }
+done
+if grep -q 'private-value' "$sandbox/explain"; then exit 1; fi
+if PROBE_MODE=override cargo xtask 2>"$sandbox/refusal"; then exit 1; fi
+grep -q 'conflicts with the environment variable PROBE_MODE' "$sandbox/refusal"
+# Cargo lets these override project settings, so the worker must not ignore them.
+for name in CARGO_ENV_PROBE_MODE CARGO_PROFILE_TEST_DEBUG CARGO_ALIAS_CLIPPY; do
+    if env "$name=private-value" cargo test -p probe 2>"$sandbox/refusal"; then exit 1; fi
+    grep -q "client-specific Cargo settings: $name" "$sandbox/refusal"
+    if grep -q 'private-value' "$sandbox/refusal"; then exit 1; fi
+done
+rm app/src/bin/nested.rs
+mv "$sandbox/original" .cargo/config.toml
+if BOILER_EXPLAIN=yes cargo --version; then exit 1; fi
 test "$(cargo run -p probe --bin probe -- config)" = 'Some("enabled") Some("enabled")'
 mv .cargo/config.toml "$sandbox/original"
 test "$(cargo run -p probe --bin probe -- config)" = 'None None'
@@ -321,9 +355,9 @@ EOF
 git add .
 sed -i 's/x86-64-v3/native/' .cargo/config.toml
 if cargo check --locked 2>"$sandbox/error"; then exit 1; fi
-grep -q 'unsupported workspace' "$sandbox/error"
+grep -q 'config.toml: target.*has unsupported settings' "$sandbox/error"
 BOILER_REMOTE=auto cargo check --locked --target-dir "$sandbox/fallback-target" 2>"$sandbox/fallback"
-grep -q 'Local execution.*unsupported workspace' "$sandbox/fallback"
+grep -q 'Local execution.*config.toml: target.*has unsupported settings' "$sandbox/fallback"
 sed -i 's/native/x86-64-v3/' .cargo/config.toml
 cargo check --locked -p symbols --features require-v3
 out="$sandbox/custom target"

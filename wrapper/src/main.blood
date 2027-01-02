@@ -118,7 +118,8 @@ priv fn may_fallback(mode: str, ready_only: bool, submitted: bool, code: u8) -> 
 }
 
 priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
-    let .Some(value) = std.sys.Env.var(name) else { return 7 }
+    if std.sys.Env.var_bytes(name) is .None { return 7 }
+    let value = std.sys.Env.var(name) ?? "" // Not UTF-8, so refused below.
     if value.len() != 1 || value.byte(0) < '1' || value.byte(0) > '7' {
         fail Problem { message: "$name must be an integer from 1 to 7" }
     }
@@ -133,17 +134,21 @@ priv fn run(tool: protocol.Toolchain, args: Vec<str>) -> u8
     if mode != "always" && mode != "never" && mode != "auto" {
         fail Problem { message: "remote mode must be auto, always or never" }
     }
+    let explain = explain_enabled()?
+    if explain { notice("Explain · ${command_label(tool, args)} · BOILER_REMOTE=$mode") }
     if mode == "never" { return local(tool, args, "remote mode disabled")? }
 
     let base = std.sys.Env.var("BLOOD_BOILER_ROOT") ?? "/srv/boiler/worker"
     let nonce = std.sys.Random.bytes(16) ?? fail Problem { message: "cannot allocate job ID" }
     let job = std.enc.hex_str(nonce.view_of())
-    let .Some(p) = candidate(tool, args, "$base/jobs/$job/out/artifact") else {
-        return local(tool, args, "local command or flags")?
+    let p = match candidate(tool, args, "$base/jobs/$job/out/artifact") {
+        .Ok(plan) => plan.clone(),
+        .Err(reason) => return local(tool, args, reason)?,
     }
     let ready_only = p.preference is .ReadyOnly
-    if custom_settings(tool, mode == "always" || ready_only)? {
-        return local(tool, args, "client-specific build settings")?
+    let custom = custom_settings(tool, mode == "always" || ready_only)?
+    if !custom.is_empty() {
+        return local(tool, args, "client-specific build settings: ${std.text.join(custom, ", ")}")?
     }
     let .Some(destination) = target()? else {
         if mode == "auto" { return local(tool, args, "no remote controller configured")? }
@@ -206,6 +211,16 @@ priv fn run(tool: protocol.Toolchain, args: Vec<str>) -> u8
             if try_local(tool, args, job, demand, sampled, reason, .Some(memory_high()), history)? is .Some(code) { return code }
             notice("Local CPU or memory pressure · requesting a worker")
         }
+    }
+    if explain {
+        let reason = if mode == "always" { "BOILER_REMOTE=always" } else {
+            match destination {
+                .Host(_) => "BLOOD_BOILER_HOST is set",
+                .Ready(_) => "a worker is already running",
+                .Lambda(_) => "local CPU or memory is busy",
+            }
+        }
+        explain_remote(command_label(tool, args), p, remote.request, root, reason)
     }
     let s = connect(root, path, Remote { tool, base, job: job.clone(), target: destination }, remote.sync) catch {
         Problem { message, .. } => {
