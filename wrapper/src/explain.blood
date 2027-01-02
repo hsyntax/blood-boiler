@@ -10,10 +10,22 @@ priv fn explain_enabled() -> bool needs { std.sys.Env } fails { Problem } {
     }
 }
 
+/// Cargo and Blood accept a value attached to a short flag, as in -Cpath.
+/// Drop it because it may be private. Go flags use one dash for whole words.
+priv fn flag_name(arg: str) -> str {
+    if !arg.starts_with("-") || arg.starts_with("--") { return arg.clone() }
+    arg[0u64..arg.floor_char_boundary(2)].clone()
+}
+
+priv fn refused(arg: str) -> str { protocol.refused(flag_name(arg)) }
+
 /// Identify nested invocations without echoing arguments.
-priv fn command_label(tool: protocol.Toolchain, args: Vec<str>) -> str {
+priv fn command_label(tool: protocol.Toolchain, args: Vec<str>) -> str needs { std.sys.Env } {
+    if candidate(tool, args, "") is .Ok(p) { return "${protocol.name(tool)} ${p.verb}" }
     for arg in args {
-        if !arg.starts_with("+") { return "${protocol.name(tool)} ${protocol.printable(arg.split("=")[0])}" }
+        if arg.starts_with("+") { continue }
+        let word = if tool is .Go { arg.clone() } else { flag_name(arg) }
+        return "${protocol.name(tool)} ${protocol.printable(word.split("=")[0])}"
     }
     protocol.name(tool)
 }
@@ -24,7 +36,8 @@ priv fn forwarded_variables(p: Plan, request: protocol.Request) -> Vec<str> need
     match p.details {
         .Blood(_) => {
             names.push("BLOOD_JOBS")
-            names.push("BLOOD_OFFLINE")
+            // The request carries a flag, so a value such as 0 is not sent.
+            if request.offline { names.push("BLOOD_OFFLINE") }
         },
         .Cargo(c) => for setting in request.cargo_env {
             let name = setting.split("=")[0]
@@ -47,9 +60,12 @@ priv fn client_variable(name: str) -> bool {
 priv fn explain_remote(label: str, p: Plan, request: protocol.Request, root: str, reason: str)
     needs { std.sys.Env, std.sys.Stdio } {
     notice("Explain · $label · sending to a worker · $reason · workspace $root")
+    // Clean validates the config file but does not send it.
+    let defaults: Vec<str> = []
     let config: Vec<str> = []
     if p.details is .Cargo(c) && p.args[0] != "clean" {
-        for name in c.config.names {
+        defaults = c.config.names.clone()
+        for name in defaults {
             config.push(if c.config.inherited.contains(name) { "$name (environment has the same value)" } else { name.clone() })
         }
     }
@@ -59,8 +75,7 @@ priv fn explain_remote(label: str, p: Plan, request: protocol.Request, root: str
     let excluded: Vec<str> = []
     for entry in std.sys.Env.snapshot().entries_bytes() {
         let name = entry.key.to_str() ?? "(non-UTF-8 name)"
-        if sent.contains(name) { continue }
-        if p.details is .Cargo(c) && c.config.names.contains(name) { continue }
+        if sent.contains(name) || defaults.contains(name) { continue }
         let shown = protocol.printable(name)
         if client_variable(name) { client.push(shown) } else { excluded.push(shown) }
     }

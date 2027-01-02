@@ -292,9 +292,10 @@ incremental = false
 
 - `[env]` accepts literal strings. The same defaults apply to the local program launched by `cargo run`. An environment variable with the same name must hold the identical value, as it does when `cargo run` or an `xtask` alias starts another Cargo command. A different value, a table such as `{ value = "bin", relative = true }`, or a value starting with `/`, `~/`, `./` or `../` requires local execution.
 - The exact selector above and `[target.x86_64-unknown-linux-gnu]` accept a `rustflags` array of `-C target-cpu` options. Use separate arguments as shown or a single `"-Ctarget-cpu=x86-64-v3"` argument. Supported CPUs are `x86-64`, `x86-64-v2`, `x86-64-v3` and `x86-64-v4`. Choose a baseline supported wherever the code runs. Cargo matches the selectors and combines the flags in order. `native` and other compiler options require local execution.
-- The `dev`, `test`, `release` and `bench` profiles accept `debug`, boolean `incremental` and `split-debuginfo` (`"off"`, `"packed"` or `"unpacked"`). A matching `CARGO_PROFILE_…` environment override requires local execution.
+- The `dev`, `test`, `release` and `bench` profiles accept `debug`, boolean `incremental` and `split-debuginfo` (`"off"`, `"packed"` or `"unpacked"`).
 - Boiler reserves worker, toolchain and cache controls such as `HOME`, `PATH`, `CARGO_*`, `RUSTC_WRAPPER`, `BOILER_*` and `SCCACHE_*`. Registry, runner and linker configuration stays local.
 - The local Cargo expands `[alias]` entries, so Boiler accepts and ignores them. An alias named `clippy` requires local execution.
+- Cargo lets `CARGO_ENV_*`, `CARGO_PROFILE_*` and `CARGO_ALIAS_CLIPPY` environment variables override project settings. Any of them requires local execution, even without a matching entry in the file.
 
 Any unsupported setting keeps the whole command local in `auto` and fails in `always`. The same applies to untracked or symlinked configs, `.cargo/config` and nested configs on the path to the workspace root. Remote clean validates the file, sends no config and never falls back to local deletion.
 

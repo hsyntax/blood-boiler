@@ -177,8 +177,6 @@ priv fn cargo_config(text: str) -> CargoConfig needs { std.sys.Env } fails { Pro
                 let .Table(settings) = profile.value else { fail config_problem(shown, "is unsupported") }
                 for entry in settings {
                     let setting = "$shown.${config_key(entry.key)}"
-                    let key = std.text.ascii_upper_str("CARGO_PROFILE_${name}_${entry.key}".replace("-", "_"))
-                    if std.sys.Env.var_bytes(key) is .Some { fail config_problem(setting, "conflicts with the environment variable $key") }
                     if entry.key == "split-debuginfo" {
                         let .Str(mode) = entry.value else { fail config_problem(setting, "has an unsupported value") }
                         if mode != "off" && mode != "packed" && mode != "unpacked" { fail config_problem(setting, "has an unsupported value") }

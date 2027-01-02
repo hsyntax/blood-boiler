@@ -8,7 +8,7 @@ export BLOOD_REAL="${BLOOD_REAL:-$HOME/.blood/bin/blood}"
 export CARGO_REAL="${CARGO_REAL:-$HOME/.cargo/bin/cargo}"
 export BLOOD_WORKER="$sandbox/worker" BLOOD_BOILER_ROOT="$sandbox/server"
 export BOILER_REMOTE=always BLOOD_BOILER_HOST=loopback
-unset BOILER_DEBUG_SYMBOLS
+unset BOILER_DEBUG_SYMBOLS BOILER_EXPLAIN
 mkdir -p "$sandbox/bin" "$sandbox/server/cargo/bin" "$sandbox/client/app/src/bin"
 (cd worker && "$BLOOD_REAL" build --dev worker.main -o "$BLOOD_WORKER")
 (cd wrapper && "$BLOOD_REAL" build --dev wrapper.main -o "$sandbox/bin/cargo")
@@ -192,6 +192,12 @@ done
 if grep -q 'private-value' "$sandbox/explain"; then exit 1; fi
 if PROBE_MODE=override cargo xtask 2>"$sandbox/refusal"; then exit 1; fi
 grep -q 'conflicts with the environment variable PROBE_MODE' "$sandbox/refusal"
+# Cargo lets these override project settings, so the worker must not ignore them.
+for name in CARGO_ENV_PROBE_MODE CARGO_PROFILE_TEST_DEBUG CARGO_ALIAS_CLIPPY; do
+    if env "$name=private-value" cargo test -p probe 2>"$sandbox/refusal"; then exit 1; fi
+    grep -q "client-specific Cargo settings: $name" "$sandbox/refusal"
+    if grep -q 'private-value' "$sandbox/refusal"; then exit 1; fi
+done
 rm app/src/bin/nested.rs
 mv "$sandbox/original" .cargo/config.toml
 if BOILER_EXPLAIN=yes cargo --version; then exit 1; fi

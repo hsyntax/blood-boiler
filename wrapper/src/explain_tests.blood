@@ -4,7 +4,9 @@ test "refusal reasons name the command or flag without its value" {
     let cases: Vec<(Vec<str>, str)> = [(["xtask", "integration"], "cargo xtask always runs locally"),
             (["build", "--config=env.X='private'"], "unsupported or invalid flag --config"),
             (["build", "--config", "private"], "unsupported or invalid flag --config"),
-            (["+nightly", "test", "-Zprivate=1"], "unsupported or invalid flag -Zprivate"),
+            (["+nightly", "test", "-Zprivate=1"], "unsupported or invalid flag -Z"),
+            (["build", "-jprivate"], "unsupported or invalid flag -j"), (["test", "-pprivate"], "unsupported or invalid flag -p"),
+            (["-C/private", "test"], "unsupported or invalid flag -C"), (["build", "-\u{e9}private"], "unsupported or invalid flag -"),
             (["--version"], "unsupported or invalid flag --version"), (["build", "private"], "unsupported argument")]
     for (args, reason) in cases {
         assert cargo_plan(args) is .Err(found) && found == reason
@@ -12,6 +14,19 @@ test "refusal reasons name the command or flag without its value" {
     assert go_plan(["test", "-exec=private", "."]) is .Err(a) && a == "unsupported or invalid flag -exec"
     assert go_plan(["mod", "tidy"]) is .Err(b) && b == "go mod always runs locally"
     assert blood_plan(["build", "app.main"], "") is .Err(c) && c == "blood build without -o"
+    assert blood_plan(["test", "-kprivate"], "") is .Err(d) && d == "unsupported or invalid flag -k"
+}
+
+test "labels show the command rather than a leading flag or its value" {
+    provide { std.sys.Env.Test } {
+        let cases: Vec<(protocol.Toolchain, Vec<str>, str)> = [(.Blood, ["--json", "check"], "blood check"),
+                (.Blood, ["--color", "always", "test"], "blood test"), (.Blood, ["pkg", "fetch"], "blood pkg"),
+                (.Cargo, ["+nightly", "test"], "cargo test"), (.Cargo, ["run", "--", "private"], "cargo run"),
+                (.Cargo, ["-C/private", "test"], "cargo -C"), (.Cargo, ["--config=private", "test"], "cargo --config"),
+                (.Cargo, ["x\u{1b}"], "cargo \"x\\u001b\""), (.Cargo, [], "cargo"),
+                (.Go, ["test", "./..."], "go test"), (.Go, ["-C=private"], "go -C")]
+        for (tool, args, label) in cases { assert command_label(tool, args) == label }
+    }
 }
 
 test "explanations accept only 0 and 1" {
@@ -48,5 +63,33 @@ test "every environment variable is explained once by name and never by value" {
         assert text.contains("forwarded from the environment: RUST_BACKTRACE\n")
         assert text.contains("used only on this machine: BOILER_EXPLAIN\n")
         for name in ["AWS_PROFILE", "BINARY", "CARGO_BUILD_JOBS", "RUST_LOG"] { assert text.split(name).len() == 2 }
+    }
+}
+
+test "a clean sends no project defaults and lists them with other local variables" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("MODE", "ready")
+        let .Ok(p) = cargo_plan(["clean"]) else { assert false; return }
+        let .Cargo(c) = p.details else { assert false; return }
+        let cfg = c.clone()
+        cfg.config = cargo_config("env.MODE = 'ready'")?
+        p.details = .Cargo(move cfg)
+        explain_remote("cargo clean", p, protocol.Request { args: ["clean"], cwd: "." }, "/repo", "reason")
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert !text.contains("set by .cargo/config.toml")
+        assert text.contains("not on the forwarding list: MODE\n")
+    }
+}
+
+test "only values the worker receives are listed as forwarded" {
+    provide { std.sys.Env.Test } {
+        for name in ["BOILER_CPUS", "BLOOD_JOBS", "BLOOD_OFFLINE", "CGO_ENABLED"] { std.sys.Env.Test.set(name, "1") }
+        let request = protocol.Request { args: ["check"], cwd: "." }
+        let .Ok(blood) = blood_plan(["check"], "") else { assert false; return }
+        assert forwarded_variables(blood, request) == ["BOILER_CPUS", "BLOOD_JOBS"]
+        request.offline = true
+        assert forwarded_variables(blood, request) == ["BOILER_CPUS", "BLOOD_JOBS", "BLOOD_OFFLINE"]
+        let .Ok(go) = go_plan(["test"]) else { assert false; return }
+        assert forwarded_variables(go, request) == ["BOILER_CPUS", "CGO_ENABLED"]
     }
 }

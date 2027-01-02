@@ -173,6 +173,23 @@ test "Cargo job options override the environment before the test delimiter" {
     assert cargo_plan(["build", "-j2", "--jobs=4"]) is .Err
 }
 
+test "Cargo environment overrides of project settings stay on the client" {
+    for name in ["CARGO_ENV_MODE", "CARGO_ENV_mode", "CARGO_ALIAS_CLIPPY", "CARGO_PROFILE_TEST_DEBUG",
+            "CARGO_PROFILE_BENCH_LTO", "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG"] {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(name, "private")
+            assert custom_settings(.Cargo, false)? == [name.clone()]
+            let message = try { let _ = custom_settings(.Cargo, true)?; "" } catch { Problem { message, .. } => message.clone() }
+            assert message == "client-specific Cargo settings: $name"
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CARGO_ENV_A\u{1b}", "private")
+        let names = cargo_settings()
+        assert names.len() == 1 && !names[0].contains("\u{1b}")
+    }
+}
+
 test "remote CPU and Blood worker settings accept one through seven" {
     provide { std.sys.Env.Test } {
         for name in ["BOILER_CPUS", "BLOOD_JOBS"] {
@@ -185,6 +202,9 @@ test "remote CPU and Blood worker settings accept one through seven" {
                 std.sys.Env.Test.set(name, invalid)
                 assert (try remote_limit(name)).is_err()
             }
+            let binary: Vec<u8> = [255]
+            std.sys.Env.Test.set_bytes(name, binary.view_of())?
+            assert (try remote_limit(name)).is_err()
         }
     }
 }
@@ -197,8 +217,6 @@ test "Cargo config preserves project literals and profiles without forwarding co
         assert cargo_config("profile.test.debug = 0")?.text == "profile.test.debug = 0\n"
         assert cargo_config("profile.release.debug = true")?.text == "profile.release.debug = true\n"
         assert cargo_config("# comments only")?.text.is_empty()
-        std.sys.Env.Test.set("CARGO_PROFILE_TEST_DEBUG", "2")
-        assert (try cargo_config("profile.test.debug = 0")).is_err()
         std.sys.Env.Test.set("MY_FLAGS", "-DLOCAL")
         assert (try cargo_config(text)).is_err()
     }
@@ -240,9 +258,9 @@ priv fn refusal(text: str) -> str needs { std.sys.Env } {
 
 test "Cargo config refusals name the setting and keep its value private" {
     provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("CARGO_PROFILE_DEV_DEBUG", "private")
         for (text, key) in [("build.jobs='private'", "build"), ("env.X={value='private'}", "env.X"),
-                (r#"env."A\u001bB"='private'"#, "env."), ("profile.dev.debug='private'", "CARGO_PROFILE_DEV_DEBUG"),
+                (r#"env."A\u001bB"='private'"#, "env."), ("profile.dev.opt-level='private'", "profile.dev.opt-level is unsupported"),
+                ("env.DATABASE_URL='private'", "env.DATABASE_URL is reserved"),
                 ("profile.test.debug='private'", "profile.test.debug"), ("target.'cfg(unix)'.linker='private'", "cfg(unix)")] {
             let message = refusal(text)
             assert message.contains(key) && !message.contains("private") && !message.contains("\u{1b}")
@@ -421,8 +439,6 @@ test "tracked Cargo config overrides split settings without duplicate job keys" 
             release.get_str("split-debuginfo") == .Some("packed") && profiles.get("dev") is .Some(dev) &&
             dev.get_str("split-debuginfo") == .Some("off")
         assert (try cargo_config("profile.dev.split-debuginfo='unknown'")).is_err()
-        std.sys.Env.Test.set("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
-        assert (try cargo_config(text)).is_err()
     }
 }
 

@@ -31,6 +31,11 @@ test "Go project settings include values persisted by go env -w" {
             raw.replace(r#""GOFLAGS":"""#, r#""GOFLAGS":"-race""#), raw.replace(r#""GOPRIVATE":"""#, r#""GOPRIVATE":"internal""#)] {
         assert (try go_env(altered)).is_err()
     }
+    for (name, altered) in [("GOSUMDB", raw.replace("sum.golang.org", "private")), ("GOPROXY", raw.replace(",direct", ",private")),
+            ("GOAUTH", raw.replace("{", r#"{"GOAUTH":"private","#))] {
+        let message = try { let _ = go_env(altered)?; "" } catch { Problem { message, .. } => message.clone() }
+        assert message == "client-specific Go setting $name"
+    }
 }
 
 test "Go relative replacements are resolved against each module inside the workspace" {

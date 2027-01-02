@@ -28,13 +28,20 @@ priv fn real_cargo() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 }
 
 priv fn cargo_settings() -> Vec<str> needs { std.sys.Env } {
-    set_variables(["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
+    let names = set_variables(["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
         "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC",
         "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_BUILD_TARGET_DIR",
         "CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
         "CARGO_NET_OFFLINE", "CARGO_REGISTRY_TOKEN",
-        "CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "SOURCE_DATE_EPOCH", "PKG_CONFIG_PATH"])
+        "CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "SOURCE_DATE_EPOCH", "PKG_CONFIG_PATH", "CARGO_ALIAS_CLIPPY"])
+    // Cargo applies these over project settings, and inherited profiles mean a
+    // variable can matter without a matching entry in the config file.
+    for entry in std.sys.Env.snapshot().entries_bytes() {
+        let name = entry.key.to_str() ?? continue
+        if name.starts_with("CARGO_PROFILE_") || name.starts_with("CARGO_ENV_") { names.push(protocol.printable(name)) }
+    }
+    names
 }
 
 priv fn cargo_environment(jobs: Option<str> = .None) -> Vec<str> needs { std.sys.Env } fails { Problem } {
@@ -110,7 +117,7 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> std.Resul
     let run = verb == "run"
     let lint = verb == "clippy"
     let inspect = lint || verb == "check" || verb == "test"
-    if !run && verb != "build" && !inspect && verb != "clean" { return .Err(protocol.local_command("cargo", verb)) }
+    if !run && verb != "build" && !inspect && verb != "clean" { return .Err(protocol.local_command("cargo", flag_name(verb))) }
     if run { p.program = .Some([]) }
     p.args.push(if run { "build" } else { verb.clone() })
     i += 1
@@ -143,28 +150,28 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> std.Resul
         // A target override selects the client destination only. Keep it out
         // of the request so builds share the worker's incremental cache.
         if key == "--target-dir" {
-            if !c.cargo_target.is_empty() { return .Err(protocol.refused(a)) }
+            if !c.cargo_target.is_empty() { return .Err(refused(a)) }
             if a == key {
                 i += 1
-                if i == args.len() || args[i].starts_with("-") { return .Err(protocol.refused(a)) }
+                if i == args.len() || args[i].starts_with("-") { return .Err(refused(a)) }
                 c.cargo_target = args[i].clone()
             } else { c.cargo_target = a[key.len() + 1..a.len()].clone() }
-            if c.cargo_target.is_empty() { return .Err(protocol.refused(a)) }
+            if c.cargo_target.is_empty() { return .Err(refused(a)) }
             i += 1
             continue
         }
         // Cargo command-line flags override its environment. Send one job
         // setting so no flag can override the worker's per-run CPU ceiling.
         if key == "--jobs" || a.starts_with("-j") {
-            if c.cargo_jobs is .Some { return .Err(protocol.refused(a)) }
+            if c.cargo_jobs is .Some { return .Err(refused(a)) }
             let count = if a == "--jobs" || a == "-j" {
                 i += 1
-                if i == args.len() { return .Err(protocol.refused(a)) }
+                if i == args.len() { return .Err(refused(a)) }
                 args[i].clone()
             } else if a.starts_with("-j") && !a.starts_with("-j=") {
                 a[2..a.len()].clone()
             } else { a[key.len() + 1..a.len()].clone() }
-            if !valid_setting("CARGO_BUILD_JOBS=$count") { return .Err(protocol.refused(a)) }
+            if !valid_setting("CARGO_BUILD_JOBS=$count") { return .Err(refused(a)) }
             c.cargo_jobs = .Some(count)
             i += 1
             continue
@@ -174,16 +181,16 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> std.Resul
                 (inspect && (key == "--test" || key == "--example" || key == "--bench")) {
             if key == a {
                 i += 1
-                if i == args.len() || args[i].starts_with("-") { return .Err(protocol.refused(a)) }
+                if i == args.len() || args[i].starts_with("-") { return .Err(refused(a)) }
                 p.args.push(args[i].clone())
             }
             let value = if key == a { args[i].clone() } else { a[key.len() + 1..a.len()].clone() }
             if key == "--profile" {
-                if !cargo_name(value) { return .Err(protocol.refused(a)) }
+                if !cargo_name(value) { return .Err(refused(a)) }
                 c.profile = value.clone()
             } else if key == "--manifest-path" {
                 if !c.manifest.is_empty() || value.starts_with("/") || value.split("/").contains("..") ||
-                        !(value == "Cargo.toml" || value.ends_with("/Cargo.toml")) { return .Err(protocol.refused(a)) }
+                        !(value == "Cargo.toml" || value.ends_with("/Cargo.toml")) { return .Err(refused(a)) }
                 c.manifest = value.clone()
             }
         } else if flags.contains(a) || (!run && (a == "--workspace" || a == "--lib" || a == "--bins" || a == "--all")) ||
@@ -192,7 +199,7 @@ priv fn cargo_plan(args: Vec<str>, target_env: Option<str> = .None) -> std.Resul
             if a == "--release" || a == "-r" { c.profile = "release" }
         } else if verb == "test" && !filter && !a.starts_with("-") {
             filter = true
-        } else { return .Err(protocol.refused(a)) }
+        } else { return .Err(refused(a)) }
         i += 1
     }
     if verb == "check" || lint { p.demand = 2 }

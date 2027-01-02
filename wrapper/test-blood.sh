@@ -19,7 +19,7 @@ EOF
 chmod +x "$sandbox/bin/aws"
 export PATH="$sandbox/bin:$PATH" BLOOD_WORKER="$sandbox/worker"
 export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BOILER_REMOTE=always
-unset BLOOD_BOILER_HOST BLOOD_DB
+unset BLOOD_BOILER_HOST BLOOD_DB BOILER_EXPLAIN
 cd "$sandbox/client"
 echo 'Package { name: "probe" }' > package.blood
 echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood

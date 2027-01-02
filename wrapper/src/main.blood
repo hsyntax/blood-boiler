@@ -118,7 +118,8 @@ priv fn may_fallback(mode: str, ready_only: bool, submitted: bool, code: u8) -> 
 }
 
 priv fn remote_limit(name: str) -> u64 needs { std.sys.Env } fails { Problem } {
-    let .Some(value) = std.sys.Env.var(name) else { return 7 }
+    if std.sys.Env.var_bytes(name) is .None { return 7 }
+    let value = std.sys.Env.var(name) ?? "" // Not UTF-8, so refused below.
     if value.len() != 1 || value.byte(0) < '1' || value.byte(0) > '7' {
         fail Problem { message: "$name must be an integer from 1 to 7" }
     }

@@ -43,17 +43,17 @@ priv fn run_plan(args: Vec<str>, artifact: str) -> std.Result<Plan, str> {
         let a = args[i]
         if a == "--" { tail = i + 1; break }
         if a == "--dev" || a == "--release" {
-            if mode != "" { return .Err(protocol.refused(a)) }
+            if mode != "" { return .Err(refused(a)) }
             mode = a.clone()
             continue
         }
         if entry != "" || a.is_empty() || a.starts_with("-") || a.contains("/") ||
-            a.contains("\\") || a.ends_with(".blood") || !a.contains(".") { return .Err(protocol.refused(a)) }
+            a.contains("\\") || a.ends_with(".blood") || !a.contains(".") { return .Err(refused(a)) }
         entry = a.clone()
     }
     if entry == "" { return .Err("blood run needs a package entry point") }
     if mode == "" { mode = "--dev" }
-    .Ok(Plan { args: ["build", mode, entry, "-o", artifact.clone()], output: "",
+    .Ok(Plan { args: ["build", mode, entry, "-o", artifact.clone()], output: "", verb: "run",
         details: .Blood(BloodPlan {}), program: .Some(args.slice(tail, args.len())) })
 }
 
@@ -88,13 +88,13 @@ priv fn blood_plan(args: Vec<str>, artifact: str) -> std.Result<Plan, str> {
     while i < args.len() {
         let a = args[i]
         if a == "-o" || a.starts_with("-o=") {
-            if verb != "build" || output != "" { return .Err(protocol.refused(a)) }
+            if verb != "build" || output != "" { return .Err(refused(a)) }
             if a == "-o" {
                 i += 1
-                if i == args.len() { return .Err(protocol.refused(a)) }
+                if i == args.len() { return .Err(refused(a)) }
                 output = args[i].clone()
             } else { output = a[3u64..a.len()].clone() }
-            if output == "" || output.starts_with("-") || output.ends_with("/") { return .Err(protocol.refused(a)) }
+            if output == "" || output.starts_with("-") || output.ends_with("/") { return .Err(refused(a)) }
             words.push("-o")
             words.push(artifact.clone())
         } else if a.starts_with("-") {
@@ -103,16 +103,16 @@ priv fn blood_plan(args: Vec<str>, artifact: str) -> std.Result<Plan, str> {
             if a == "--dev" { profile = "dev" }
             if values.contains(a) {
                 i += 1
-                if i == args.len() { return .Err(protocol.refused(a)) }
+                if i == args.len() { return .Err(refused(a)) }
                 words.push(args[i].clone())
             } else if !flags.contains(a) && a != "--guard=underflow" {
                 let parts = a.split("=")
-                if parts.len() < 2 || !values.contains(parts[0]) { return .Err(protocol.refused(a)) }
+                if parts.len() < 2 || !values.contains(parts[0]) { return .Err(refused(a)) }
             }
         } else {
             if verb == "" {
                 let verbs: Vec<str> = ["test", "check", "lint", "bench", "profile", "build"]
-                if !verbs.contains(a) { return .Err(protocol.local_command("blood", a)) }
+                if !verbs.contains(a) { return .Err(protocol.local_command("blood", flag_name(a))) }
                 verb = a.clone()
             }
             if std.path.is_abs(a) || a.split("/").contains("..") { return .Err("source path outside the project") }
