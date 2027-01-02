@@ -151,12 +151,16 @@ priv fn interrupted(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fail
     }
 }
 
+/// Once the run has finished, the worker may have released the job already.
 @derive(Copy)
-priv struct Pulse { priv next: u64 = 0, priv missed: bool = false }
+priv struct Pulse { priv next: u64 = 0, priv missed: bool = false, priv finished: bool = false }
 
 // A new attempt may still be establishing SSH. Allow the initial 40s
 // connection budget before renewal, while staying inside the 90s lease.
 priv fn reservation_pulse(now: u64) -> Pulse { Pulse { next: now + 45_000_000_000 } }
+
+/// Status 2 means the worker answered but no longer holds the lease.
+priv fn renewed(pulse: Pulse, code: u8) -> bool { code == 0 || code == 2 && pulse.finished }
 
 priv fn record_renewal(mut pulse: Pulse, now: u64, renewed: bool) fails { Problem } {
     if !renewed && pulse.missed { fail Problem { message: "lost remote lease", code: 75 } }
@@ -187,8 +191,8 @@ priv fn monitor(s: Session, watch: std.sys.SignalWatcher, mut pulse: Pulse, mut 
         interrupted(watch)?
         if std.sys.IoChild.wait_within(mut child, 100_000_000)? is .Some { break }
         if pulse.next != 0 && std.sys.Clock.now() >= pulse.next {
-            let renewed = (call(s, "renew") ?? 1u8) == 0
-            record_renewal(mut pulse, std.sys.Clock.now(), renewed)?
+            let code = call(s, "renew") ?? 1u8
+            record_renewal(mut pulse, std.sys.Clock.now(), renewed(pulse, code))?
         }
     }
 }
@@ -386,6 +390,9 @@ priv fn elapsed(ns: u64) -> str {
     "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}s"
 }
 
+/// A passing test has nothing to download, so release its job immediately.
+priv const FAILURE_ACTION: str = r#"; rc=$?; action=finish; test "$rc" -ne 0 || action=release;"#
+
 priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: str, p: Plan, mut submitted: bool) -> u8
     needs { std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, Problem }
@@ -421,9 +428,15 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
     for arg in [s.worker.clone(), "run", s.work.clone(), s.job.clone()] { command.push(arg.clone()) }
     if streaming {
         // Preserve the build exit code even on failure. Downloads still need
-        // the lease and get a separate release after the last transfer.
-        command.push(r#"; rc=$?;"#)
-        for word in [s.worker.clone(), "release", s.work.clone(), s.job.clone()] { command.push(word.clone()) }
+        // the lease and get a separate release after the last transfer. With
+        // "finish" the worker keeps the lease only if a test left files.
+        let action = match p.artifacts {
+            .Never => "release",
+            .Always => "finish",
+            .OnFailure => r#""$action""#,
+        }
+        command.push(if p.artifacts is .OnFailure { FAILURE_ACTION.clone() } else { r#"; rc=$?;"# })
+        for word in [s.worker.clone(), action, s.work.clone(), s.job.clone()] { command.push(word.clone()) }
         command.push(r#"|| echo 'blood-boiler: could not release job' >&2; exit "$rc""#)
     }
     let binaries = remote.output is .Binaries
@@ -447,6 +460,9 @@ priv fn run_session(mut s: Session, tmp: str, remote: RemotePlan, mut output: st
     interrupted(watch)?
     if code == 255 { cancel_job(mut s, tmp) }
     else if !streaming { release(s, "release") }
+    else if p.artifacts is .Always || p.artifacts is .OnFailure && code != 0 {
+        collect_artifacts(mut s, tmp, watch, mut pulse)?
+    }
     code
 }
 

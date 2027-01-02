@@ -53,7 +53,8 @@ pub fn main() -> u8 {
                     streamed != (bootstrap || args[start + 1] == "run") { return 125 }
             for i in start..args.len() {
                 let word = args[i]
-                if word == r#"; rc=$?;"# ||
+                if word == r#"; rc=$?;"# || word == r#""$action""# ||
+                        word == r#"; rc=$?; action=finish; test "$rc" -ne 0 || action=release;"# ||
                         word == r#"|| echo 'blood-boiler: could not release job' >&2; exit "$rc""# {
                     script.push(" $word")
                 } else {

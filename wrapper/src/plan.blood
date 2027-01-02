@@ -10,6 +10,7 @@ priv struct Plan {
     priv args: Vec<str>,
     priv output: str,
     priv program: Option<Vec<str>> = .None,
+    priv artifacts: ArtifactPolicy = .Never,
 }
 
 priv enum ToolchainPlan { Blood(BloodPlan), Cargo(CargoPlan), Go(GoPlan) }

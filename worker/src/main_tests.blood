@@ -61,6 +61,46 @@ test "exclusive lease spans sync, run and fetch without blocking unrelated workt
     }
 }
 
+test "finish keeps the lease only while a job has regular files to download" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("worker-finish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let job = Job { workspace: "ws", id: "job1" }
+        let dir = "$root/jobs/job1/artifacts"
+        assert dispatch(root, "reserve", job)? == 0
+        std.sys.Fs.make_dir_all("$dir/empty")?
+        std.sys.Fs.symlink("/etc/passwd", "$dir/link")?
+        assert dispatch(root, "finish", job)? == 0
+        assert !std.sys.Fs.exists("$root/jobs/job1")? && !std.sys.Fs.exists("$root/workspaces/ws/lease")?
+        assert dispatch(root, "finish", job)? == 2
+        assert dispatch(root, "reserve", job)? == 0
+        std.sys.Fs.make_dir_all("$dir/nested")?
+        std.sys.write_text("$dir/nested/seed", "42")?
+        assert dispatch(root, "finish", job)? == 0
+        assert std.sys.Fs.exists("$dir/nested/seed")?
+        assert dispatch(root, "reserve", Job { workspace: "ws", id: "job2" })? == 75
+        assert dispatch(root, "release", job)? == 0
+        assert !std.sys.Fs.exists("$root/jobs/job1")?
+        // A test can remove its directory or replace it with something else.
+        for replacement in ["nothing", "file", "link"] {
+            assert dispatch(root, "reserve", job)? == 0
+            std.sys.Fs.remove_tree(dir)?
+            if replacement == "file" { std.sys.write_text(dir, "42")? }
+            if replacement == "link" { std.sys.Fs.symlink("/etc", dir)? }
+            assert dispatch(root, "finish", job)? == 0
+            assert !std.sys.Fs.exists("$root/workspaces/ws/lease")?
+        }
+        // Keep the lease for an unreadable directory so the client reports it.
+        assert dispatch(root, "reserve", job)? == 0
+        std.sys.Fs.create_dir_mode("$dir/private", 0)?
+        assert dispatch(root, "finish", job)? == 0
+        assert std.sys.Fs.exists("$root/workspaces/ws/lease")?
+        assert dispatch(root, "release", job)? == 0
+        assert !std.sys.Fs.exists("$root/jobs/job1")?
+    }
+}
+
 /// Exercise the shutdown protocol without invoking AWS or touching the tailnet.
 priv layer TestCommands: std.sys.Process needs { std.sys.Fs, aws.mock.Recorder } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {

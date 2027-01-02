@@ -19,7 +19,7 @@ EOF
 chmod +x "$sandbox/bin/aws"
 export PATH="$sandbox/bin:$PATH" BLOOD_WORKER="$sandbox/worker"
 export BLOOD_BOILER_ROOT="$sandbox/server" BLOOD_CONTROLLER=local-test BOILER_REMOTE=always
-unset BLOOD_BOILER_HOST BLOOD_DB BOILER_EXPLAIN
+unset BLOOD_BOILER_HOST BLOOD_DB BOILER_EXPLAIN BOILER_ARTIFACTS
 cd "$sandbox/client"
 echo 'Package { name: "probe" }' > package.blood
 echo 'namespace probe; pub fn main() -> u8 { 0 }' > main.blood
@@ -45,6 +45,19 @@ wrapper build --dev probe.main -o "$sandbox/result file"
 "$sandbox/result file"
 wrapper run probe.main -- "two words"
 set -- "$sandbox"/server/workspaces/*/src
+cat > saved.blood <<'EOF'
+namespace probe;
+test "save a seed" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("BOILER_ARTIFACT_DIR") ?? ""
+        std.sys.write_text("$dir/seed", "42")?
+    }
+}
+EOF
+wrapper test --dev 'probe.save a seed' 2> "$sandbox/saved.log" || { cat "$sandbox/saved.log"; exit 1; }
+saved=$(sed -n 's/.*Artifacts saved to \(.*\) (1 file, 2 B)$/\1/p' "$sandbox/saved.log")
+test "$(cat "$saved/seed")" = 42
+rm -r "$saved" saved.blood
 test -f "$1/untracked"
 test -f "$1/later-ignored"
 test ! -e "$1"/.env
