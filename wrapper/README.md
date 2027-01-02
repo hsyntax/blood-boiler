@@ -145,7 +145,7 @@ Check stderr for the routing decision. Diagnostics may show remote paths.
 
 - **Configuration.** `BLOOD_BOILER_HOST` selects a trusted Tailscale peer directly. Otherwise `BLOOD_CONTROLLER` overrides the JSON file and uses the [environment region](#controller-access). Without a target, `auto` runs locally.
 - **Project.** Use a Blood workspace or package in a Git working tree with rsync 3.1+, a POSIX shell and `sha256sum`. For ordinary builds, the local and deployed compiler digests must match.
-- **Command.** Absolute source paths, explicit stores, `--frozen`, `--read-only-store`, extra output files and [client-specific settings](src/blood.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. In Blood 0.0.28, `--frozen` blocks downloads but permits local cache writes. `--read-only-store` protects the compiler store. Builds and tests can still download pinned FFI archives into the shared package cache. See the [supported flags](src/blood.blood).
+- **Command.** Absolute source paths, explicit stores, `--frozen`, `--read-only-store`, extra output files and [client-specific settings](src/blood.blood) such as `BLOOD_CPU`, `BLOOD_CC`, `BLOOD_LTO`, `TZ` or `SOURCE_DATE_EPOCH` keep execution local. In Blood 0.0.30, `--frozen` blocks downloads but permits local cache writes. `--read-only-store` protects the compiler store. Builds and tests can still download pinned FFI archives into the shared package cache. See the [supported flags](src/blood.blood).
 - **Worker.** In `auto`, acquisition failures, tracked exclusions and compiler mismatches can trigger fallback. For `run`, your temporary directory must allow execution.
 
 </details>
