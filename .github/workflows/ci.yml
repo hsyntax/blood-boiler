@@ -27,13 +27,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install Blood 0.0.28 and build dependencies
+      - name: Install Blood 0.0.30 and build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld build-essential libssl-dev pkg-config xz-utils rsync zstd dbus-user-session
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
-          echo '6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  blood.tar.gz' | sha256sum -c -
+          curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz
+          echo '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  blood.tar.gz' | sha256sum -c -
           mkdir -p blood/bin
           tar -xzf blood.tar.gz -C blood/bin
           "$RUNNER_TEMP/blood/bin/blood" --version
